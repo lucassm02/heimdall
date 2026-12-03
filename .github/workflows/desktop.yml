@@ -4,6 +4,17 @@ name: Desktop builds
 # release workflow call it.
 on:
   workflow_dispatch:
+  # Also run when the desktop app or the Windows port changes, so the build is
+  # exercised before the workflow reaches the default branch.
+  push:
+    paths:
+      - 'console/**'
+      - 'crates/sentry-service/src/winsec.rs'
+      - 'crates/sentry-service/src/worker.rs'
+      - 'crates/sentry-service/Cargo.toml'
+      - 'crates/sentry-connectors/Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/desktop.yml'
   workflow_call:
     inputs:
       version:
