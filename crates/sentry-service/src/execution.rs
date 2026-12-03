@@ -3,6 +3,7 @@ use crate::{
     store::{PgEndpoint, Principal, Store, StoreError},
 };
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use sentry_connectors::cassandra::{CassandraEndpoint, CassandraTemplate};
 use sentry_connectors::elasticsearch::{ElasticsearchEndpoint, ElasticsearchTemplate};
 use sentry_connectors::http::{HttpEffect, HttpEndpoint, HttpTemplate};
 use sentry_connectors::key_value::{KeyValueEndpoint, KeyValueTemplate, Protocol};
@@ -70,6 +71,10 @@ pub enum JobTarget {
     Oracle {
         endpoint: OracleEndpoint,
         template: OracleTemplate,
+    },
+    Cassandra {
+        endpoint: CassandraEndpoint,
+        template: CassandraTemplate,
     },
     Sqlite {
         endpoint: SqliteEndpoint,
@@ -232,6 +237,10 @@ impl Store {
                 endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
                 template,
             },
+            OperationTemplate::Cassandra(template) => JobTarget::Cassandra {
+                endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
+                template,
+            },
             OperationTemplate::Sqlite(template) => JobTarget::Sqlite {
                 endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
                 template,
@@ -266,6 +275,7 @@ impl Store {
             JobTarget::SqlServer { endpoint, .. } => endpoint.valid(),
             JobTarget::MySql { endpoint, .. } => endpoint.valid(),
             JobTarget::Oracle { endpoint, .. } => endpoint.valid(),
+            JobTarget::Cassandra { endpoint, .. } => endpoint.valid(),
             JobTarget::Sqlite {
                 endpoint,
                 allowed_root,
@@ -507,6 +517,11 @@ impl Store {
                 BTreeMap::new(),
                 template.limit as usize,
             ),
+            OperationTemplate::Cassandra(template) => (
+                template.column_names(),
+                BTreeMap::new(),
+                template.limit as usize,
+            ),
             OperationTemplate::Sqlite(template) => (
                 template.column_names(),
                 BTreeMap::new(),
@@ -695,6 +710,16 @@ impl Store {
                     1,
                 ),
                 OperationTemplate::Oracle(template) => (
+                    if safe_rows < template.limit as i64 {
+                        "complete"
+                    } else {
+                        "limited"
+                    },
+                    safe_rows >= template.limit as i64,
+                    "rows",
+                    1,
+                ),
+                OperationTemplate::Cassandra(template) => (
                     if safe_rows < template.limit as i64 {
                         "complete"
                     } else {

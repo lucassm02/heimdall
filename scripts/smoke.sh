@@ -215,8 +215,11 @@ if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   simulation_agent_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$simulation_body" http://127.0.0.1:18080/v1/operations/$read_id/revisions/1/simulate)
   [[ "$simulation_agent_status" == 403 ]]
   test_count_before=$("$build_dir/sentry-pg-fixture" simulation_count "${SENTRY_TEST_PG_URL%/*}/sentry_simulation")
-  simulation_response=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "$simulation_body" http://127.0.0.1:18080/v1/operations/$read_id/revisions/1/simulate)
-  [[ "$simulation_response" == *'"outcome":"completed"'* && "$simulation_response" == *'"inspected_rows":2'* && "$simulation_response" == *'"predicted_effect":"read_only_on_test_target"'* ]]
+  simulation_response=$(curl --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "$simulation_body" http://127.0.0.1:18080/v1/operations/$read_id/revisions/1/simulate)
+  if [[ "$simulation_response" != *'"outcome":"completed"'* || "$simulation_response" != *'"inspected_rows":2'* || "$simulation_response" != *'"predicted_effect":"read_only_on_test_target"'* ]]; then
+    echo "simulation failed: $simulation_response" >&2
+    exit 1
+  fi
   simulation_history=$(curl --fail --silent -H "Authorization: Bearer $admin_token" http://127.0.0.1:18080/v1/console/operations/$read_id/simulations)
   [[ "$simulation_history" == *'"inspected_rows":2'* && "$simulation_history" == *"$test_target_id"* ]]
   test_count_after=$("$build_dir/sentry-pg-fixture" simulation_count "${SENTRY_TEST_PG_URL%/*}/sentry_simulation")
@@ -737,6 +740,29 @@ if [[ -n "${SENTRY_TEST_ORACLE_PORT:-}" ]]; then
   curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$oracle_connection_id/revoke >/dev/null
   oracle_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$oracle_request_id/page?limit=10&max_bytes=4096")
   [[ "$oracle_revoked_status" == 404 ]]
+fi
+if [[ -n "${SENTRY_TEST_CASSANDRA_PORT:-}" ]]; then
+  cassandra_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"kind\":\"cassandra\",\"name\":\"Controlled Cassandra\",\"endpoint\":{\"host\":\"127.0.0.1\",\"port\":$SENTRY_TEST_CASSANDRA_PORT,\"keyspace\":\"sentry_test\",\"username\":null},\"password\":\"\"}" http://127.0.0.1:18080/v1/connections)
+  cassandra_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$cassandra_connection")
+  [[ -n "$cassandra_connection_id" && "$cassandra_connection" == *'"kind":"cassandra"'* ]]
+  cassandra_test=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$cassandra_connection_id/test)
+  [[ "$cassandra_test" == '{"ok":true}' ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$cassandra_connection_id/grants >/dev/null
+  cassandra_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Cassandra orders","template":{"table":"orders","columns":[{"name":"customer_id","kind":"integer"},{"name":"id","kind":"integer"},{"name":"status","kind":"text"},{"name":"paid","kind":"boolean"}],"partition_key":"customer_id","partition_parameter":"customer_id","partition_kind":"integer","limit":10,"page_size":1,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$cassandra_connection_id/operations)
+  cassandra_operation_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$cassandra_operation")
+  [[ -n "$cassandra_operation_id" ]]
+  cassandra_unsafe_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Unsafe Cassandra","template":{"table":"orders;DROP","columns":[{"name":"id","kind":"integer"}],"partition_key":"customer_id","partition_parameter":"customer_id","partition_kind":"integer","limit":10,"page_size":1,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$cassandra_connection_id/operations)
+  [[ "$cassandra_unsafe_status" == 400 ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$cassandra_operation_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$cassandra_connection_id/policy >/dev/null
+  cassandra_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$cassandra_connection_id\",\"operation_id\":\"$cassandra_operation_id\",\"revision\":1,\"parameters\":{\"customer_id\":7},\"purpose\":\"cassandra smoke\",\"idempotency_key\":\"cassandra-get\",\"deadline_epoch\":$(( $(date +%s) + 9 ))}"
+  cassandra_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$cassandra_body" http://127.0.0.1:18080/v1/requests)
+  cassandra_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$cassandra_request")
+  wait_http_state "$cassandra_request_id" completed
+  cassandra_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$cassandra_request_id/page?limit=10&max_bytes=4096")
+  [[ "$cassandra_page" == *'"status":"paid"'* && "$cassandra_page" == *'"status":"pending"'* && "$cassandra_page" == *'"status":"shipped"'* && "$cassandra_page" == *'"paid":true'* ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$cassandra_connection_id/revoke >/dev/null
+  cassandra_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$cassandra_request_id/page?limit=10&max_bytes=4096")
+  [[ "$cassandra_revoked_status" == 404 ]]
 fi
 if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   curl --silent --max-time 3 --limit-rate 16 -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/results/$listing_request_id/stream >/dev/null &

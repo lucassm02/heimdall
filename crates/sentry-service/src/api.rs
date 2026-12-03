@@ -27,6 +27,7 @@ use axum::{
     Json, Router,
 };
 use futures_util::stream;
+use sentry_connectors::cassandra::CassandraEndpoint;
 use sentry_connectors::elasticsearch::ElasticsearchEndpoint;
 use sentry_connectors::http::HttpEndpoint;
 use sentry_connectors::key_value::KeyValueEndpoint;
@@ -471,6 +472,17 @@ async fn create_connection(
                 body.test_target,
             )
         }
+        "cassandra" => {
+            let endpoint: CassandraEndpoint =
+                serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
+            store.create_cassandra_connection(
+                &actor,
+                body.name,
+                endpoint,
+                body.password,
+                body.test_target,
+            )
+        }
         "sqlite" => {
             let endpoint: SqliteEndpoint =
                 serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
@@ -640,6 +652,23 @@ async fn test_connection(
             .lock()
             .await
             .test_oracle(endpoint, password)
+            .await
+            .map_err(|_| ApiError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: ErrorCode::Unavailable,
+            })?;
+        return Ok(Json(TestResponse { ok }));
+    }
+    if kind == "cassandra" {
+        let (endpoint, password) = run(state.store.clone(), move |store| {
+            store.cassandra_material(&id)
+        })
+        .await?;
+        let ok = state
+            .worker
+            .lock()
+            .await
+            .test_cassandra(endpoint, password)
             .await
             .map_err(|_| ApiError {
                 status: StatusCode::SERVICE_UNAVAILABLE,
@@ -979,7 +1008,10 @@ async fn simulate_operation(
                 .await
         }
     };
-    let (outcome, rows) = simulated.map_err(|_| ApiError::from(StoreError::Unavailable))?;
+    let (outcome, rows) = simulated.map_err(|error| {
+        tracing::warn!(%error, "simulation worker failed");
+        ApiError::from(StoreError::Unavailable)
+    })?;
     drop(worker);
     let verdict = run(state.store, move |store| {
         store.record_simulation(&actor, &prepared, outcome, rows)

@@ -161,6 +161,10 @@ fn review_template(
                 .collect(),
             risk::analyze_oracle(&template),
         )),
+        OperationTemplate::Cassandra(template) => Ok((
+            vec![template.partition_parameter.clone()],
+            risk::analyze_cassandra(&template),
+        )),
         OperationTemplate::Sqlite(template) => Ok((
             template
                 .parameters
