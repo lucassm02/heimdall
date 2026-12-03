@@ -1,5 +1,6 @@
 //! Deterministic advisory analysis. Authorization remains in the policy engine.
 use crate::operations::ReadTemplate;
+use sentry_connectors::cassandra::CassandraTemplate;
 use sentry_connectors::elasticsearch::ElasticsearchTemplate;
 use sentry_connectors::http::{HttpEffect, HttpTemplate};
 use sentry_connectors::key_value::{KeyValueTemplate, Protocol};
@@ -239,6 +240,38 @@ pub fn analyze_oracle(template: &OracleTemplate) -> RiskReport {
             "oracle_planner_cost_and_row_distribution_are_not_predicted",
             "offset_pages_are_distinct_snapshots_and_require_a_unique_sort_key",
             "read_query_requires_a_database_read_only_login",
+        ],
+    }
+}
+
+pub fn analyze_cassandra(template: &CassandraTemplate) -> RiskReport {
+    if !template.valid() {
+        return RiskReport {
+            version: 1,
+            capacity: "unknown",
+            scope: "unknown",
+            effect: "unknown",
+            level: "unclassified",
+            classified: false,
+            reasons: vec!["unsupported_cassandra_template"],
+            limitations: vec!["unclassified_operations_require_explicit_policy_review"],
+        };
+    }
+    RiskReport {
+        version: 1,
+        capacity: "read",
+        scope: "partition",
+        effect: "remote_read",
+        level: if template.limit > 1000 {
+            "medium"
+        } else {
+            "low"
+        },
+        classified: true,
+        reasons: vec!["prepared_partition_key_read"],
+        limitations: vec![
+            "cassandra_replication_and_row_distribution_are_not_predicted",
+            "quorum_read_does_not_prove_the_age_of_concurrent_writes",
         ],
     }
 }

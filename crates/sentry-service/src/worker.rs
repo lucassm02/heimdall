@@ -17,6 +17,7 @@ use crate::{
     execution::{JobTarget, ReservedJob},
     store::Store,
 };
+use sentry_connectors::cassandra::CassandraEndpoint;
 use sentry_connectors::http::HttpEndpoint;
 use sentry_connectors::mysql::MySqlEndpoint;
 use sentry_connectors::oracle::OracleEndpoint;
@@ -106,6 +107,17 @@ pub async fn run_read(binary: &Path, store: Arc<Store>, job: ReservedJob) -> io:
             result_policy: job.result_policy.clone(),
             deadline_epoch: job.deadline_epoch,
         },
+        JobTarget::Cassandra { endpoint, template } => WorkerCommand::ExecuteCassandra {
+            contract_version: CONTRACT_VERSION,
+            correlation_id: job.correlation_id,
+            attempt_id: job.attempt_id,
+            endpoint: serde_json::to_value(endpoint).map_err(io::Error::other)?,
+            password: job.password.to_string(),
+            template: serde_json::to_value(template).map_err(io::Error::other)?,
+            parameters: job.parameters.clone(),
+            result_policy: job.result_policy.clone(),
+            deadline_epoch: job.deadline_epoch,
+        },
         JobTarget::Sqlite {
             endpoint,
             template,
@@ -174,6 +186,7 @@ pub async fn run_read(binary: &Path, store: Arc<Store>, job: ReservedJob) -> io:
         WorkerCommand::ExecuteSqlServer { password, .. } => password.zeroize(),
         WorkerCommand::ExecuteMySql { password, .. } => password.zeroize(),
         WorkerCommand::ExecuteOracle { password, .. } => password.zeroize(),
+        WorkerCommand::ExecuteCassandra { password, .. } => password.zeroize(),
         WorkerCommand::ExecuteMongo { password, .. } => password.zeroize(),
         WorkerCommand::ExecuteKeyValue { password, .. } => password.zeroize(),
         WorkerCommand::ExecuteElasticsearch { password, .. } => password.zeroize(),
@@ -472,6 +485,45 @@ impl WorkerProcess {
                 ok,
             }) if contract_version == CONTRACT_VERSION && received == correlation_id => Ok(ok),
             _ => Err(io::Error::other("Oracle test response invalid")),
+        }
+    }
+
+    pub async fn test_cassandra(
+        &mut self,
+        endpoint: CassandraEndpoint,
+        password: Zeroizing<String>,
+    ) -> io::Result<bool> {
+        let correlation_id = Uuid::new_v4();
+        let mut command = WorkerCommand::TestCassandra {
+            contract_version: CONTRACT_VERSION,
+            correlation_id,
+            endpoint: serde_json::to_value(endpoint).map_err(io::Error::other)?,
+            password: password.to_string(),
+        };
+        let wire = Zeroizing::new(serde_json::to_vec(&command).map_err(io::Error::other)?);
+        if let WorkerCommand::TestCassandra { password, .. } = &mut command {
+            password.zeroize();
+        }
+        self._stdin.write_all(&wire).await?;
+        self._stdin.write_all(b"\n").await?;
+        self._stdin.flush().await?;
+        let line = timeout(
+            Duration::from_secs(15),
+            read_limited_line(
+                self._stdout
+                    .as_mut()
+                    .ok_or_else(|| io::Error::other("worker stdout unavailable"))?,
+            ),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Cassandra test timed out"))??;
+        match serde_json::from_str::<WorkerEvent>(&line) {
+            Ok(WorkerEvent::ConnectionTested {
+                contract_version,
+                correlation_id: received,
+                ok,
+            }) if contract_version == CONTRACT_VERSION && received == correlation_id => Ok(ok),
+            _ => Err(io::Error::other("Cassandra test response invalid")),
         }
     }
 
