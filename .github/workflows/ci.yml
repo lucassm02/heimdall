@@ -99,7 +99,11 @@ jobs:
           workspaces: console/src-tauri
       - name: Install Tauri Linux prerequisites
         run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
-      - run: cargo check --manifest-path console/src-tauri/Cargo.toml --locked
+      - name: Stage placeholder bundled binaries
+        run: |
+          mkdir -p console/dist console/src-tauri/binaries
+          touch console/src-tauri/binaries/sentry-service-x86_64-unknown-linux-gnu console/src-tauri/binaries/sentry-worker-x86_64-unknown-linux-gnu
+      - run: cargo clippy --manifest-path console/src-tauri/Cargo.toml --locked -- -D warnings
 
   mysql_mariadb:
     runs-on: ubuntu-latest

@@ -61,35 +61,15 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  desktop_linux:
+  desktop:
     needs: verify
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.100.1
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24.15.0'
-          cache: npm
-          cache-dependency-path: console/package-lock.json
-      - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
-      - run: npm ci && npm run build
-        working-directory: console
-      - run: cargo install tauri-cli --version '^2.0.0' --locked
-      - run: cargo tauri build --bundles deb
-        working-directory: console
-      - run: sha256sum console/src-tauri/target/release/bundle/deb/*.deb > console/src-tauri/target/release/bundle/deb/SHA256SUMS-desktop
-      - uses: actions/upload-artifact@v4
-        with:
-          name: desktop-linux-${{ needs.verify.outputs.version }}
-          path: console/src-tauri/target/release/bundle/deb/*
-          if-no-files-found: error
+    uses: ./.github/workflows/desktop.yml
+    with:
+      version: ${{ needs.verify.outputs.version }}
 
   image:
     if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-rc.')
-    needs: [verify, service, desktop_linux]
+    needs: [verify, service, desktop]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -99,7 +79,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Require release decision
-        run: grep -Fqx 'Publication decision: approved' docs/implementation/13.md
+        run: |
+          grep -Fqx 'Publication decision: approved' docs/implementation/13.md
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
         with:
@@ -118,7 +99,7 @@ jobs:
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-rc.')
-    needs: [verify, service, desktop_linux, image]
+    needs: [verify, service, desktop, image]
     runs-on: ubuntu-latest
     permissions:
       contents: write
