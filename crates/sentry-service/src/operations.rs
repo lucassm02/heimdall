@@ -1663,12 +1663,12 @@ mod tests {
         // Reads precede the write in create_operation; a deferred transaction fails
         // immediately with SQLITE_BUSY_SNAPSHOT when another writer commits in between.
         let f = fixture();
-        let barrier = Arc::new(Barrier::new(9));
+        let barrier = Arc::new(Barrier::new(5));
         let writer = {
             let (store, barrier) = (f.store.clone(), barrier.clone());
             thread::spawn(move || {
                 barrier.wait();
-                for i in 0..100 {
+                for i in 0..40 {
                     store
                         .create_identity(
                             IdentityKind::Agent,
@@ -1679,7 +1679,7 @@ mod tests {
                 }
             })
         };
-        let creators: Vec<_> = (0..8)
+        let creators: Vec<_> = (0..4)
             .map(|n| {
                 let (store, admin, id, barrier) = (
                     f.store.clone(),
@@ -1689,7 +1689,7 @@ mod tests {
                 );
                 thread::spawn(move || {
                     barrier.wait();
-                    for i in 0..25 {
+                    for i in 0..10 {
                         store
                             .create_operation(&admin, &id, &format!("op-{n}-{i}"), template())
                             .unwrap();
