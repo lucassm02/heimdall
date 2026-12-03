@@ -23,6 +23,15 @@ cleanup() {
 trap cleanup EXIT
 
 export SENTRY_DATA_DIR="$smoke_dir/data"
+export SENTRY_SQLITE_ALLOWED_ROOT="$smoke_dir/external"
+mkdir -p "$SENTRY_SQLITE_ALLOWED_ROOT"
+python3 - "$SENTRY_SQLITE_ALLOWED_ROOT/orders.db" <<'PY'
+import sqlite3
+import sys
+db = sqlite3.connect(sys.argv[1])
+db.executescript("CREATE TABLE orders(id INTEGER PRIMARY KEY, customer_id INTEGER, status TEXT, paid INTEGER); INSERT INTO orders VALUES (1,7,'open',0),(2,7,'paid',1),(3,8,'open',0)")
+db.close()
+PY
 export SENTRY_BIND='127.0.0.1:18080'
 export SENTRY_WORKER_BIN="$PWD/target/debug/sentry-worker"
 export SENTRY_MASTER_KEY_B64
@@ -30,6 +39,17 @@ SENTRY_MASTER_KEY_B64=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
 "$PWD/target/debug/sentry-service" bootstrap >"$smoke_dir/bootstrap"
 admin_token=$(sed -n 's/.* token=\([[:xdigit:]]*\)$/\1/p' "$smoke_dir/bootstrap")
 [[ ${#admin_token} -eq 64 ]]
+ln -s "$SENTRY_DATA_DIR/sentry.db" "$SENTRY_SQLITE_ALLOWED_ROOT/internal-alias.db"
+ln "$SENTRY_DATA_DIR/sentry.db" "$SENTRY_SQLITE_ALLOWED_ROOT/internal-hardlink.db"
+python3 - "$SENTRY_DATA_DIR/sentry.db" "$SENTRY_SQLITE_ALLOWED_ROOT/internal-backup.db" <<'PY'
+import sqlite3
+import sys
+source = sqlite3.connect(sys.argv[1])
+backup = sqlite3.connect(sys.argv[2])
+source.backup(backup)
+backup.close()
+source.close()
+PY
 
 start_service() {
   "$PWD/target/debug/sentry-service" >"$smoke_dir/service.log" 2>&1 &
@@ -487,6 +507,27 @@ http_revoked_body=${http_get_body/http-get/http-revoked}
 http_revoked_body=${http_revoked_body/$http_deadline/$(( $(date +%s) + 5 ))}
 http_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$http_revoked_body" http://127.0.0.1:18080/v1/requests)
 [[ "$http_revoked_status" == 403 || "$http_revoked_status" == 404 ]]
+for refused_file in "$SENTRY_SQLITE_ALLOWED_ROOT/internal-alias.db" "$SENTRY_SQLITE_ALLOWED_ROOT/internal-hardlink.db" "$SENTRY_SQLITE_ALLOWED_ROOT/internal-backup.db" "$SENTRY_DATA_DIR/sentry.db"; do
+  sqlite_refused_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"kind\":\"sqlite\",\"name\":\"Blocked alias\",\"endpoint\":{\"path\":\"$refused_file\"}}" http://127.0.0.1:18080/v1/connections)
+  [[ "$sqlite_refused_status" == 400 ]]
+done
+sqlite_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"kind\":\"sqlite\",\"name\":\"External SQLite\",\"endpoint\":{\"path\":\"$SENTRY_SQLITE_ALLOWED_ROOT/orders.db\"}}" http://127.0.0.1:18080/v1/connections)
+sqlite_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$sqlite_connection")
+[[ -n "$sqlite_connection_id" && "$sqlite_connection" == *'"kind":"sqlite"'* ]]
+curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$sqlite_connection_id/grants >/dev/null
+curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$approver_id\",\"role\":\"approve\"}" http://127.0.0.1:18080/v1/connections/$sqlite_connection_id/grants >/dev/null
+sqlite_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"SQLite orders","template":{"table":"orders","columns":[{"name":"id","kind":"integer"},{"name":"status","kind":"text"},{"name":"paid","kind":"boolean"}],"parameters":[{"name":"customer_id","column":"customer_id","kind":"integer","max_length":null}],"limit":10,"timeout_ms":1000}}' http://127.0.0.1:18080/v1/connections/$sqlite_connection_id/operations)
+sqlite_operation_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$sqlite_operation")
+[[ -n "$sqlite_operation_id" ]]
+sqlite_system_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"SQLite system table","template":{"table":"sqlite_master","columns":[{"name":"name","kind":"text"}],"parameters":[],"limit":10,"timeout_ms":1000}}' http://127.0.0.1:18080/v1/connections/$sqlite_connection_id/operations)
+[[ "$sqlite_system_status" == 400 ]]
+curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$sqlite_operation_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$sqlite_connection_id/policy >/dev/null
+sqlite_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$sqlite_connection_id\",\"operation_id\":\"$sqlite_operation_id\",\"revision\":1,\"parameters\":{\"customer_id\":7},\"purpose\":\"sqlite smoke\",\"idempotency_key\":\"sqlite-get\",\"deadline_epoch\":$(( $(date +%s) + 5 ))}"
+sqlite_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$sqlite_body" http://127.0.0.1:18080/v1/requests)
+sqlite_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$sqlite_request")
+wait_http_state "$sqlite_request_id" completed
+sqlite_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$sqlite_request_id/page?limit=10&max_bytes=4096")
+[[ "$sqlite_page" == *'"status":"open"'* && "$sqlite_page" == *'"status":"paid"'* && "$sqlite_page" == *'"paid":true'* ]]
 if [[ -n "${SENTRY_TEST_MSSQL_PORT:-}" ]]; then
   sql_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"kind\":\"sql_server\",\"name\":\"Controlled SQL Server\",\"endpoint\":{\"host\":\"127.0.0.1\",\"port\":$SENTRY_TEST_MSSQL_PORT,\"database\":\"sentry_test\",\"username\":\"sentry_reader\"},\"password\":\"SentryReader!2026\"}" http://127.0.0.1:18080/v1/connections)
   sql_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$sql_connection")

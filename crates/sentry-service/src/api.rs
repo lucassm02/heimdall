@@ -28,6 +28,7 @@ use axum::{
 use futures_util::stream;
 use sentry_connectors::http::HttpEndpoint;
 use sentry_connectors::sql_server::SqlServerEndpoint;
+use sentry_connectors::sqlite::SqliteEndpoint;
 use sentry_domain::{ErrorCode, ErrorResponse, IdentityKind, Role, CONTRACT_VERSION};
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
@@ -298,6 +299,7 @@ async fn revoke_session(
 struct NewConnection {
     name: String,
     endpoint: serde_json::Value,
+    #[serde(default)]
     password: String,
     #[serde(default = "default_postgres_kind")]
     kind: String,
@@ -347,6 +349,11 @@ async fn create_connection(
                 body.password,
                 body.test_target,
             )
+        }
+        "sqlite" => {
+            let endpoint: SqliteEndpoint =
+                serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
+            store.create_sqlite_connection(&actor, body.name, endpoint, body.test_target)
         }
         _ => Err(StoreError::Invalid),
     })

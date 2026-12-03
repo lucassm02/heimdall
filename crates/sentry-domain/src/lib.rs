@@ -145,6 +145,18 @@ pub enum WorkerCommand {
         result_policy: inspector::ResultPolicy,
         deadline_epoch: i64,
     },
+    ExecuteSqlite {
+        contract_version: u16,
+        correlation_id: Uuid,
+        attempt_id: Uuid,
+        endpoint: Value,
+        allowed_root: String,
+        protected_db: String,
+        template: Value,
+        parameters: Value,
+        result_policy: inspector::ResultPolicy,
+        deadline_epoch: i64,
+    },
     SimulateRead {
         contract_version: u16,
         correlation_id: Uuid,

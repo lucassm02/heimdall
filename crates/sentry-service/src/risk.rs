@@ -2,6 +2,7 @@
 use crate::operations::ReadTemplate;
 use sentry_connectors::http::{HttpEffect, HttpTemplate};
 use sentry_connectors::sql_server::SqlServerTemplate;
+use sentry_connectors::sqlite::SqliteTemplate;
 use sentry_domain::transform::Transform;
 use serde::Serialize;
 
@@ -151,6 +152,46 @@ pub fn analyze_sql_server(template: &SqlServerTemplate) -> RiskReport {
         limitations: vec![
             "sql_server_planner_cost_and_row_distribution_are_not_predicted",
             "read_query_requires_a_database_read_only_login",
+        ],
+    }
+}
+
+pub fn analyze_sqlite(template: &SqliteTemplate) -> RiskReport {
+    if !template.valid() {
+        return RiskReport {
+            version: 1,
+            capacity: "unknown",
+            scope: "unknown",
+            effect: "unknown",
+            level: "unclassified",
+            classified: false,
+            reasons: vec!["unsupported_sqlite_template"],
+            limitations: vec!["unclassified_operations_require_explicit_policy_review"],
+        };
+    }
+    let filtered = !template.parameters.is_empty();
+    let large = template.limit > 1000;
+    RiskReport {
+        version: 1,
+        capacity: "read",
+        scope: if filtered { "filtered" } else { "table" },
+        effect: "local_file_read",
+        level: if large && !filtered {
+            "high"
+        } else if large || !filtered {
+            "medium"
+        } else {
+            "low"
+        },
+        classified: true,
+        reasons: if filtered {
+            vec!["parameterized_file_read"]
+        } else {
+            vec!["no_parameter_filter"]
+        },
+        limitations: vec![
+            "sqlite_query_cost_and_row_distribution_are_not_predicted",
+            "approved_external_file_must_remain_outside_the_private_data_directory",
         ],
     }
 }

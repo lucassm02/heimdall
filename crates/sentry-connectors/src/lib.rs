@@ -2,6 +2,7 @@
 pub mod http;
 pub mod postgres;
 pub mod sql_server;
+pub mod sqlite;
 use sentry_domain::ReadOutcome;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

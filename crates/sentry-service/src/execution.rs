@@ -5,6 +5,9 @@ use crate::{
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use sentry_connectors::http::{HttpEffect, HttpEndpoint, HttpTemplate};
 use sentry_connectors::sql_server::{SqlServerEndpoint, SqlServerTemplate};
+use sentry_connectors::sqlite::{
+    validate_path as validate_sqlite_path, SqliteEndpoint, SqliteTemplate,
+};
 use sentry_domain::inspector::{ResultPolicy, MAX_BATCH_BYTES, MAX_RESULT_BYTES};
 use sentry_domain::transform::{Transform, TRANSFORM_VERSION};
 use sentry_domain::{ReadOutcome, Role};
@@ -54,6 +57,12 @@ pub enum JobTarget {
     SqlServer {
         endpoint: SqlServerEndpoint,
         template: SqlServerTemplate,
+    },
+    Sqlite {
+        endpoint: SqliteEndpoint,
+        template: SqliteTemplate,
+        allowed_root: PathBuf,
+        protected_db: PathBuf,
     },
 }
 
@@ -174,11 +183,25 @@ impl Store {
                 endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
                 template,
             },
+            OperationTemplate::Sqlite(template) => JobTarget::Sqlite {
+                endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
+                template,
+                allowed_root: std::env::var("SENTRY_SQLITE_ALLOWED_ROOT")
+                    .map(PathBuf::from)
+                    .map_err(|_| StoreError::Unavailable)?,
+                protected_db: self.db.path().to_path_buf(),
+            },
         };
         let allowed_target = match &target {
             JobTarget::Postgres { endpoint, .. } => endpoint.is_loopback(),
             JobTarget::Http { endpoint, .. } => endpoint.valid(),
             JobTarget::SqlServer { endpoint, .. } => endpoint.valid(),
+            JobTarget::Sqlite {
+                endpoint,
+                allowed_root,
+                protected_db,
+                ..
+            } => validate_sqlite_path(endpoint, allowed_root, protected_db).is_ok(),
         };
         if !allowed_target {
             tx.execute(
@@ -353,6 +376,11 @@ impl Store {
                 BTreeMap::new(),
                 template.limit as usize,
             ),
+            OperationTemplate::Sqlite(template) => (
+                template.column_names(),
+                BTreeMap::new(),
+                template.limit as usize,
+            ),
         };
         let policy: crate::policy::PolicySet =
             serde_json::from_str(&policy_json).map_err(internal)?;
@@ -481,6 +509,16 @@ impl Store {
                 }
                 OperationTemplate::Http(_) => ("complete", false, "http_response", 1),
                 OperationTemplate::SqlServer(template) => (
+                    if safe_rows < template.limit as i64 {
+                        "complete"
+                    } else {
+                        "limited"
+                    },
+                    safe_rows >= template.limit as i64,
+                    "rows",
+                    1,
+                ),
+                OperationTemplate::Sqlite(template) => (
                     if safe_rows < template.limit as i64 {
                         "complete"
                     } else {

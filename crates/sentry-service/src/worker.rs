@@ -82,6 +82,23 @@ pub async fn run_read(binary: &Path, store: Arc<Store>, job: ReservedJob) -> io:
             result_policy: job.result_policy.clone(),
             deadline_epoch: job.deadline_epoch,
         },
+        JobTarget::Sqlite {
+            endpoint,
+            template,
+            allowed_root,
+            protected_db,
+        } => WorkerCommand::ExecuteSqlite {
+            contract_version: CONTRACT_VERSION,
+            correlation_id: job.correlation_id,
+            attempt_id: job.attempt_id,
+            endpoint: serde_json::to_value(endpoint).map_err(io::Error::other)?,
+            allowed_root: allowed_root.to_string_lossy().into_owned(),
+            protected_db: protected_db.to_string_lossy().into_owned(),
+            template: serde_json::to_value(template).map_err(io::Error::other)?,
+            parameters: job.parameters.clone(),
+            result_policy: job.result_policy.clone(),
+            deadline_epoch: job.deadline_epoch,
+        },
     };
     let wire = Zeroizing::new(serde_json::to_vec(&command).map_err(io::Error::other)?);
     match &mut command {

@@ -25,7 +25,7 @@ const label = (value: string) => translations[value] ?? value.replaceAll('_', ' 
 const short = (value: string) => value.length > 16 ? `${value.slice(0, 8)}…${value.slice(-4)}` : value
 const destination = (endpoint: Connection['endpoint']) => 'database' in endpoint
   ? `${endpoint.host}:${endpoint.port}/${endpoint.database}`
-  : `${endpoint.scheme}://${endpoint.host}:${endpoint.port}${endpoint.base_path}`
+  : 'path' in endpoint ? endpoint.path : `${endpoint.scheme}://${endpoint.host}:${endpoint.port}${endpoint.base_path}`
 const templateSummary = (template: Template) => 'table' in template
   ? `${template.table} · ${template.columns.map(column => typeof column === 'string' ? column : column.name).join(', ')}`
   : `${template.method.toUpperCase()} ${template.path} · ${template.effect}`
@@ -71,6 +71,7 @@ function App() {
   const [newConnection, setNewConnection] = useState({ kind: 'postgres', name: '', host: '127.0.0.1', port: 5432, database: '', username: '', password: '', test_target: false })
   const [newHttpConnection, setNewHttpConnection] = useState({ name: '', scheme: 'http', host: '127.0.0.1', port: 8081, base_path: '/api', password: '' })
   const [newSqlConnection, setNewSqlConnection] = useState({ name: '', host: '127.0.0.1', port: 1433, database: '', username: '', password: '', test_target: false })
+  const [newSqliteConnection, setNewSqliteConnection] = useState({ name: '', path: '' })
   const [grant, setGrant] = useState({ connection_id: '', identity_id: '', role: 'execute' })
   const [newOperationName, setNewOperationName] = useState('')
   const [newOperationTemplate, setNewOperationTemplate] = useState(JSON.stringify({ table: 'approved_table', columns: ['id'], parameters: [], limit: 100, transform_version: 1, transform: { kind: 'rows' } }, null, 2))
@@ -202,6 +203,16 @@ function App() {
     } catch { setNotice('Falha ao criar destino SQL Server. Use um host local e credenciais válidas.') }
     finally { setBusy(false) }
   }
+  const addSqliteConnection = async (event: FormEvent) => {
+    event.preventDefault(); setBusy(true)
+    try {
+      const record = await post<Connection>(token, '/v1/connections', { kind: 'sqlite', name: newSqliteConnection.name, endpoint: { path: newSqliteConnection.path } })
+      setConnections(current => [...current, record]); setConnectionId(record.id)
+      setNewSqliteConnection({ name: '', path: '' })
+      setNotice('Arquivo SQLite externo autorizado. Defina operações e política antes de executar.')
+    } catch { setNotice('Falha ao criar destino SQLite. Confira a raiz de arquivos permitida e o caminho.') }
+    finally { setBusy(false) }
+  }
   const testConnection = async (id: string) => {
     try {
       const result = await post<{ ok: boolean }>(token, `/v1/connections/${id}/test`)
@@ -303,7 +314,7 @@ function App() {
             <small>{item.risk.capacity} · {item.risk.scope} · {item.risk.effect}</small>
           </div></li>)}</ol>
         </div>}
-        {view === 'operations' && editing && connections.find(item => item.id === connectionId)?.kind !== 'sql_server' && <div className="panel form-panel">
+        {view === 'operations' && editing && !['sql_server', 'sqlite'].includes(connections.find(item => item.id === connectionId)?.kind ?? '') && <div className="panel form-panel">
           <p className="eyebrow">SIMULAÇÃO SEGREGADA</p><h3>Executar amostra no destino de teste</h3>
           <p className="muted">Usa somente credenciais da conexão de teste. A amostra é limitada a 1.000 linhas e nunca autoriza a operação.</p>
           <label className="field">Destino de teste<select value={simulationTarget} onChange={event => setSimulationTarget(event.target.value)}>
@@ -316,6 +327,7 @@ function App() {
           {simulationHistory.filter(item => item.operation_id === editing).length > 0 && <ol className="timeline">{simulationHistory.filter(item => item.operation_id === editing).map(item => <li key={item.id}><span /><div><strong>Simulação da revisão {item.revision} · {label(item.outcome)}</strong><small>{item.inspected_rows} linhas · política v{item.policy_version} · destino {short(item.test_connection_id)}</small></div></li>)}</ol>}
         </div>}
         {view === 'operations' && editing && connections.find(item => item.id === connectionId)?.kind === 'sql_server' && <div className="panel form-panel"><p className="eyebrow">CAPACIDADE SQL SERVER</p><p className="muted">Leituras parametrizadas e cancelamento confirmado no servidor estão disponíveis. A simulação segregada deste conector ainda não está disponível.</p></div>}
+        {view === 'operations' && editing && connections.find(item => item.id === connectionId)?.kind === 'sqlite' && <div className="panel form-panel"><p className="eyebrow">CAPACIDADE SQLITE</p><p className="muted">Somente leitura de arquivos dentro da raiz autorizada. O motor local confirma interrupção, mas a simulação segregada ainda não está disponível.</p></div>}
         {view === 'connections' && admin && <form className="panel form-panel" onSubmit={addHttpConnection}>
           <p className="eyebrow">DESTINO HTTP</p><h3>Adicionar API REST</h3>
           <p className="muted">Use um IP explícito. Caminho e cabeçalhos de cada chamada são fixados na revisão da operação.</p>
@@ -340,6 +352,12 @@ function App() {
             <Field title="Senha" value={newSqlConnection.password} change={value => setNewSqlConnection({ ...newSqlConnection, password: value })} type="password" />
           </div><label className="field"><input type="checkbox" checked={newSqlConnection.test_target} onChange={event => setNewSqlConnection({ ...newSqlConnection, test_target: event.target.checked })} /> Ambiente segregado de teste</label><button className="button primary" disabled={busy}>Criar destino SQL Server</button>
         </form>}
+        {view === 'connections' && admin && <form className="panel form-panel" onSubmit={addSqliteConnection}>
+          <p className="eyebrow">DESTINO SQLITE</p><h3>Adicionar arquivo externo</h3>
+          <p className="muted">O arquivo precisa estar na raiz permitida pelo serviço, fora do diretório privado do Sentry. Acesso somente leitura.</p>
+          <div className="form-grid"><Field title="Nome" value={newSqliteConnection.name} change={value => setNewSqliteConnection({ ...newSqliteConnection, name: value })} /><Field title="Caminho absoluto" value={newSqliteConnection.path} change={value => setNewSqliteConnection({ ...newSqliteConnection, path: value })} /></div>
+          <button className="button primary" disabled={busy}>Criar destino SQLite</button>
+        </form>}
         {view === 'connections' && admin && <form className="panel form-panel" onSubmit={grantRole}>
           <p className="eyebrow">ACESSO POR CONEXÃO</p><h3>Conceder papel a uma identidade</h3>
           <p className="muted">A identidade precisa possuir o papel antes da concessão.</p>
@@ -355,6 +373,7 @@ function App() {
           <Field title="Nome da operação" value={newOperationName} change={setNewOperationName} />
           {connections.find(item => item.id === connectionId)?.kind === 'http' && <button className="button outline" type="button" onClick={() => setNewOperationTemplate(JSON.stringify({ method: 'get', path: '/items', headers: {}, parameters: [], response_fields: ['status'], max_request_bytes: 1024, max_response_bytes: 4096, timeout_ms: 1000, effect: 'read', send_idempotency_key: false }, null, 2))}>Inserir exemplo HTTP</button>}
           {connections.find(item => item.id === connectionId)?.kind === 'sql_server' && <button className="button outline" type="button" onClick={() => setNewOperationTemplate(JSON.stringify({ table: 'orders', columns: [{ name: 'id', kind: 'integer' }, { name: 'status', kind: 'text' }], parameters: [{ name: 'customer_id', column: 'customer_id', kind: 'integer' }], limit: 100, timeout_ms: 5000 }, null, 2))}>Inserir exemplo SQL Server</button>}
+          {connections.find(item => item.id === connectionId)?.kind === 'sqlite' && <button className="button outline" type="button" onClick={() => setNewOperationTemplate(JSON.stringify({ table: 'orders', columns: [{ name: 'id', kind: 'integer' }, { name: 'status', kind: 'text' }], parameters: [{ name: 'customer_id', column: 'customer_id', kind: 'integer' }], limit: 100, timeout_ms: 5000 }, null, 2))}>Inserir exemplo SQLite</button>}
           <textarea aria-label="Novo template JSON" className="code-editor" rows={10} spellCheck={false} value={newOperationTemplate} onChange={event => setNewOperationTemplate(event.target.value)} />
           <button className="button primary" disabled={busy}>Criar operação</button>
         </form>}

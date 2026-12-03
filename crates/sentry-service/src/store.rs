@@ -5,6 +5,7 @@ use crate::{
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use sentry_connectors::http::HttpEndpoint;
 use sentry_connectors::sql_server::SqlServerEndpoint;
+use sentry_connectors::sqlite::{validate_path as validate_sqlite_path, SqliteEndpoint};
 use sentry_domain::{IdentityKind, Role};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -383,6 +384,27 @@ impl Store {
         )
     }
 
+    pub fn create_sqlite_connection(
+        &self,
+        owner: &Principal,
+        name: String,
+        endpoint: SqliteEndpoint,
+        test_target: bool,
+    ) -> Result<ConnectionRecord, StoreError> {
+        let root =
+            std::env::var("SENTRY_SQLITE_ALLOWED_ROOT").map_err(|_| StoreError::Unavailable)?;
+        validate_sqlite_path(&endpoint, std::path::Path::new(&root), self.db.path())
+            .map_err(|_| StoreError::Invalid)?;
+        self.create_secret_connection(
+            owner,
+            name,
+            "sqlite",
+            serde_json::to_value(endpoint).map_err(internal)?,
+            "sqlite-readonly".into(),
+            test_target,
+        )
+    }
+
     fn create_secret_connection(
         &self,
         owner: &Principal,
@@ -469,6 +491,14 @@ impl Store {
                 }
                 serde_json::to_value(parsed).map_err(internal)?
             }
+            "sqlite" => {
+                let parsed: SqliteEndpoint = serde_json::from_str(&endpoint).map_err(internal)?;
+                let root = std::env::var("SENTRY_SQLITE_ALLOWED_ROOT")
+                    .map_err(|_| StoreError::Unavailable)?;
+                validate_sqlite_path(&parsed, std::path::Path::new(&root), self.db.path())
+                    .map_err(|_| StoreError::Unavailable)?;
+                serde_json::to_value(parsed).map_err(internal)?
+            }
             _ => return Err(StoreError::Unavailable),
         };
         Ok(ConnectionRecord {
@@ -478,6 +508,7 @@ impl Store {
                 "postgres" => "postgres",
                 "http" => "http",
                 "sql_server" => "sql_server",
+                "sqlite" => "sqlite",
                 _ => unreachable!(),
             },
             endpoint,

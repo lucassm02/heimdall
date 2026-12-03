@@ -145,6 +145,14 @@ fn review_template(
                 .collect(),
             risk::analyze_sql_server(&template),
         )),
+        OperationTemplate::Sqlite(template) => Ok((
+            template
+                .parameters
+                .iter()
+                .map(|item| item.name.clone())
+                .collect(),
+            risk::analyze_sqlite(&template),
+        )),
     }
 }
 

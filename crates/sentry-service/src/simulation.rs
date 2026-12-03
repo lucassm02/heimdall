@@ -144,6 +144,7 @@ impl Store {
                 )
             }
             OperationTemplate::SqlServer(_) => return Err(StoreError::Invalid),
+            OperationTemplate::Sqlite(_) => return Err(StoreError::Invalid),
         };
         let (policy_version, policy_json): (i64, String) = db
             .query_row("SELECT version,rules_json FROM policies WHERE connection_id=?1 ORDER BY version DESC LIMIT 1", [&source_connection_id], |row| Ok((row.get(0)?,row.get(1)?)))
