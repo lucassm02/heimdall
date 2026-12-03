@@ -50,6 +50,24 @@ services:
       timeout: 5s
       retries: 20
 
+  redis-test:
+    image: redis:7.4-alpine
+    profiles: ["test-kv"]
+    command: ["redis-server", "--requirepass", "SentryRedis2026", "--save", ""]
+    ports:
+      - "127.0.0.1:6380:6379"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a SentryRedis2026 ping | grep -q PONG"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  memcached-test:
+    image: memcached:1.6-alpine
+    profiles: ["test-kv"]
+    ports:
+      - "127.0.0.1:11212:11211"
+
 volumes:
   sentry-data:
   postgres-test-data:

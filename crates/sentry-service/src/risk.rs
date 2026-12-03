@@ -1,6 +1,7 @@
 //! Deterministic advisory analysis. Authorization remains in the policy engine.
 use crate::operations::ReadTemplate;
 use sentry_connectors::http::{HttpEffect, HttpTemplate};
+use sentry_connectors::key_value::{KeyValueTemplate, Protocol};
 use sentry_connectors::mongo::MongoTemplate;
 use sentry_connectors::sql_server::SqlServerTemplate;
 use sentry_connectors::sqlite::SqliteTemplate;
@@ -193,6 +194,38 @@ pub fn analyze_sqlite(template: &SqliteTemplate) -> RiskReport {
         limitations: vec![
             "sqlite_query_cost_and_row_distribution_are_not_predicted",
             "approved_external_file_must_remain_outside_the_private_data_directory",
+        ],
+    }
+}
+
+pub fn analyze_key_value(template: &KeyValueTemplate, protocol: Protocol) -> RiskReport {
+    if !template.valid(protocol) {
+        return RiskReport {
+            version: 1,
+            capacity: "unknown",
+            scope: "unknown",
+            effect: "unknown",
+            level: "unclassified",
+            classified: false,
+            reasons: vec!["unsupported_key_value_template"],
+            limitations: vec!["unclassified_operations_require_explicit_policy_review"],
+        };
+    }
+    RiskReport {
+        version: 1,
+        capacity: "read",
+        scope: "fixed_key_prefix",
+        effect: "remote_read",
+        level: if template.max_keys > 8 || template.max_value_bytes > 8192 {
+            "medium"
+        } else {
+            "low"
+        },
+        classified: true,
+        reasons: vec!["bounded_key_lookup"],
+        limitations: vec![
+            "local_cancel_does_not_confirm_remote_interruption",
+            "key_lookup_cost_and_value_sensitivity_are_not_predicted",
         ],
     }
 }

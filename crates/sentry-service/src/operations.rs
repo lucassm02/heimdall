@@ -4,6 +4,7 @@ use crate::{
 };
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use sentry_connectors::http::HttpTemplate;
+use sentry_connectors::key_value::{KeyValueTemplate, Protocol};
 use sentry_connectors::mongo::MongoTemplate;
 use sentry_connectors::sql_server::SqlServerTemplate;
 use sentry_connectors::sqlite::SqliteTemplate;
@@ -61,6 +62,8 @@ pub enum OperationTemplate {
     SqlServer(SqlServerTemplate),
     Sqlite(SqliteTemplate),
     Mongo(MongoTemplate),
+    Redis(KeyValueTemplate),
+    Memcached(KeyValueTemplate),
 }
 
 impl OperationTemplate {
@@ -106,6 +109,23 @@ impl OperationTemplate {
                 }
                 Ok(Self::Mongo(template))
             }
+            "redis" | "memcached" => {
+                let template: KeyValueTemplate =
+                    serde_json::from_value(value.clone()).map_err(|_| StoreError::Invalid)?;
+                let protocol = if kind == "redis" {
+                    Protocol::Redis
+                } else {
+                    Protocol::Memcached
+                };
+                if !template.valid(protocol) {
+                    return Err(StoreError::Invalid);
+                }
+                Ok(if protocol == Protocol::Redis {
+                    Self::Redis(template)
+                } else {
+                    Self::Memcached(template)
+                })
+            }
             _ => Err(StoreError::Unavailable),
         }
     }
@@ -117,6 +137,8 @@ impl OperationTemplate {
             Self::SqlServer(value) => value.accepts(parameters),
             Self::Sqlite(value) => value.accepts(parameters),
             Self::Mongo(value) => value.accepts(parameters),
+            Self::Redis(value) => value.keys(parameters, Protocol::Redis).is_some(),
+            Self::Memcached(value) => value.keys(parameters, Protocol::Memcached).is_some(),
         }
     }
 
@@ -127,6 +149,9 @@ impl OperationTemplate {
             Self::SqlServer(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
             Self::Sqlite(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
             Self::Mongo(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
+            Self::Redis(value) | Self::Memcached(value) => {
+                (value.timeout_ms.div_ceil(1000) + 5) as i64
+            }
         }
     }
 }

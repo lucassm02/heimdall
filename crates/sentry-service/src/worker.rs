@@ -110,6 +110,27 @@ pub async fn run_read(binary: &Path, store: Arc<Store>, job: ReservedJob) -> io:
             result_policy: job.result_policy.clone(),
             deadline_epoch: job.deadline_epoch,
         },
+        JobTarget::KeyValue {
+            protocol,
+            endpoint,
+            template,
+        } => WorkerCommand::ExecuteKeyValue {
+            contract_version: CONTRACT_VERSION,
+            correlation_id: job.correlation_id,
+            attempt_id: job.attempt_id,
+            protocol: if *protocol == sentry_connectors::key_value::Protocol::Redis {
+                "redis"
+            } else {
+                "memcached"
+            }
+            .into(),
+            endpoint: serde_json::to_value(endpoint).map_err(io::Error::other)?,
+            password: job.password.to_string(),
+            template: serde_json::to_value(template).map_err(io::Error::other)?,
+            parameters: job.parameters.clone(),
+            result_policy: job.result_policy.clone(),
+            deadline_epoch: job.deadline_epoch,
+        },
     };
     let wire = Zeroizing::new(serde_json::to_vec(&command).map_err(io::Error::other)?);
     match &mut command {
@@ -117,6 +138,7 @@ pub async fn run_read(binary: &Path, store: Arc<Store>, job: ReservedJob) -> io:
         WorkerCommand::ExecuteHttp { bearer, .. } => bearer.zeroize(),
         WorkerCommand::ExecuteSqlServer { password, .. } => password.zeroize(),
         WorkerCommand::ExecuteMongo { password, .. } => password.zeroize(),
+        WorkerCommand::ExecuteKeyValue { password, .. } => password.zeroize(),
         _ => {}
     }
     worker._stdin.write_all(&wire).await?;

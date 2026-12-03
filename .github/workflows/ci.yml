@@ -39,10 +39,20 @@ jobs:
         options: >-
           --health-cmd "mongosh --quiet --username root --password SentryMongoRoot2026 --authenticationDatabase admin --eval 'db.adminCommand({ping:1})' || exit 1"
           --health-interval 5s --health-timeout 5s --health-retries 20
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+      memcached:
+        image: memcached:1.6-alpine
+        ports:
+          - 11211:11211
     env:
       SENTRY_TEST_PG_URL: postgres://sentry_test:sentry_test@127.0.0.1:5432/sentry_test
       SENTRY_TEST_MSSQL_PORT: 1433
       SENTRY_TEST_MONGO_PORT: 27017
+      SENTRY_TEST_REDIS_PORT: 6379
+      SENTRY_TEST_MEMCACHED_PORT: 11211
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -71,6 +81,8 @@ jobs:
         run: bash scripts/mongo_fixture.sh
         env:
           SENTRY_TEST_MONGO_CONTAINER: ${{ job.services.mongo.id }}
+      - name: Seed key-value conformance fixtures
+        run: bash scripts/key_value_fixture.sh
       - run: cargo test -p sentry-connectors -- --ignored
       - run: cargo build --workspace
       - name: Smoke test service and persistence

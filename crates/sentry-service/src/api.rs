@@ -27,6 +27,7 @@ use axum::{
 };
 use futures_util::stream;
 use sentry_connectors::http::HttpEndpoint;
+use sentry_connectors::key_value::KeyValueEndpoint;
 use sentry_connectors::mongo::MongoEndpoint;
 use sentry_connectors::sql_server::SqlServerEndpoint;
 use sentry_connectors::sqlite::SqliteEndpoint;
@@ -362,6 +363,22 @@ async fn create_connection(
             store.create_mongo_connection(
                 &actor,
                 body.name,
+                endpoint,
+                body.password,
+                body.test_target,
+            )
+        }
+        "redis" | "memcached" => {
+            let endpoint: KeyValueEndpoint =
+                serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
+            store.create_key_value_connection(
+                &actor,
+                body.name,
+                if body.kind == "redis" {
+                    "redis"
+                } else {
+                    "memcached"
+                },
                 endpoint,
                 body.password,
                 body.test_target,

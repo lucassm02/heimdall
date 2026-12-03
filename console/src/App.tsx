@@ -25,11 +25,12 @@ const label = (value: string) => translations[value] ?? value.replaceAll('_', ' 
 const short = (value: string) => value.length > 16 ? `${value.slice(0, 8)}…${value.slice(-4)}` : value
 const destination = (endpoint: Connection['endpoint']) => 'database' in endpoint
   ? `${endpoint.host}:${endpoint.port}/${endpoint.database}`
-  : 'path' in endpoint ? endpoint.path : `${endpoint.scheme}://${endpoint.host}:${endpoint.port}${endpoint.base_path}`
+  : 'path' in endpoint ? endpoint.path : 'scheme' in endpoint ? `${endpoint.scheme}://${endpoint.host}:${endpoint.port}${endpoint.base_path}` : `${endpoint.host}:${endpoint.port}`
 const templateSummary = (template: Template) => 'table' in template
   ? `${template.table} · ${template.columns.map(column => typeof column === 'string' ? column : column.name).join(', ')}`
   : 'collection' in template ? `${template.collection} · ${template.columns.map(column => column.name).join(', ')}`
-    : `${template.method.toUpperCase()} ${template.path} · ${template.effect}`
+    : 'command' in template ? `${template.command.toUpperCase()} ${template.key_prefix}* · até ${template.max_keys} chaves`
+      : `${template.method.toUpperCase()} ${template.path} · ${template.effect}`
 const date = (value: string | number) => new Date(typeof value === 'number' ? value * 1000 : `${value.replace(' ', 'T')}Z`).toLocaleString('pt-BR')
 const terminal = new Set(['completed', 'failed', 'denied', 'cancelled_confirmed', 'outcome_unknown'])
 
@@ -74,6 +75,7 @@ function App() {
   const [newSqlConnection, setNewSqlConnection] = useState({ name: '', host: '127.0.0.1', port: 1433, database: '', username: '', password: '', test_target: false })
   const [newSqliteConnection, setNewSqliteConnection] = useState({ name: '', path: '' })
   const [newMongoConnection, setNewMongoConnection] = useState({ name: '', host: '127.0.0.1', port: 27017, database: '', username: '', password: '' })
+  const [newKeyValueConnection, setNewKeyValueConnection] = useState({ kind: 'redis', name: '', host: '127.0.0.1', port: 6379, password: '' })
   const [grant, setGrant] = useState({ connection_id: '', identity_id: '', role: 'execute' })
   const [newOperationName, setNewOperationName] = useState('')
   const [newOperationTemplate, setNewOperationTemplate] = useState(JSON.stringify({ table: 'approved_table', columns: ['id'], parameters: [], limit: 100, transform_version: 1, transform: { kind: 'rows' } }, null, 2))
@@ -226,6 +228,17 @@ function App() {
     } catch { setNotice('Falha ao criar destino MongoDB. Use endereço local e credenciais válidas.') }
     finally { setBusy(false) }
   }
+  const addKeyValueConnection = async (event: FormEvent) => {
+    event.preventDefault(); setBusy(true)
+    try {
+      const { kind, name, password, ...endpoint } = newKeyValueConnection
+      const record = await post<Connection>(token, '/v1/connections', { kind, name, endpoint, password })
+      setConnections(current => [...current, record]); setConnectionId(record.id)
+      setNewKeyValueConnection({ kind: 'redis', name: '', host: '127.0.0.1', port: 6379, password: '' })
+      setNotice('Destino de chave e valor criado. Defina comandos permitidos e política antes de executar.')
+    } catch { setNotice('Falha ao criar destino. Use endereço local e senha para Redis.') }
+    finally { setBusy(false) }
+  }
   const testConnection = async (id: string) => {
     try {
       const result = await post<{ ok: boolean }>(token, `/v1/connections/${id}/test`)
@@ -327,7 +340,7 @@ function App() {
             <small>{item.risk.capacity} · {item.risk.scope} · {item.risk.effect}</small>
           </div></li>)}</ol>
         </div>}
-        {view === 'operations' && editing && !['sql_server', 'sqlite', 'mongo'].includes(connections.find(item => item.id === connectionId)?.kind ?? '') && <div className="panel form-panel">
+        {view === 'operations' && editing && !['sql_server', 'sqlite', 'mongo', 'redis', 'memcached'].includes(connections.find(item => item.id === connectionId)?.kind ?? '') && <div className="panel form-panel">
           <p className="eyebrow">SIMULAÇÃO SEGREGADA</p><h3>Executar amostra no destino de teste</h3>
           <p className="muted">Usa somente credenciais da conexão de teste. A amostra é limitada a 1.000 linhas e nunca autoriza a operação.</p>
           <label className="field">Destino de teste<select value={simulationTarget} onChange={event => setSimulationTarget(event.target.value)}>
@@ -342,6 +355,7 @@ function App() {
         {view === 'operations' && editing && connections.find(item => item.id === connectionId)?.kind === 'sql_server' && <div className="panel form-panel"><p className="eyebrow">CAPACIDADE SQL SERVER</p><p className="muted">Leituras parametrizadas e cancelamento confirmado no servidor estão disponíveis. A simulação segregada deste conector ainda não está disponível.</p></div>}
         {view === 'operations' && editing && connections.find(item => item.id === connectionId)?.kind === 'sqlite' && <div className="panel form-panel"><p className="eyebrow">CAPACIDADE SQLITE</p><p className="muted">Somente leitura de arquivos dentro da raiz autorizada. O motor local confirma interrupção, mas a simulação segregada ainda não está disponível.</p></div>}
         {view === 'operations' && editing && connections.find(item => item.id === connectionId)?.kind === 'mongo' && <div className="panel form-panel"><p className="eyebrow">CAPACIDADE MONGODB</p><p className="muted">Leitura com campos projetados e filtros tipados; contagem agrupada limitada pela varredura declarada. O cancelamento interrompe a entrega local após a chamada atual do driver. A simulação segregada ainda não está disponível.</p></div>}
+        {view === 'operations' && editing && ['redis', 'memcached'].includes(connections.find(item => item.id === connectionId)?.kind ?? '') && <div className="panel form-panel"><p className="eyebrow">CAPACIDADE CHAVE E VALOR</p><p className="muted">Somente GET; Redis também aceita MGET. Prefixo, quantidade de chaves, tamanho por valor e tempo são fixados no template. O cancelamento interrompe a entrega local, sem confirmação remota. A simulação segregada ainda não está disponível.</p></div>}
         {view === 'connections' && admin && <form className="panel form-panel" onSubmit={addHttpConnection}>
           <p className="eyebrow">DESTINO HTTP</p><h3>Adicionar API REST</h3>
           <p className="muted">Use um IP explícito. Caminho e cabeçalhos de cada chamada são fixados na revisão da operação.</p>
@@ -378,6 +392,12 @@ function App() {
           <div className="form-grid"><Field title="Nome" value={newMongoConnection.name} change={value => setNewMongoConnection({ ...newMongoConnection, name: value })} /><Field title="IP" value={newMongoConnection.host} change={value => setNewMongoConnection({ ...newMongoConnection, host: value })} /><Field title="Porta" value={String(newMongoConnection.port)} change={value => setNewMongoConnection({ ...newMongoConnection, port: Number(value) })} type="number" /><Field title="Banco" value={newMongoConnection.database} change={value => setNewMongoConnection({ ...newMongoConnection, database: value })} /><Field title="Usuário" value={newMongoConnection.username} change={value => setNewMongoConnection({ ...newMongoConnection, username: value })} /><Field title="Senha" value={newMongoConnection.password} change={value => setNewMongoConnection({ ...newMongoConnection, password: value })} type="password" /></div>
           <button className="button primary" disabled={busy}>Criar destino MongoDB</button>
         </form>}
+        {view === 'connections' && admin && <form className="panel form-panel" onSubmit={addKeyValueConnection}>
+          <p className="eyebrow">DESTINO CHAVE E VALOR</p><h3>Adicionar Redis ou Memcached</h3>
+          <p className="muted">Use endereço local. Redis exige senha; Memcached usa apenas acesso local e não recebe credencial.</p>
+          <div className="form-grid"><label className="field">Protocolo<select value={newKeyValueConnection.kind} onChange={event => setNewKeyValueConnection({ ...newKeyValueConnection, kind: event.target.value, port: event.target.value === 'redis' ? 6379 : 11211 })}><option value="redis">Redis</option><option value="memcached">Memcached</option></select></label><Field title="Nome" value={newKeyValueConnection.name} change={value => setNewKeyValueConnection({ ...newKeyValueConnection, name: value })} /><Field title="IP" value={newKeyValueConnection.host} change={value => setNewKeyValueConnection({ ...newKeyValueConnection, host: value })} /><Field title="Porta" value={String(newKeyValueConnection.port)} change={value => setNewKeyValueConnection({ ...newKeyValueConnection, port: Number(value) })} type="number" />{newKeyValueConnection.kind === 'redis' && <Field title="Senha" value={newKeyValueConnection.password} change={value => setNewKeyValueConnection({ ...newKeyValueConnection, password: value })} type="password" />}</div>
+          <button className="button primary" disabled={busy}>Criar destino</button>
+        </form>}
         {view === 'connections' && admin && <form className="panel form-panel" onSubmit={grantRole}>
           <p className="eyebrow">ACESSO POR CONEXÃO</p><h3>Conceder papel a uma identidade</h3>
           <p className="muted">A identidade precisa possuir o papel antes da concessão.</p>
@@ -395,6 +415,7 @@ function App() {
           {connections.find(item => item.id === connectionId)?.kind === 'sql_server' && <button className="button outline" type="button" onClick={() => setNewOperationTemplate(JSON.stringify({ table: 'orders', columns: [{ name: 'id', kind: 'integer' }, { name: 'status', kind: 'text' }], parameters: [{ name: 'customer_id', column: 'customer_id', kind: 'integer' }], limit: 100, timeout_ms: 5000 }, null, 2))}>Inserir exemplo SQL Server</button>}
           {connections.find(item => item.id === connectionId)?.kind === 'sqlite' && <button className="button outline" type="button" onClick={() => setNewOperationTemplate(JSON.stringify({ table: 'orders', columns: [{ name: 'id', kind: 'integer' }, { name: 'status', kind: 'text' }], parameters: [{ name: 'customer_id', column: 'customer_id', kind: 'integer' }], limit: 100, timeout_ms: 5000 }, null, 2))}>Inserir exemplo SQLite</button>}
           {connections.find(item => item.id === connectionId)?.kind === 'mongo' && <button className="button outline" type="button" onClick={() => setNewOperationTemplate(JSON.stringify({ collection: 'orders', columns: [{ name: 'status', kind: 'text' }, { name: 'paid', kind: 'boolean' }], parameters: [{ name: 'customer_id', field: 'customer_id', kind: 'integer' }], limit: 100, timeout_ms: 5000 }, null, 2))}>Inserir exemplo MongoDB</button>}
+          {['redis', 'memcached'].includes(connections.find(item => item.id === connectionId)?.kind ?? '') && <button className="button outline" type="button" onClick={() => setNewOperationTemplate(JSON.stringify({ command: connections.find(item => item.id === connectionId)?.kind === 'redis' ? 'mget' : 'get', key_prefix: 'orders:', max_keys: 8, max_value_bytes: 4096, timeout_ms: 1000 }, null, 2))}>Inserir exemplo de chaves</button>}
           <textarea aria-label="Novo template JSON" className="code-editor" rows={10} spellCheck={false} value={newOperationTemplate} onChange={event => setNewOperationTemplate(event.target.value)} />
           <button className="button primary" disabled={busy}>Criar operação</button>
         </form>}

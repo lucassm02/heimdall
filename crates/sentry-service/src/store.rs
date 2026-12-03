@@ -4,6 +4,7 @@ use crate::{
 };
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use sentry_connectors::http::HttpEndpoint;
+use sentry_connectors::key_value::KeyValueEndpoint;
 use sentry_connectors::mongo::MongoEndpoint;
 use sentry_connectors::sql_server::SqlServerEndpoint;
 use sentry_connectors::sqlite::{validate_path as validate_sqlite_path, SqliteEndpoint};
@@ -427,6 +428,33 @@ impl Store {
         )
     }
 
+    pub fn create_key_value_connection(
+        &self,
+        owner: &Principal,
+        name: String,
+        kind: &'static str,
+        endpoint: KeyValueEndpoint,
+        secret: String,
+        test_target: bool,
+    ) -> Result<ConnectionRecord, StoreError> {
+        if !endpoint.valid() || !matches!(kind, "redis" | "memcached") {
+            return Err(StoreError::Invalid);
+        }
+        let secret = if kind == "memcached" {
+            "memcached-unauthenticated".into()
+        } else {
+            secret
+        };
+        self.create_secret_connection(
+            owner,
+            name,
+            kind,
+            serde_json::to_value(endpoint).map_err(internal)?,
+            secret,
+            test_target,
+        )
+    }
+
     fn create_secret_connection(
         &self,
         owner: &Principal,
@@ -528,6 +556,13 @@ impl Store {
                 }
                 serde_json::to_value(parsed).map_err(internal)?
             }
+            "redis" | "memcached" => {
+                let parsed: KeyValueEndpoint = serde_json::from_str(&endpoint).map_err(internal)?;
+                if !parsed.valid() {
+                    return Err(StoreError::Unavailable);
+                }
+                serde_json::to_value(parsed).map_err(internal)?
+            }
             _ => return Err(StoreError::Unavailable),
         };
         Ok(ConnectionRecord {
@@ -539,6 +574,8 @@ impl Store {
                 "sql_server" => "sql_server",
                 "sqlite" => "sqlite",
                 "mongo" => "mongo",
+                "redis" => "redis",
+                "memcached" => "memcached",
                 _ => unreachable!(),
             },
             endpoint,

@@ -4,6 +4,7 @@ use crate::{
 };
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use sentry_connectors::http::{HttpEffect, HttpEndpoint, HttpTemplate};
+use sentry_connectors::key_value::{KeyValueEndpoint, KeyValueTemplate, Protocol};
 use sentry_connectors::mongo::{MongoEndpoint, MongoTemplate};
 use sentry_connectors::sql_server::{SqlServerEndpoint, SqlServerTemplate};
 use sentry_connectors::sqlite::{
@@ -68,6 +69,11 @@ pub enum JobTarget {
     Mongo {
         endpoint: MongoEndpoint,
         template: MongoTemplate,
+    },
+    KeyValue {
+        protocol: Protocol,
+        endpoint: KeyValueEndpoint,
+        template: KeyValueTemplate,
     },
 }
 
@@ -200,6 +206,17 @@ impl Store {
                 endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
                 template,
             },
+            OperationTemplate::Redis(template) | OperationTemplate::Memcached(template) => {
+                JobTarget::KeyValue {
+                    protocol: if kind == "redis" {
+                        Protocol::Redis
+                    } else {
+                        Protocol::Memcached
+                    },
+                    endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
+                    template,
+                }
+            }
         };
         let allowed_target = match &target {
             JobTarget::Postgres { endpoint, .. } => endpoint.is_loopback(),
@@ -212,6 +229,7 @@ impl Store {
                 ..
             } => validate_sqlite_path(endpoint, allowed_root, protected_db).is_ok(),
             JobTarget::Mongo { endpoint, .. } => endpoint.valid(),
+            JobTarget::KeyValue { endpoint, .. } => endpoint.valid(),
         };
         if !allowed_target {
             tx.execute(
@@ -396,6 +414,11 @@ impl Store {
                 BTreeMap::new(),
                 template.limit as usize,
             ),
+            OperationTemplate::Redis(template) | OperationTemplate::Memcached(template) => (
+                vec!["key".into(), "value".into()],
+                BTreeMap::new(),
+                template.max_keys as usize,
+            ),
         };
         let policy: crate::policy::PolicySet =
             serde_json::from_str(&policy_json).map_err(internal)?;
@@ -555,6 +578,9 @@ impl Store {
                     "rows",
                     1,
                 ),
+                OperationTemplate::Redis(_) | OperationTemplate::Memcached(_) => {
+                    ("complete", false, "key_values", 1)
+                }
             };
             tx.execute("INSERT INTO result_metadata(id,connection_id,request_id,summary_json) VALUES (?1,?2,?1,?3)",params![id,connection_id,serde_json::json!({"row_count":safe_rows,"byte_count":safe_bytes,"batch_count":last_batch,"complete":true,"transform_version":transform_version,"transform":transform,"coverage":coverage,"partial":partial,"units":"rows"}).to_string()]).map_err(internal)?;
         } else if last_batch > 0 {

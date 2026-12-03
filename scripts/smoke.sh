@@ -557,6 +557,35 @@ if [[ -n "${SENTRY_TEST_MONGO_PORT:-}" ]]; then
   mongo_aggregate_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$mongo_aggregate_request_id/page?limit=10&max_bytes=4096")
   [[ "$mongo_aggregate_page" == *'"total":1'* && "$mongo_aggregate_page" == *'"partial":true'* && "$mongo_aggregate_page" == *'"kind":"bounded_scan"'* ]]
 fi
+if [[ -n "${SENTRY_TEST_REDIS_PORT:-}" && -n "${SENTRY_TEST_MEMCACHED_PORT:-}" ]]; then
+  for kv_kind in redis memcached; do
+    if [[ "$kv_kind" == redis ]]; then
+      kv_port=$SENTRY_TEST_REDIS_PORT
+      kv_secret=',"password":"SentryRedis2026"'
+      kv_command=mget
+    else
+      kv_port=$SENTRY_TEST_MEMCACHED_PORT
+      kv_secret=''
+      kv_command=get
+    fi
+    kv_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"kind\":\"$kv_kind\",\"name\":\"Controlled $kv_kind\",\"endpoint\":{\"host\":\"127.0.0.1\",\"port\":$kv_port}$kv_secret}" http://127.0.0.1:18080/v1/connections)
+    kv_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$kv_connection")
+    [[ -n "$kv_connection_id" && "$kv_connection" == *"\"kind\":\"$kv_kind\""* && "$kv_connection" != *SentryRedis2026* ]]
+    curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$kv_connection_id/grants >/dev/null
+    kv_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"name\":\"$kv_kind read\",\"template\":{\"command\":\"$kv_command\",\"key_prefix\":\"orders:\",\"max_keys\":2,\"max_value_bytes\":1024,\"timeout_ms\":1000}}" http://127.0.0.1:18080/v1/connections/$kv_connection_id/operations)
+    kv_operation_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$kv_operation")
+    [[ -n "$kv_operation_id" ]]
+    kv_bad_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Bad command","template":{"command":"flushall","key_prefix":"orders:","max_keys":2,"max_value_bytes":1024,"timeout_ms":1000}}' http://127.0.0.1:18080/v1/connections/$kv_connection_id/operations)
+    [[ "$kv_bad_status" == 400 ]]
+    curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$kv_operation_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$kv_connection_id/policy >/dev/null
+    kv_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$kv_connection_id\",\"operation_id\":\"$kv_operation_id\",\"revision\":1,\"parameters\":{\"keys\":[\"7\",\"8\"]},\"purpose\":\"key value smoke\",\"idempotency_key\":\"$kv_kind-get\",\"deadline_epoch\":$(( $(date +%s) + 5 ))}"
+    kv_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$kv_body" http://127.0.0.1:18080/v1/requests)
+    kv_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$kv_request")
+    wait_http_state "$kv_request_id" completed
+    kv_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$kv_request_id/page?limit=10&max_bytes=4096")
+    [[ "$kv_page" == *'"key":"orders:7"'* && "$kv_page" == *'"value":"open"'* && "$kv_page" == *'"key":"orders:8"'* && "$kv_page" == *'"value":"paid"'* ]]
+  done
+fi
 if [[ -n "${SENTRY_TEST_MSSQL_PORT:-}" ]]; then
   sql_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"kind\":\"sql_server\",\"name\":\"Controlled SQL Server\",\"endpoint\":{\"host\":\"127.0.0.1\",\"port\":$SENTRY_TEST_MSSQL_PORT,\"database\":\"sentry_test\",\"username\":\"sentry_reader\"},\"password\":\"SentryReader!2026\"}" http://127.0.0.1:18080/v1/connections)
   sql_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$sql_connection")

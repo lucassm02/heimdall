@@ -161,6 +161,14 @@ fn review_template(
                 .collect(),
             risk::analyze_mongo(&template),
         )),
+        OperationTemplate::Redis(template) => Ok((
+            vec!["keys".into()],
+            risk::analyze_key_value(&template, sentry_connectors::key_value::Protocol::Redis),
+        )),
+        OperationTemplate::Memcached(template) => Ok((
+            vec!["keys".into()],
+            risk::analyze_key_value(&template, sentry_connectors::key_value::Protocol::Memcached),
+        )),
     }
 }
 
