@@ -35,6 +35,9 @@ if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   if [[ -z "${SENTRY_TEST_SOAP_PORT:-}" ]]; then
     ignored_args+=(--skip soap::)
   fi
+  if [[ -z "${SENTRY_TEST_GRPC_PORT:-}" ]]; then
+    ignored_args+=(--skip grpc::)
+  fi
   cargo test -p sentry-connectors -- "${ignored_args[@]}"
 fi
 cargo build --workspace

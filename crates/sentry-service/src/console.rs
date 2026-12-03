@@ -219,6 +219,9 @@ fn review_template(
                 .collect(),
             risk::analyze_soap(&template),
         )),
+        OperationTemplate::Grpc(template) => {
+            Ok((vec!["customer_id".into()], risk::analyze_grpc(&template)))
+        }
     }
 }
 

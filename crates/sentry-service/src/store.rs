@@ -7,6 +7,7 @@ use sentry_connectors::cassandra::CassandraEndpoint;
 use sentry_connectors::dynamodb::DynamoEndpoint;
 use sentry_connectors::elasticsearch::ElasticsearchEndpoint;
 use sentry_connectors::graphql::GraphQlEndpoint;
+use sentry_connectors::grpc::GrpcEndpoint;
 use sentry_connectors::http::HttpEndpoint;
 use sentry_connectors::key_value::KeyValueEndpoint;
 use sentry_connectors::mongo::MongoEndpoint;
@@ -541,6 +542,32 @@ impl Store {
         )
     }
 
+    pub fn create_grpc_connection(
+        &self,
+        owner: &Principal,
+        name: String,
+        endpoint: GrpcEndpoint,
+        bearer: String,
+        test_target: bool,
+    ) -> Result<ConnectionRecord, StoreError> {
+        if !endpoint.valid() || (endpoint.bearer && (bearer.is_empty() || bearer.len() > 4096)) {
+            return Err(StoreError::Invalid);
+        }
+        let secret = if endpoint.bearer {
+            bearer
+        } else {
+            "grpc-local".into()
+        };
+        self.create_secret_connection(
+            owner,
+            name,
+            "grpc",
+            serde_json::to_value(endpoint).map_err(internal)?,
+            secret,
+            test_target,
+        )
+    }
+
     pub fn create_sqlite_connection(
         &self,
         owner: &Principal,
@@ -771,6 +798,13 @@ impl Store {
                 }
                 serde_json::to_value(parsed).map_err(internal)?
             }
+            "grpc" => {
+                let parsed: GrpcEndpoint = serde_json::from_str(&endpoint).map_err(internal)?;
+                if !parsed.valid() {
+                    return Err(StoreError::Unavailable);
+                }
+                serde_json::to_value(parsed).map_err(internal)?
+            }
             "sqlite" => {
                 let parsed: SqliteEndpoint = serde_json::from_str(&endpoint).map_err(internal)?;
                 let root = std::env::var("SENTRY_SQLITE_ALLOWED_ROOT")
@@ -817,6 +851,7 @@ impl Store {
                 "dynamodb" => "dynamodb",
                 "graphql" => "graphql",
                 "soap" => "soap",
+                "grpc" => "grpc",
                 "sqlite" => "sqlite",
                 "mongo" => "mongo",
                 "redis" => "redis",

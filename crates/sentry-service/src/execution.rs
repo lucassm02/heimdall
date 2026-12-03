@@ -7,6 +7,7 @@ use sentry_connectors::cassandra::{CassandraEndpoint, CassandraTemplate};
 use sentry_connectors::dynamodb::{DynamoEndpoint, DynamoTemplate};
 use sentry_connectors::elasticsearch::{ElasticsearchEndpoint, ElasticsearchTemplate};
 use sentry_connectors::graphql::{GraphQlEndpoint, GraphQlTemplate};
+use sentry_connectors::grpc::{GrpcEndpoint, GrpcTemplate};
 use sentry_connectors::http::{HttpEffect, HttpEndpoint, HttpTemplate};
 use sentry_connectors::key_value::{KeyValueEndpoint, KeyValueTemplate, Protocol};
 use sentry_connectors::mongo::{MongoEndpoint, MongoTemplate};
@@ -90,6 +91,10 @@ pub enum JobTarget {
     Soap {
         endpoint: SoapEndpoint,
         template: SoapTemplate,
+    },
+    Grpc {
+        endpoint: GrpcEndpoint,
+        template: GrpcTemplate,
     },
     Sqlite {
         endpoint: SqliteEndpoint,
@@ -268,6 +273,10 @@ impl Store {
                 endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
                 template,
             },
+            OperationTemplate::Grpc(template) => JobTarget::Grpc {
+                endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
+                template,
+            },
             OperationTemplate::Sqlite(template) => JobTarget::Sqlite {
                 endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
                 template,
@@ -307,6 +316,7 @@ impl Store {
             JobTarget::DynamoDb { endpoint, .. } => endpoint.valid(),
             JobTarget::GraphQl { endpoint, .. } => endpoint.valid(),
             JobTarget::Soap { endpoint, .. } => endpoint.valid(),
+            JobTarget::Grpc { endpoint, .. } => endpoint.valid(),
             JobTarget::Sqlite {
                 endpoint,
                 allowed_root,
@@ -568,6 +578,11 @@ impl Store {
                 BTreeMap::new(),
                 template.limit as usize,
             ),
+            OperationTemplate::Grpc(template) => (
+                template.field_names(),
+                BTreeMap::new(),
+                template.limit as usize,
+            ),
             OperationTemplate::Sqlite(template) => (
                 template.column_names(),
                 BTreeMap::new(),
@@ -806,6 +821,16 @@ impl Store {
                     "rows",
                     1,
                 ),
+                OperationTemplate::Grpc(template) => (
+                    if safe_rows < template.limit as i64 {
+                        "complete"
+                    } else {
+                        "limited"
+                    },
+                    safe_rows >= template.limit as i64,
+                    "rows",
+                    1,
+                ),
                 OperationTemplate::Sqlite(template) => (
                     if safe_rows < template.limit as i64 {
                         "complete"
@@ -1009,6 +1034,7 @@ impl Store {
             let uncertain_effect = match OperationTemplate::parse(&kind, &value)? {
                 OperationTemplate::Http(template) => template.effect == HttpEffect::ExternalWrite,
                 OperationTemplate::Soap(_) => true,
+                OperationTemplate::Grpc(_) => true,
                 _ => false,
             };
             if uncertain_effect {

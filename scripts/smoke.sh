@@ -875,6 +875,39 @@ if [[ -n "${SENTRY_TEST_SOAP_PORT:-}" ]]; then
   soap_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$soap_request_id/page?limit=10&max_bytes=4096")
   [[ "$soap_revoked_status" == 404 ]]
 fi
+if [[ -n "${SENTRY_TEST_GRPC_PORT:-}" ]]; then
+  grpc_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"kind\":\"grpc\",\"name\":\"Controlled gRPC\",\"endpoint\":{\"host\":\"127.0.0.1\",\"port\":$SENTRY_TEST_GRPC_PORT,\"bearer\":true},\"password\":\"sentry-grpc-token\"}" http://127.0.0.1:18080/v1/connections)
+  grpc_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$grpc_connection")
+  [[ -n "$grpc_connection_id" && "$grpc_connection" == *'"kind":"grpc"'* ]]
+  curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$grpc_connection_id/grants >/dev/null
+  grpc_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"gRPC orders","template":{"service":"sentry.orders.v1.OrderService","method":"ListOrders","effect":"read","fields":["status","paid"],"limit":10,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$grpc_connection_id/operations)
+  grpc_operation_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$grpc_operation")
+  [[ -n "$grpc_operation_id" ]]
+  grpc_unsafe_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Unsafe gRPC","template":{"service":"sentry.orders.v1.OrderService","method":"DeleteOrders","effect":"read","fields":["status"],"limit":10,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$grpc_connection_id/operations)
+  [[ "$grpc_unsafe_status" == 400 ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$grpc_operation_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$grpc_connection_id/policy >/dev/null
+  grpc_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$grpc_connection_id\",\"operation_id\":\"$grpc_operation_id\",\"revision\":1,\"parameters\":{\"customer_id\":7},\"purpose\":\"grpc smoke\",\"idempotency_key\":\"grpc-get\",\"deadline_epoch\":$(( $(date +%s) + 9 ))}"
+  grpc_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$grpc_body" http://127.0.0.1:18080/v1/requests)
+  grpc_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$grpc_request")
+  wait_http_state "$grpc_request_id" completed
+  grpc_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$grpc_request_id/page?limit=10&max_bytes=4096")
+  [[ "$grpc_page" == *'"status":"paid"'* && "$grpc_page" == *'"status":"pending"'* && "$grpc_page" == *'"paid":true'* ]]
+  grpc_slow_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"gRPC slow orders","template":{"service":"sentry.orders.v1.OrderService","method":"ListOrders","effect":"read","fields":["status","paid"],"limit":10,"timeout_ms":200}}' http://127.0.0.1:18080/v1/connections/$grpc_connection_id/operations)
+  grpc_slow_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$grpc_slow_operation")
+  [[ -n "$grpc_slow_id" ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$grpc_slow_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$grpc_connection_id/policy >/dev/null
+  grpc_slow_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$grpc_connection_id\",\"operation_id\":\"$grpc_slow_id\",\"revision\":1,\"parameters\":{\"customer_id\":77},\"purpose\":\"grpc uncertain smoke\",\"idempotency_key\":\"grpc-unknown\",\"deadline_epoch\":$(( $(date +%s) + 5 ))}"
+  grpc_slow_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$grpc_slow_body" http://127.0.0.1:18080/v1/requests)
+  grpc_slow_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$grpc_slow_request")
+  wait_http_state "$grpc_slow_request_id" outcome_unknown
+  grpc_retry_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"retry":true}' http://127.0.0.1:18080/v1/requests/$grpc_slow_request_id/reconcile)
+  [[ "$grpc_retry_status" == 409 ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"retry":false}' http://127.0.0.1:18080/v1/requests/$grpc_slow_request_id/reconcile >/dev/null
+  wait_http_state "$grpc_slow_request_id" failed
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$grpc_connection_id/revoke >/dev/null
+  grpc_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$grpc_request_id/page?limit=10&max_bytes=4096")
+  [[ "$grpc_revoked_status" == 404 ]]
+fi
 if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   curl --silent --max-time 3 --limit-rate 16 -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/results/$listing_request_id/stream >/dev/null &
   slow_consumer_pid=$!

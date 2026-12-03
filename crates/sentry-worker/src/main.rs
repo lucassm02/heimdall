@@ -4,6 +4,7 @@ use sentry_connectors::{
     dynamodb::{self, DynamoEndpoint, DynamoJob, DynamoTemplate},
     elasticsearch::{self, ElasticsearchEndpoint, ElasticsearchJob, ElasticsearchTemplate},
     graphql::{self, GraphQlEndpoint, GraphQlJob, GraphQlTemplate},
+    grpc::{self, GrpcEndpoint, GrpcJob, GrpcTemplate},
     http::{self, HttpEndpoint, HttpFailure, HttpJob, HttpTemplate},
     key_value::{self, KeyValueEndpoint, KeyValueJob, KeyValueTemplate, Protocol},
     mongo::{self, MongoEndpoint, MongoJob, MongoTemplate},
@@ -373,6 +374,36 @@ async fn main() -> io::Result<()> {
                                 }
                             });
                             let result = soap::execute(job, cancel_rx, batch_tx).await;
+                            let _ = forward.await;
+                            match result { Ok(count) => (ReadOutcome::Completed, count as u64), Err(value) => (value, 0) }
+                        } else { (ReadOutcome::Failed, 0) };
+                        let _ = finish_tx.send(WorkerEvent::ReadFinished { contract_version: CONTRACT_VERSION, correlation_id, attempt_id, outcome, row_count }).await;
+                    });
+                    None
+                }
+            }
+            Ok(WorkerCommand::ExecuteGrpc { contract_version, correlation_id, attempt_id, endpoint, password, template, parameters, result_policy, deadline_epoch }) => {
+                if contract_version != CONTRACT_VERSION || active.is_some() {
+                    Some(WorkerEvent::Rejected { contract_version: CONTRACT_VERSION, correlation_id, code: ErrorCode::InvalidRequest })
+                } else {
+                    let (cancel_tx, cancel_rx) = watch::channel(false);
+                    active = Some((attempt_id, cancel_tx));
+                    let tx = events_tx.clone();
+                    let finish_tx = events_tx.clone();
+                    tokio::spawn(async move {
+                        let _ = tx.send(WorkerEvent::ReadStarted { contract_version: CONTRACT_VERSION, correlation_id, attempt_id }).await;
+                        let parsed = serde_json::from_value::<GrpcEndpoint>(endpoint).ok().zip(serde_json::from_value::<GrpcTemplate>(template).ok());
+                        let (outcome, row_count) = if let Some((endpoint, template)) = parsed {
+                            let job = GrpcJob { endpoint, bearer: Zeroizing::new(password), template, parameters, result_policy, deadline_epoch };
+                            let (batch_tx, mut batch_rx) = mpsc::channel::<Vec<serde_json::Value>>(1);
+                            let forward = tokio::spawn(async move {
+                                let mut sequence = 0u32;
+                                while let Some(rows) = batch_rx.recv().await {
+                                    sequence += 1;
+                                    if tx.send(WorkerEvent::ReadBatch { contract_version: CONTRACT_VERSION, correlation_id, attempt_id, sequence, rows }).await.is_err() { break; }
+                                }
+                            });
+                            let result = grpc::execute(job, cancel_rx, batch_tx).await;
                             let _ = forward.await;
                             match result { Ok(count) => (ReadOutcome::Completed, count as u64), Err(value) => (value, 0) }
                         } else { (ReadOutcome::Failed, 0) };
