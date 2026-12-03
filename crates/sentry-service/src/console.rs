@@ -3,6 +3,7 @@ use crate::{
     api::{principal, run, ApiError},
     operations::{ReadTemplate, RequestRecord},
     policy::PolicySet,
+    risk::{self, RiskReport},
     store::{ConnectionRecord, PgEndpoint, Principal, Store, StoreError},
     AppState,
 };
@@ -23,6 +24,8 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/console/connections", get(connections))
         .route("/v1/console/connections/{id}/operations", get(operations))
         .route("/v1/console/connections/{id}/policy", get(policy))
+        .route("/v1/console/operations/{id}/revisions", get(revisions))
+        .route("/v1/console/operations/{id}/simulations", get(simulations))
         .route("/v1/console/requests", get(requests))
         .route("/v1/console/requests/{id}", get(request_detail))
 }
@@ -47,6 +50,19 @@ pub struct OperationView {
 pub struct PolicyView {
     version: i64,
     policy: PolicySet,
+}
+
+#[derive(Serialize)]
+pub struct RevisionView {
+    operation_id: String,
+    connection_id: String,
+    destination: PgEndpoint,
+    revision: i64,
+    author_id: Option<String>,
+    created_at: String,
+    template: ReadTemplate,
+    risk: RiskReport,
+    changed_fields: Vec<&'static str>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -86,6 +102,7 @@ pub struct RequestDetail {
     protected_parameters: Vec<String>,
     rule_class: String,
     risk_hint: &'static str,
+    risk: RiskReport,
     decision_valid_until_epoch: i64,
 }
 
@@ -164,6 +181,110 @@ impl Store {
         })
     }
 
+    pub fn console_revisions(
+        &self,
+        actor: &Principal,
+        operation_id: &str,
+    ) -> Result<Vec<RevisionView>, StoreError> {
+        operator(actor)?;
+        let db = self.db.connect().map_err(|_| StoreError::Internal)?;
+        let (connection_id, kind, endpoint_json): (String, String, String) = db
+            .query_row(
+                "SELECT c.id,c.kind,c.endpoint FROM operations o JOIN connections c ON c.id=o.connection_id WHERE o.id=?1 AND c.revoked_at IS NULL",
+                [operation_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|_| StoreError::Internal)?
+            .ok_or(StoreError::NotFound)?;
+        self.connection(actor, &connection_id)?;
+        let destination: PgEndpoint =
+            serde_json::from_str(&endpoint_json).map_err(|_| StoreError::Internal)?;
+        let mut stmt = db
+            .prepare("SELECT revision,author_id,created_at,definition_json FROM operation_revisions WHERE operation_id=?1 ORDER BY revision")
+            .map_err(|_| StoreError::Internal)?;
+        let rows = stmt
+            .query_map([operation_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(|_| StoreError::Internal)?;
+        let mut previous: Option<serde_json::Value> = None;
+        let mut revisions = Vec::new();
+        for row in rows {
+            let (revision, author_id, created_at, definition) =
+                row.map_err(|_| StoreError::Internal)?;
+            let template: ReadTemplate =
+                serde_json::from_str(&definition).map_err(|_| StoreError::Internal)?;
+            let current: serde_json::Value =
+                serde_json::from_str(&definition).map_err(|_| StoreError::Internal)?;
+            let changed_fields = [
+                "table",
+                "columns",
+                "aliases",
+                "parameters",
+                "limit",
+                "max_runtime_seconds",
+                "transform_version",
+                "transform",
+            ]
+            .into_iter()
+            .filter(|field| {
+                previous
+                    .as_ref()
+                    .is_some_and(|old| old.get(field) != current.get(field))
+            })
+            .collect();
+            revisions.push(RevisionView {
+                operation_id: operation_id.into(),
+                connection_id: connection_id.clone(),
+                destination: destination.clone(),
+                revision,
+                author_id,
+                created_at,
+                risk: risk::analyze(&kind, &template),
+                template,
+                changed_fields,
+            });
+            previous = Some(current);
+        }
+        Ok(revisions)
+    }
+
+    pub fn console_simulations(
+        &self,
+        actor: &Principal,
+        operation_id: &str,
+    ) -> Result<Vec<serde_json::Value>, StoreError> {
+        operator(actor)?;
+        let db = self.db.connect().map_err(|_| StoreError::Internal)?;
+        let connection_id: String = db
+            .query_row(
+                "SELECT connection_id FROM operations WHERE id=?1",
+                [operation_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| StoreError::Internal)?
+            .ok_or(StoreError::NotFound)?;
+        self.connection(actor, &connection_id)?;
+        let mut stmt = db
+            .prepare("SELECT verdict_json FROM simulation_runs WHERE operation_id=?1 ORDER BY created_at DESC,id DESC LIMIT 50")
+            .map_err(|_| StoreError::Internal)?;
+        let rows = stmt
+            .query_map([operation_id], |row| row.get::<_, String>(0))
+            .map_err(|_| StoreError::Internal)?;
+        rows.map(|row| {
+            serde_json::from_str(&row.map_err(|_| StoreError::Internal)?)
+                .map_err(|_| StoreError::Internal)
+        })
+        .collect()
+    }
+
     pub fn console_requests(
         &self,
         actor: &Principal,
@@ -235,7 +356,7 @@ impl Store {
             revision,
             deadline_epoch,
         ) = row;
-        let (state,created_at,decision,policy_version,valid_until,definition,endpoint_json,policy_json):(String,String,String,i64,i64,String,String,String)=db.query_row("SELECT r.state,r.created_at,d.decision,d.policy_version,d.valid_until_epoch,rev.definition_json,c.endpoint,p.rules_json FROM requests r JOIN decisions d ON d.request_id=r.id JOIN operation_revisions rev ON rev.operation_id=r.operation_id AND rev.revision=r.revision JOIN connections c ON c.id=r.connection_id JOIN policies p ON p.id=d.policy_id AND p.version=d.policy_version WHERE r.id=?1",[id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?))).map_err(|_|StoreError::Internal)?;
+        let (state,created_at,decision,policy_version,valid_until,definition,endpoint_json,policy_json,kind):(String,String,String,i64,i64,String,String,String,String)=db.query_row("SELECT r.state,r.created_at,d.decision,d.policy_version,d.valid_until_epoch,rev.definition_json,c.endpoint,p.rules_json,c.kind FROM requests r JOIN decisions d ON d.request_id=r.id JOIN operation_revisions rev ON rev.operation_id=r.operation_id AND rev.revision=r.revision JOIN connections c ON c.id=r.connection_id JOIN policies p ON p.id=d.policy_id AND p.version=d.policy_version WHERE r.id=?1",[id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?,row.get(8)?))).map_err(|_|StoreError::Internal)?;
         let template: ReadTemplate =
             serde_json::from_str(&definition).map_err(|_| StoreError::Internal)?;
         let policy: PolicySet =
@@ -293,6 +414,7 @@ impl Store {
                 .collect(),
             rule_class,
             risk_hint,
+            risk: risk::analyze(&kind, &template),
             decision_valid_until_epoch: valid_until,
         })
     }
@@ -344,6 +466,32 @@ async fn policy(
     let actor = principal(&state, &headers).await?;
     let record = run(state.store, move |store| store.console_policy(&actor, &id)).await?;
     Ok(([(CACHE_CONTROL, "no-store")], Json(record)))
+}
+
+async fn revisions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let actor = principal(&state, &headers).await?;
+    let records = run(state.store, move |store| {
+        store.console_revisions(&actor, &id)
+    })
+    .await?;
+    Ok(([(CACHE_CONTROL, "no-store")], Json(records)))
+}
+
+async fn simulations(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let actor = principal(&state, &headers).await?;
+    let records = run(state.store, move |store| {
+        store.console_simulations(&actor, &id)
+    })
+    .await?;
+    Ok(([(CACHE_CONTROL, "no-store")], Json(records)))
 }
 
 async fn requests(

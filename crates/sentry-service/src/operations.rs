@@ -42,15 +42,22 @@ pub struct ReadTemplate {
     pub aliases: BTreeMap<String, String>,
     pub parameters: Vec<ParameterSpec>,
     pub limit: u32,
+    #[serde(default = "default_max_runtime_seconds")]
+    pub max_runtime_seconds: u32,
     #[serde(default = "default_transform_version")]
     pub transform_version: u16,
     #[serde(default)]
     pub transform: Transform,
 }
 
+fn default_max_runtime_seconds() -> u32 {
+    86_400
+}
+
 impl ReadTemplate {
     pub fn valid(&self) -> bool {
         self.transform_version == TRANSFORM_VERSION
+            && (1..=86_400).contains(&self.max_runtime_seconds)
             && valid_identifier(&self.table)
             && !self.columns.is_empty()
             && self.columns.len() <= 20
@@ -205,7 +212,7 @@ impl Store {
             params![id, connection_id, name],
         )
         .map_err(internal)?;
-        tx.execute("INSERT INTO operation_revisions(operation_id,revision,definition_json,definition_hash) VALUES (?1,1,?2,?3)", params![id,definition,hash]).map_err(internal)?;
+        tx.execute("INSERT INTO operation_revisions(operation_id,revision,definition_json,definition_hash,author_id) VALUES (?1,1,?2,?3,?4)", params![id,definition,hash,actor.id]).map_err(internal)?;
         audit(
             &tx,
             connection_id,
@@ -244,7 +251,7 @@ impl Store {
         require_scope(&tx, actor, &connection_id, Role::Administer)?;
         let revision = current + 1;
         let definition = serde_json::to_string(&template).map_err(internal)?;
-        tx.execute("INSERT INTO operation_revisions(operation_id,revision,definition_json,definition_hash) VALUES (?1,?2,?3,?4)", params![operation_id,revision,definition,digest(definition.as_bytes())]).map_err(internal)?;
+        tx.execute("INSERT INTO operation_revisions(operation_id,revision,definition_json,definition_hash,author_id) VALUES (?1,?2,?3,?4,?5)", params![operation_id,revision,definition,digest(definition.as_bytes()),actor.id]).map_err(internal)?;
         tx.execute(
             "UPDATE operations SET current_revision=?1 WHERE id=?2",
             params![revision, operation_id],
@@ -398,18 +405,39 @@ impl Store {
         if !template.accepts(&input.parameters) {
             return Err(StoreError::Invalid);
         }
+        if input.deadline_epoch > now + i64::from(template.max_runtime_seconds) {
+            return Err(StoreError::Invalid);
+        }
         let (policy_id, version, rules_json) = latest_policy(&tx, &input.connection_id)?;
         let policy: PolicySet = serde_json::from_str(&rules_json).map_err(internal)?;
         if !policy.valid() {
             return Err(StoreError::Unavailable);
         }
-        let evaluated = policy::evaluate(
+        let mut evaluated = policy::evaluate(
             &policy,
             &input.operation_id,
             input.revision,
             &input.parameters,
             now,
         );
+        let single_use = evaluated.decision == Decision::Authorized
+            && policy.rules.iter().any(|rule| {
+                rule.operation_id == input.operation_id
+                    && rule.revision == Some(input.revision)
+                    && rule.class == policy::PolicyClass::Once
+            });
+        let mut consume_once = false;
+        if single_use {
+            let used: i64 = tx
+                .query_row("SELECT count(*) FROM policy_once_uses WHERE policy_id=?1 AND policy_version=?2 AND operation_id=?3 AND revision=?4", params![policy_id,version,input.operation_id,input.revision], |row| row.get(0))
+                .map_err(internal)?;
+            if used == 0 {
+                consume_once = true;
+            } else {
+                evaluated.decision = Decision::AwaitingApproval;
+                evaluated.reason = "single_use_consumed";
+            }
+        }
         let id = Uuid::new_v4().to_string();
         let correlation_id = Uuid::new_v4().to_string();
         let payload = serde_json::to_vec(&input.parameters).map_err(internal)?;
@@ -435,6 +463,9 @@ impl Store {
             Decision::Denied => "denied",
         };
         tx.execute("INSERT INTO requests(id,correlation_id,session_id,connection_id,operation_id,revision,idempotency_key,payload_hash,protected_payload,purpose,state,deadline_epoch,idempotency_hash) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",params![id,correlation_id,input.session_id,input.connection_id,input.operation_id,input.revision,input.idempotency_key,payload_hash,encrypted,input.purpose,state,input.deadline_epoch,idem]).map_err(internal)?;
+        if consume_once {
+            tx.execute("INSERT INTO policy_once_uses(policy_id,policy_version,operation_id,revision,request_id) VALUES (?1,?2,?3,?4,?5)",params![policy_id,version,input.operation_id,input.revision,id]).map_err(internal)?;
+        }
         tx.execute("INSERT INTO decisions(id,request_id,policy_id,policy_version,actor_id,decision,fingerprint,valid_until_epoch) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",params![Uuid::new_v4().to_string(),id,policy_id,version,actor.id,evaluated.decision.as_str(),fingerprint,valid_until]).map_err(internal)?;
         if evaluated.decision == Decision::Authorized {
             tx.execute(
@@ -820,6 +851,7 @@ mod tests {
                 max_length: None,
             }],
             limit: 100,
+            max_runtime_seconds: 86_400,
             transform_version: TRANSFORM_VERSION,
             transform: Transform::Rows,
         }
@@ -985,6 +1017,25 @@ mod tests {
             .is_err());
     }
     #[test]
+    fn single_use_policy_authorizes_only_one_request_and_revocation_stops_queue() {
+        let f = fixture();
+        set_class(&f, PolicyClass::Once);
+        let first = f
+            .store
+            .submit_request(&f.agent, input(&f, "once-first"))
+            .unwrap();
+        assert_eq!(first.state, "queued");
+        let second = f
+            .store
+            .submit_request(&f.agent, input(&f, "once-second"))
+            .unwrap();
+        assert_eq!(second.state, "awaiting_approval");
+        assert_eq!(second.reason, "single_use_consumed");
+        assert!(f.store.dispatch_valid(&first.id).unwrap());
+        set_class(&f, PolicyClass::Blocked);
+        assert!(!f.store.dispatch_valid(&first.id).unwrap());
+    }
+    #[test]
     fn revision_destination_policy_and_payload_changes_invalidate() {
         let f = fixture();
         set_class(&f, PolicyClass::Preapproved);
@@ -1078,6 +1129,9 @@ mod tests {
         assert!(!value.valid());
         value.transform_version = TRANSFORM_VERSION;
         value.table = "orders; DROP TABLE orders".into();
+        assert!(!value.valid());
+        value.table = "orders".into();
+        value.max_runtime_seconds = 0;
         assert!(!value.valid());
     }
 }

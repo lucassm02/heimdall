@@ -1,11 +1,14 @@
 export type OperatorProfile = { id: string; kind: 'operator'; roles: string[] }
-export type Connection = { id: string; name: string; kind: string; endpoint: { host: string; port: number; database: string; username: string }; revoked: boolean }
-export type Template = { table: string; columns: string[]; aliases?: Record<string, string>; parameters: { name: string; column: string; kind: string; min?: number | null; max?: number | null; max_length?: number | null }[]; limit: number; transform_version?: number; transform?: Record<string, unknown> }
+export type Connection = { id: string; name: string; kind: string; endpoint: { host: string; port: number; database: string; username: string }; revoked: boolean; test_target: boolean }
+export type Template = { table: string; columns: string[]; aliases?: Record<string, string>; parameters: { name: string; column: string; kind: string; min?: number | null; max?: number | null; max_length?: number | null }[]; limit: number; max_runtime_seconds?: number; transform_version?: number; transform?: Record<string, unknown> }
 export type Operation = { id: string; connection_id: string; name: string; current_revision: number; template: Template }
 export type Policy = { rules: unknown[]; result?: Record<string, unknown> }
 export type PolicyView = { version: number; policy: Policy }
+export type RiskReport = { version: number; capacity: string; scope: string; effect: string; level: string; classified: boolean; reasons: string[]; limitations: string[] }
+export type RevisionView = { operation_id: string; connection_id: string; destination: Connection['endpoint']; revision: number; author_id: string | null; created_at: string; template: Template; risk: RiskReport; changed_fields: string[] }
+export type SimulationVerdict = { id: string; operation_id: string; revision: number; test_connection_id: string; policy_version: number; outcome: string; inspected_rows: number; sampled_limit: number; predicted_effect: string; risk: RiskReport; unknowns: string[] }
 export type RequestView = { id: string; correlation_id: string; connection_id: string; connection_name: string; session_id: string; agent_id: string; agent_name: string; operation_id: string; operation_name: string; revision: number; purpose: string; state: string; decision: string; policy_version: number; created_at: string; deadline_epoch: number }
-export type RequestDetail = RequestView & { endpoint: Connection['endpoint']; protected_parameters: string[]; rule_class: string; risk_hint: string; decision_valid_until_epoch: number }
+export type RequestDetail = RequestView & { endpoint: Connection['endpoint']; protected_parameters: string[]; rule_class: string; risk_hint: string; risk: RiskReport; decision_valid_until_epoch: number }
 export type ProgressEvent = { sequence: number; id: string; kind: string; occurred_at: string; outcome: string | null }
 export type ResultPage = { version: number; rows: Record<string, unknown>[]; schema: { name: string; value_kind: string }[]; coverage: { kind: string; partial: boolean; truncated: boolean; units: string; emitted_rows: number; stored_rows: number }; next_cursor: string | null; budget: { tokenizer: string; tokens: number; estimated: boolean; bytes: number } }
 

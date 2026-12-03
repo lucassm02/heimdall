@@ -2,6 +2,7 @@ use crate::{
     mcp,
     operations::{OperationRecord, PolicyRecord, ReadTemplate, RequestRecord, SubmitInput},
     policy::PolicySet,
+    simulation::{SimulateInput, SimulationVerdict},
     store::{
         ConnectionRecord, HistoryRecord, IdentityRecord, PgEndpoint, Principal, Store, StoreError,
     },
@@ -54,6 +55,10 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/results/{id}/page", get(get_result_page))
         .route("/v1/connections/{id}/operations", post(create_operation))
         .route("/v1/operations/{id}/revisions", post(revise_operation))
+        .route(
+            "/v1/operations/{id}/revisions/{revision}/simulate",
+            post(simulate_operation),
+        )
         .route("/v1/connections/{id}/policy", post(set_policy))
         .route("/v1/requests", post(submit_request))
         .route("/v1/requests/{id}", get(get_request))
@@ -292,6 +297,8 @@ struct NewConnection {
     name: String,
     endpoint: PgEndpoint,
     password: String,
+    #[serde(default)]
+    test_target: bool,
 }
 
 async fn create_connection(
@@ -302,7 +309,11 @@ async fn create_connection(
     let actor = administrator(&state, &headers).await?;
     let body = parse_body(body)?;
     let record = run(state.store, move |store| {
-        store.create_connection(&actor, body.name, body.endpoint, body.password)
+        if body.test_target {
+            store.create_test_connection(&actor, body.name, body.endpoint, body.password)
+        } else {
+            store.create_connection(&actor, body.name, body.endpoint, body.password)
+        }
     })
     .await?;
     Ok((StatusCode::CREATED, Json(record)))
@@ -656,6 +667,45 @@ async fn revise_operation(
     })
     .await?;
     Ok((StatusCode::CREATED, Json(record)))
+}
+
+async fn simulate_operation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, revision)): Path<(String, i64)>,
+    body: Result<Json<SimulateInput>, JsonRejection>,
+) -> Result<Json<SimulationVerdict>, ApiError> {
+    let actor = principal(&state, &headers).await?;
+    let input = parse_body(body)?;
+    let prepared = run(state.store.clone(), {
+        let actor = actor.clone();
+        move |store| store.prepare_simulation(&actor, &id, revision, input)
+    })
+    .await?;
+    let deadline_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| ApiError::from(StoreError::Unavailable))?
+        .as_secs() as i64
+        + 15;
+    let (outcome, rows) = state
+        .worker
+        .lock()
+        .await
+        .simulate_read(
+            prepared.endpoint.clone(),
+            prepared.password.clone(),
+            prepared.template.clone(),
+            prepared.parameters.clone(),
+            prepared.result_policy.clone(),
+            deadline_epoch,
+        )
+        .await
+        .map_err(|_| ApiError::from(StoreError::Unavailable))?;
+    let verdict = run(state.store, move |store| {
+        store.record_simulation(&actor, &prepared, outcome, rows)
+    })
+    .await?;
+    Ok(Json(verdict))
 }
 
 async fn set_policy(

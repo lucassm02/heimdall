@@ -1,4 +1,7 @@
-use sentry_domain::{WorkerCommand, WorkerEvent, CONTRACT_VERSION};
+use sentry_domain::{
+    inspector::ResultPolicy, ReadOutcome, WorkerCommand, WorkerEvent, CONTRACT_VERSION,
+};
+use serde_json::Value;
 use std::{io, path::Path};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -192,6 +195,65 @@ impl WorkerProcess {
                 ok,
             }) if contract_version == CONTRACT_VERSION && received == correlation_id => Ok(ok),
             _ => Err(io::Error::other("worker test response invalid")),
+        }
+    }
+
+    pub async fn simulate_read(
+        &mut self,
+        endpoint: PgEndpoint,
+        password: Zeroizing<String>,
+        template: Value,
+        parameters: Value,
+        result_policy: ResultPolicy,
+        deadline_epoch: i64,
+    ) -> io::Result<(ReadOutcome, u64)> {
+        let correlation_id = Uuid::new_v4();
+        let attempt_id = Uuid::new_v4();
+        let mut command = WorkerCommand::SimulateRead {
+            contract_version: CONTRACT_VERSION,
+            correlation_id,
+            attempt_id,
+            host: endpoint.host,
+            port: endpoint.port,
+            database: endpoint.database,
+            username: endpoint.username,
+            password: password.to_string(),
+            template,
+            parameters,
+            result_policy,
+            deadline_epoch,
+        };
+        let wire = Zeroizing::new(serde_json::to_vec(&command).map_err(io::Error::other)?);
+        if let WorkerCommand::SimulateRead { password, .. } = &mut command {
+            password.zeroize();
+        }
+        self._stdin.write_all(&wire).await?;
+        self._stdin.write_all(b"\n").await?;
+        self._stdin.flush().await?;
+        let line = timeout(
+            Duration::from_secs(20),
+            read_limited_line(
+                self._stdout
+                    .as_mut()
+                    .ok_or_else(|| io::Error::other("worker stdout unavailable"))?,
+            ),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "simulation timed out"))??;
+        match serde_json::from_str::<WorkerEvent>(&line) {
+            Ok(WorkerEvent::SimulationFinished {
+                contract_version,
+                correlation_id: received,
+                attempt_id: received_attempt,
+                outcome,
+                row_count,
+            }) if contract_version == CONTRACT_VERSION
+                && received == correlation_id
+                && received_attempt == attempt_id =>
+            {
+                Ok((outcome, row_count))
+            }
+            _ => Err(io::Error::other("simulation response invalid")),
         }
     }
 }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
-import { api, followProgress, post, requestQuery, type Connection, type Operation, type OperatorProfile, type PolicyView, type ProgressEvent, type RequestDetail, type RequestView, type ResultPage } from './api'
+import { api, followProgress, post, requestQuery, type Connection, type Operation, type OperatorProfile, type PolicyView, type ProgressEvent, type RequestDetail, type RequestView, type ResultPage, type RevisionView, type SimulationVerdict } from './api'
 import './App.css'
 
 type View = 'overview' | 'approvals' | 'executions' | 'connections' | 'operations' | 'history'
@@ -18,6 +18,8 @@ const translations: Record<string, string> = {
   mandatory_approval: 'Aprovação obrigatória', preapproved: 'Pré-aprovada',
   review_required: 'Revisão necessária', blocked: 'Bloqueado', authorized: 'Autorizado',
   cancellation_requested: 'Cancelamento solicitado', operator_decided: 'Decisão do operador',
+  low: 'baixo', medium: 'médio', high: 'alto', unclassified: 'não classificado',
+  once: 'Uso único', temporary: 'Temporária', conditional: 'Condicional',
 }
 const label = (value: string) => translations[value] ?? value.replaceAll('_', ' ')
 const short = (value: string) => value.length > 16 ? `${value.slice(0, 8)}…${value.slice(-4)}` : value
@@ -54,8 +56,13 @@ function App() {
   const [policy, setPolicy] = useState<PolicyView | null>(null)
   const [policyText, setPolicyText] = useState('')
   const [editing, setEditing] = useState('')
+  const [revisions, setRevisions] = useState<RevisionView[]>([])
+  const [simulationTarget, setSimulationTarget] = useState('')
+  const [simulationParameters, setSimulationParameters] = useState('{}')
+  const [simulation, setSimulation] = useState<SimulationVerdict | null>(null)
+  const [simulationHistory, setSimulationHistory] = useState<SimulationVerdict[]>([])
   const [templateText, setTemplateText] = useState('')
-  const [newConnection, setNewConnection] = useState({ name: '', host: '127.0.0.1', port: 5432, database: '', username: '', password: '' })
+  const [newConnection, setNewConnection] = useState({ name: '', host: '127.0.0.1', port: 5432, database: '', username: '', password: '', test_target: false })
   const [grant, setGrant] = useState({ connection_id: '', identity_id: '', role: 'execute' })
   const [newOperationName, setNewOperationName] = useState('')
   const [newOperationTemplate, setNewOperationTemplate] = useState(JSON.stringify({ table: 'approved_table', columns: ['id'], parameters: [], limit: 100, transform_version: 1, transform: { kind: 'rows' } }, null, 2))
@@ -103,6 +110,15 @@ function App() {
       .catch(() => setNotice('Falha ao carregar operações.'))
   }, [token, connectionId, view])
   useEffect(() => {
+    if (!token || !editing) return
+    Promise.all([
+      api<RevisionView[]>(token, `/v1/console/operations/${editing}/revisions`),
+      api<SimulationVerdict[]>(token, `/v1/console/operations/${editing}/simulations`),
+    ])
+      .then(([items, runs]) => { setRevisions(items); setSimulationHistory(runs) })
+      .catch(() => setNotice('Falha ao carregar revisões.'))
+  }, [token, editing, operations])
+  useEffect(() => {
     if (!token || !selected) return
     const controller = new AbortController()
     let last = 0
@@ -148,10 +164,10 @@ function App() {
   const addConnection = async (event: FormEvent) => {
     event.preventDefault(); setBusy(true)
     try {
-      const { name, password, ...endpoint } = newConnection
-      const record = await post<Connection>(token, '/v1/connections', { name, endpoint, password })
+      const { name, password, test_target, ...endpoint } = newConnection
+      const record = await post<Connection>(token, '/v1/connections', { name, endpoint, password, test_target })
       setConnections(current => [...current, record]); setConnectionId(record.id)
-      setNewConnection({ name: '', host: '127.0.0.1', port: 5432, database: '', username: '', password: '' })
+      setNewConnection({ name: '', host: '127.0.0.1', port: 5432, database: '', username: '', password: '', test_target: false })
       setNotice('Conexão criada. Configure concessões e política antes de executar.')
     } catch { setNotice('Falha ao criar conexão. Confira os campos e permissões.') }
     finally { setBusy(false) }
@@ -188,6 +204,21 @@ function App() {
       setOperations(await api<Operation[]>(token, `/v1/console/connections/${connectionId}/operations`))
       setNotice(`Revisão ${record.revision} criada. Novos pedidos passam novamente pela avaliação de política.`)
     } catch { setNotice('Falha ao criar revisão. Verifique o template JSON.') }
+    finally { setBusy(false) }
+  }
+  const simulate = async () => {
+    const revision = operations.find(item => item.id === editing)?.current_revision
+    if (!revision || !simulationTarget) return
+    setBusy(true); setSimulation(null)
+    try {
+      const verdict = await post<SimulationVerdict>(token, `/v1/operations/${editing}/revisions/${revision}/simulate`, {
+        test_connection_id: simulationTarget,
+        parameters: JSON.parse(simulationParameters),
+      })
+      setSimulation(verdict)
+      setSimulationHistory(current => [verdict, ...current])
+      setNotice(`Simulação ${label(verdict.outcome)} no destino de teste.`)
+    } catch { setNotice('Falha na simulação. Confira o destino de teste, os parâmetros e as permissões.') }
     finally { setBusy(false) }
   }
   const publishPolicy = async () => {
@@ -228,8 +259,32 @@ function App() {
         {['approvals', 'executions', 'history'].includes(view) && <><Heading eyebrow={view === 'approvals' ? 'CENTRO DE DECISÃO' : view === 'executions' ? 'MONITOR EM TEMPO REAL' : 'TRILHA AUDITÁVEL'} title={view === 'approvals' ? 'Pedidos que precisam de você.' : view === 'executions' ? 'Trabalhos em movimento.' : 'Cada decisão, reconstruída.'} subtitle="Selecione um pedido para ver destino, regra, progresso e resultado permitido." refresh={() => void refresh()} />
           {view === 'history' && <div className="filters"><select aria-label="Estado" value={filter.state} onChange={event => setFilter({ ...filter, state: event.target.value })}><option value="">Todos os estados</option>{['awaiting_approval', 'queued', 'executing', 'completed', 'denied', 'failed', 'cancelled_confirmed', 'outcome_unknown'].map(state => <option key={state} value={state}>{label(state)}</option>)}</select><select aria-label="Conexão" value={filter.connection_id} onChange={event => setFilter({ ...filter, connection_id: event.target.value })}><option value="">Todas as conexões</option>{connections.map(connection => <option key={connection.id} value={connection.id}>{connection.name}</option>)}</select><input aria-label="ID do agente" placeholder="ID do agente" value={filter.agent_id} onChange={event => setFilter({ ...filter, agent_id: event.target.value })} /><input aria-label="ID da sessão" placeholder="ID da sessão" value={filter.session_id} onChange={event => setFilter({ ...filter, session_id: event.target.value })} /></div>}
           <RequestTable rows={currentRows} select={openRequest} /></>}
-        {view === 'connections' && <><Heading eyebrow="DESTINOS AUTORIZADOS" title="Conexões sob controle." subtitle="Credenciais ficam no cofre. O console mostra somente o destino." /><div className="cards">{connections.map(connection => <article className="panel card" key={connection.id}><span className="card-icon">⌘</span><div><h3>{connection.name}</h3><p className="muted">PostgreSQL · {connection.endpoint.host}:{connection.endpoint.port}</p><p>{connection.endpoint.database} <span className="muted">/ {connection.endpoint.username}</span></p><button className="text-button" onClick={() => { setConnectionId(connection.id); setView('operations') }}>Ver operações e política →</button></div></article>)}</div>{admin && <form className="panel form-panel" onSubmit={addConnection}><p className="eyebrow">ADMINISTRAÇÃO</p><h3>Adicionar conexão PostgreSQL</h3><div className="form-grid"><Field title="Nome" value={newConnection.name} change={value => setNewConnection({ ...newConnection, name: value })} /><Field title="Host" value={newConnection.host} change={value => setNewConnection({ ...newConnection, host: value })} /><Field title="Porta" value={String(newConnection.port)} change={value => setNewConnection({ ...newConnection, port: Number(value) })} type="number" /><Field title="Banco" value={newConnection.database} change={value => setNewConnection({ ...newConnection, database: value })} /><Field title="Usuário" value={newConnection.username} change={value => setNewConnection({ ...newConnection, username: value })} /><Field title="Senha" value={newConnection.password} change={value => setNewConnection({ ...newConnection, password: value })} type="password" /></div><button className="button primary" disabled={busy}>Criar conexão</button></form>}</>}
+        {view === 'connections' && <><Heading eyebrow="DESTINOS AUTORIZADOS" title="Conexões sob controle." subtitle="Credenciais ficam no cofre. O console mostra somente o destino." /><div className="cards">{connections.map(connection => <article className="panel card" key={connection.id}><span className="card-icon">⌘</span><div><h3>{connection.name}</h3><p className="muted">PostgreSQL · {connection.endpoint.host}:{connection.endpoint.port}</p><p>{connection.endpoint.database} <span className="muted">/ {connection.endpoint.username}</span></p><button className="text-button" onClick={() => { setConnectionId(connection.id); setView('operations') }}>Ver operações e política →</button></div></article>)}</div>{admin && <form className="panel form-panel" onSubmit={addConnection}><p className="eyebrow">ADMINISTRAÇÃO</p><h3>Adicionar conexão PostgreSQL</h3><div className="form-grid"><Field title="Nome" value={newConnection.name} change={value => setNewConnection({ ...newConnection, name: value })} /><Field title="Host" value={newConnection.host} change={value => setNewConnection({ ...newConnection, host: value })} /><Field title="Porta" value={String(newConnection.port)} change={value => setNewConnection({ ...newConnection, port: Number(value) })} type="number" /><Field title="Banco" value={newConnection.database} change={value => setNewConnection({ ...newConnection, database: value })} /><Field title="Usuário" value={newConnection.username} change={value => setNewConnection({ ...newConnection, username: value })} /><Field title="Senha" value={newConnection.password} change={value => setNewConnection({ ...newConnection, password: value })} type="password" /></div><label className="field"><input type="checkbox" checked={newConnection.test_target} onChange={event => setNewConnection({ ...newConnection, test_target: event.target.checked })} /> Ambiente segregado de teste</label><button className="button primary" disabled={busy}>Criar conexão</button></form>}</>}
         {view === 'operations' && <><Heading eyebrow="CONTRATOS IMUTÁVEIS" title="Operações e políticas." subtitle="Uma edição cria nova revisão, que volta a passar pela avaliação de política." /><div className="filters"><select aria-label="Conexão das operações" value={connectionId} onChange={event => { setConnectionId(event.target.value); setEditing('') }}><option value="">Selecione uma conexão</option>{connections.map(connection => <option key={connection.id} value={connection.id}>{connection.name}</option>)}</select><span className="version">Política v{policy?.version ?? '—'}</span></div><div className="cards">{operations.map(operation => <article key={operation.id} className="panel card operation-card"><span className="version">Revisão {operation.current_revision}</span><h3>{operation.name}</h3><p className="muted">{operation.template.table} · {operation.template.columns.join(', ')}</p><p className="mono muted">{short(operation.id)}</p><button className="button outline" onClick={() => { setEditing(operation.id); setTemplateText(JSON.stringify(operation.template, null, 2)) }}>Revisar template</button></article>)}</div>{editing && <div className="panel form-panel"><p className="eyebrow">EDITOR DE OPERAÇÃO</p><h3>Nova revisão de {operations.find(item => item.id === editing)?.name}</h3><p className="muted">A revisão anterior permanece auditável.</p><textarea aria-label="Template JSON" className="code-editor" rows={14} spellCheck={false} value={templateText} onChange={event => setTemplateText(event.target.value)} /><button className="button primary" disabled={busy || !admin} onClick={() => void revise()}>Criar revisão</button></div>}{policy && <div className="panel form-panel"><p className="eyebrow">POLÍTICA VERSIONADA</p><h3>Regras e inspeção do resultado</h3><p className="muted">Autorize a revisão desejada e defina os campos que podem sair do gateway.</p><textarea aria-label="Política JSON" className="code-editor" rows={12} spellCheck={false} value={policyText} onChange={event => setPolicyText(event.target.value)} /><button className="button primary" disabled={busy || !admin} onClick={() => void publishPolicy()}>Publicar nova política</button></div>}</>}
+        {view === 'operations' && editing && <div className="panel form-panel">
+          <p className="eyebrow">HISTÓRICO DO CATÁLOGO</p>
+          <h3>Revisões e análise de risco</h3>
+          <p className="muted">O parecer informa a revisão; somente a política e a decisão autorizam a execução.</p>
+          <ol className="timeline">{revisions.filter(item => item.operation_id === editing).map(item => <li key={item.revision}><span /><div>
+            <strong>Revisão {item.revision} · risco {label(item.risk.level)}</strong>
+            <small>{date(item.created_at)} · autor {item.author_id ? short(item.author_id) : 'legado'}</small>
+            <small>Alterações: {item.changed_fields.length ? item.changed_fields.join(', ') : 'revisão inicial'}</small>
+            <small>Destino {item.destination.host}:{item.destination.port}/{item.destination.database} · tabela {item.template.table} · prazo {item.template.max_runtime_seconds ?? 86400}s</small>
+            <small>{item.risk.capacity} · {item.risk.scope} · {item.risk.effect}</small>
+          </div></li>)}</ol>
+        </div>}
+        {view === 'operations' && editing && <div className="panel form-panel">
+          <p className="eyebrow">SIMULAÇÃO SEGREGADA</p><h3>Executar amostra no destino de teste</h3>
+          <p className="muted">Usa somente credenciais da conexão de teste. A amostra é limitada a 1.000 linhas e nunca autoriza a operação.</p>
+          <label className="field">Destino de teste<select value={simulationTarget} onChange={event => setSimulationTarget(event.target.value)}>
+            <option value="">Selecione uma conexão de teste</option>
+            {connections.filter(item => item.test_target && item.id !== connectionId).map(item => <option key={item.id} value={item.id}>{item.name} · {item.endpoint.database}</option>)}
+          </select></label>
+          <textarea aria-label="Parâmetros da simulação em JSON" className="code-editor" rows={4} spellCheck={false} value={simulationParameters} onChange={event => setSimulationParameters(event.target.value)} />
+          <button className="button outline" disabled={busy || !simulationTarget} onClick={() => void simulate()}>Simular revisão atual</button>
+          {simulation && simulation.operation_id === editing && <p className="muted">Resultado: {label(simulation.outcome)} · {simulation.inspected_rows} linhas inspecionadas · limite {simulation.sampled_limit}. Efeito: {label(simulation.predicted_effect)}. Desconhecido: {simulation.unknowns.map(label).join(', ')}.</p>}
+          {simulationHistory.filter(item => item.operation_id === editing).length > 0 && <ol className="timeline">{simulationHistory.filter(item => item.operation_id === editing).map(item => <li key={item.id}><span /><div><strong>Simulação da revisão {item.revision} · {label(item.outcome)}</strong><small>{item.inspected_rows} linhas · política v{item.policy_version} · destino {short(item.test_connection_id)}</small></div></li>)}</ol>}
+        </div>}
         {view === 'connections' && admin && <form className="panel form-panel" onSubmit={grantRole}>
           <p className="eyebrow">ACESSO POR CONEXÃO</p><h3>Conceder papel a uma identidade</h3>
           <p className="muted">A identidade precisa possuir o papel antes da concessão.</p>
@@ -247,7 +302,7 @@ function App() {
           <button className="button primary" disabled={busy}>Criar operação</button>
         </form>}
       </main></div>
-    {selected && <div className="scrim" onClick={() => setSelected(null)}><aside className="drawer" role="dialog" aria-modal="true" aria-label="Detalhes do pedido" onClick={event => event.stopPropagation()}><div className="drawer-head"><div><p className="eyebrow">PEDIDO {short(selected)}</p><h2>{detail?.operation_name ?? 'Carregando…'}</h2></div><button className="close" onClick={() => setSelected(null)} aria-label="Fechar detalhes">×</button></div>{detail && <div className="drawer-body"><div className="drawer-state"><Badge state={detail.state} /><span>{date(detail.created_at)}</span></div><p className="purpose">{detail.purpose}</p><div className="detail-grid"><Detail title="Destino" value={`${detail.endpoint.host}:${detail.endpoint.port} / ${detail.endpoint.database}`} /><Detail title="Agente" value={detail.agent_name} /><Detail title="Sessão" value={short(detail.session_id)} /><Detail title="Revisão" value={String(detail.revision)} /><Detail title="Risco" value={label(detail.risk_hint)} /><Detail title="Regra" value={label(detail.rule_class)} /><Detail title="Política" value={`v${detail.policy_version}`} /><Detail title="Validade" value={date(detail.decision_valid_until_epoch)} /></div><section className="detail-section"><p className="eyebrow">PARÂMETROS PROTEGIDOS</p><div className="chips">{detail.protected_parameters.length ? detail.protected_parameters.map(name => <span key={name} className="chip">{name}: •••</span>) : <span className="muted">Nenhum parâmetro</span>}</div></section>{detail.state === 'awaiting_approval' && <div className="decision"><strong>Decisão humana necessária</strong><p>Revise destino, regra e validade antes de autorizar.</p><div className="actions"><button className="button primary" disabled={busy} onClick={() => void decide(true)}>Aprovar</button><button className="button danger" disabled={busy} onClick={() => void decide(false)}>Recusar</button></div></div>}{['queued', 'executing'].includes(detail.state) && <div className="decision"><strong>Execução em andamento</strong><p>O pedido de cancelamento depende de confirmação do banco.</p><button className="button outline" disabled={busy} onClick={() => void cancel()}>Solicitar cancelamento</button></div>}{events.some(event => event.kind === 'cancellation_requested') && detail.state !== 'cancelled_confirmed' && <p className="warning">Cancelamento solicitado; confirmação ainda pendente.</p>}<section className="detail-section"><p className="eyebrow">LINHA DO TEMPO</p><ol className="timeline">{events.map(event => <li key={event.id}><span /><div><strong>{label(event.kind)}</strong><small>{date(event.occurred_at)} · #{event.sequence}</small></div></li>)}</ol></section>{preview && <section className="detail-section"><p className="eyebrow">PRÉVIA INSPECIONADA</p><p className="muted">{preview.coverage.partial ? 'Cobertura parcial' : 'Cobertura completa'} · {preview.coverage.stored_rows} linhas · {preview.budget.bytes} bytes</p><pre className="preview">{JSON.stringify(preview.rows, null, 2)}</pre>{preview.next_cursor && <small>Há mais páginas disponíveis.</small>}</section>}<p className="correlation">Correlação {detail.correlation_id}</p></div>}</aside></div>}
+    {selected && <div className="scrim" onClick={() => setSelected(null)}><aside className="drawer" role="dialog" aria-modal="true" aria-label="Detalhes do pedido" onClick={event => event.stopPropagation()}><div className="drawer-head"><div><p className="eyebrow">PEDIDO {short(selected)}</p><h2>{detail?.operation_name ?? 'Carregando…'}</h2></div><button className="close" onClick={() => setSelected(null)} aria-label="Fechar detalhes">×</button></div>{detail && <div className="drawer-body"><div className="drawer-state"><Badge state={detail.state} /><span>{date(detail.created_at)}</span></div><p className="purpose">{detail.purpose}</p><div className="detail-grid"><Detail title="Destino" value={`${detail.endpoint.host}:${detail.endpoint.port} / ${detail.endpoint.database}`} /><Detail title="Agente" value={detail.agent_name} /><Detail title="Sessão" value={short(detail.session_id)} /><Detail title="Revisão" value={String(detail.revision)} /><Detail title="Risco" value={label(detail.risk.level)} /><Detail title="Regra" value={label(detail.rule_class)} /><Detail title="Política" value={`v${detail.policy_version}`} /><Detail title="Validade" value={date(detail.decision_valid_until_epoch)} /></div><section className="detail-section"><p className="eyebrow">PARÂMETROS PROTEGIDOS</p><div className="chips">{detail.protected_parameters.length ? detail.protected_parameters.map(name => <span key={name} className="chip">{name}: •••</span>) : <span className="muted">Nenhum parâmetro</span>}</div></section>{detail.state === 'awaiting_approval' && <div className="decision"><strong>Decisão humana necessária</strong><p>Revise destino, regra e validade antes de autorizar.</p><div className="actions"><button className="button primary" disabled={busy} onClick={() => void decide(true)}>Aprovar</button><button className="button danger" disabled={busy} onClick={() => void decide(false)}>Recusar</button></div></div>}{['queued', 'executing'].includes(detail.state) && <div className="decision"><strong>Execução em andamento</strong><p>O pedido de cancelamento depende de confirmação do banco.</p><button className="button outline" disabled={busy} onClick={() => void cancel()}>Solicitar cancelamento</button></div>}{events.some(event => event.kind === 'cancellation_requested') && detail.state !== 'cancelled_confirmed' && <p className="warning">Cancelamento solicitado; confirmação ainda pendente.</p>}<section className="detail-section"><p className="eyebrow">LINHA DO TEMPO</p><ol className="timeline">{events.map(event => <li key={event.id}><span /><div><strong>{label(event.kind)}</strong><small>{date(event.occurred_at)} · #{event.sequence}</small></div></li>)}</ol></section>{preview && <section className="detail-section"><p className="eyebrow">PRÉVIA INSPECIONADA</p><p className="muted">{preview.coverage.partial ? 'Cobertura parcial' : 'Cobertura completa'} · {preview.coverage.stored_rows} linhas · {preview.budget.bytes} bytes</p><pre className="preview">{JSON.stringify(preview.rows, null, 2)}</pre>{preview.next_cursor && <small>Há mais páginas disponíveis.</small>}</section>}<p className="correlation">Correlação {detail.correlation_id}</p></div>}</aside></div>}
     <button className="notification-button" disabled={notificationPermission === 'granted' || notificationPermission === 'unsupported'} onClick={async () => { if (typeof Notification !== 'undefined') setNotificationPermission(await Notification.requestPermission()) }}>{notificationPermission === 'granted' ? 'Notificações ativas' : 'Ativar notificações'}</button>
   </div>
 }

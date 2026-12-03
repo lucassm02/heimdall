@@ -1,0 +1,92 @@
+//! Deterministic advisory analysis. Authorization remains in the policy engine.
+use crate::operations::ReadTemplate;
+use sentry_domain::transform::Transform;
+use serde::Serialize;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RiskReport {
+    pub version: u16,
+    pub capacity: &'static str,
+    pub scope: &'static str,
+    pub effect: &'static str,
+    pub level: &'static str,
+    pub classified: bool,
+    pub reasons: Vec<&'static str>,
+    pub limitations: Vec<&'static str>,
+}
+
+pub fn analyze(connector_kind: &str, template: &ReadTemplate) -> RiskReport {
+    if connector_kind != "postgres" || !template.valid() {
+        return RiskReport {
+            version: 1,
+            capacity: "unknown",
+            scope: "unknown",
+            effect: "unknown",
+            level: "unclassified",
+            classified: false,
+            reasons: vec!["unsupported_connector_or_template"],
+            limitations: vec!["unclassified_operations_require_explicit_policy_review"],
+        };
+    }
+    let mut reasons = Vec::new();
+    let bounded_filter = !template.parameters.is_empty();
+    if !bounded_filter {
+        reasons.push("no_parameter_filter");
+    }
+    let large = template.limit > 1000;
+    if large {
+        reasons.push("large_row_limit");
+    }
+    if template.max_runtime_seconds > 300 {
+        reasons.push("long_runtime_window");
+    }
+    let aggregate = !matches!(template.transform, Transform::Rows);
+    if aggregate {
+        reasons.push("database_aggregation");
+    }
+    let level = if large && !bounded_filter {
+        "high"
+    } else if large
+        || !bounded_filter
+        || template.columns.len() > 10
+        || template.max_runtime_seconds > 300
+    {
+        "medium"
+    } else {
+        "low"
+    };
+    RiskReport {
+        version: 1,
+        capacity: "read",
+        scope: if bounded_filter { "filtered" } else { "table" },
+        effect: "read_only_transaction",
+        level,
+        classified: true,
+        reasons,
+        limitations: vec![
+            "postgres_planner_cost_and_row_distribution_are_not_predicted",
+            "read_only_does_not_guarantee_low_load_or_low_data_sensitivity",
+        ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    #[test]
+    fn classifies_scope_without_authorizing() {
+        let template = ReadTemplate {
+            table: "orders".into(),
+            columns: vec!["id".into()],
+            aliases: BTreeMap::new(),
+            parameters: vec![],
+            limit: 10_000,
+            max_runtime_seconds: 86_400,
+            transform_version: 1,
+            transform: Transform::Rows,
+        };
+        assert_eq!(analyze("postgres", &template).level, "high");
+        assert!(!analyze("unknown", &template).classified);
+    }
+}

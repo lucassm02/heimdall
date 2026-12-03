@@ -63,6 +63,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 .await;
             assert!(write.as_ref().is_err_and(|error| error.code()
                 == Some(&tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE)));
+            let exists = client
+                .query_opt(
+                    "SELECT 1 FROM pg_database WHERE datname='sentry_simulation'",
+                    &[],
+                )
+                .await?;
+            if exists.is_none() {
+                client
+                    .batch_execute("CREATE DATABASE sentry_simulation")
+                    .await?;
+            }
+            client.batch_execute("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='sentry_sim_reader') THEN CREATE ROLE sentry_sim_reader LOGIN PASSWORD 'sentry_sim_reader_test'; END IF; END $$; ALTER ROLE sentry_sim_reader PASSWORD 'sentry_sim_reader_test'").await?;
+            let mut simulation_config: tokio_postgres::Config = url.parse()?;
+            simulation_config.dbname("sentry_simulation");
+            let (simulation, simulation_connection) = simulation_config.connect(NoTls).await?;
+            tokio::spawn(async move {
+                let _ = simulation_connection.await;
+            });
+            simulation.batch_execute("CREATE TABLE IF NOT EXISTS sentry_test_orders(id bigint PRIMARY KEY, status text NOT NULL, customer_id bigint NOT NULL); TRUNCATE sentry_test_orders; INSERT INTO sentry_test_orders VALUES (11,'test_only',7),(12,'test_only',7),(13,'test_only',8); GRANT USAGE ON SCHEMA public TO sentry_sim_reader; GRANT SELECT ON sentry_test_orders TO sentry_sim_reader").await?;
         }
         "active" => {
             let row = client.query_one("SELECT count(*) FROM pg_stat_activity WHERE application_name='sentry_worker' AND state='active' AND query LIKE '%sentry_slow_orders%'",&[]).await?;
@@ -73,6 +92,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
             for row in rows {
                 println!("{}={}", row.get::<_, String>(0), row.get::<_, i64>(1));
             }
+        }
+        "simulation_count" => {
+            let row = client
+                .query_one("SELECT count(*) FROM sentry_test_orders", &[])
+                .await?;
+            println!("{}", row.get::<_, i64>(0));
         }
         _ => return Err("unsupported action".into()),
     }

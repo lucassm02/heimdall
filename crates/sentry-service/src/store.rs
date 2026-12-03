@@ -80,6 +80,7 @@ pub struct ConnectionRecord {
     pub kind: &'static str,
     pub endpoint: PgEndpoint,
     pub revoked: bool,
+    pub test_target: bool,
 }
 
 #[derive(Serialize)]
@@ -277,6 +278,27 @@ impl Store {
         endpoint: PgEndpoint,
         password: String,
     ) -> Result<ConnectionRecord, StoreError> {
+        self.create_connection_with_mode(owner, name, endpoint, password, false)
+    }
+
+    pub fn create_test_connection(
+        &self,
+        owner: &Principal,
+        name: String,
+        endpoint: PgEndpoint,
+        password: String,
+    ) -> Result<ConnectionRecord, StoreError> {
+        self.create_connection_with_mode(owner, name, endpoint, password, true)
+    }
+
+    fn create_connection_with_mode(
+        &self,
+        owner: &Principal,
+        name: String,
+        endpoint: PgEndpoint,
+        password: String,
+        test_target: bool,
+    ) -> Result<ConnectionRecord, StoreError> {
         if !owner.has(Role::Administer) {
             return Err(StoreError::Forbidden);
         }
@@ -303,7 +325,7 @@ impl Store {
             params![secret_id, encrypted, KEY_VERSION],
         )
         .map_err(internal)?;
-        tx.execute("INSERT INTO connections(id, owner_identity_id, kind, endpoint, scope_json, secret_ref_id, name) VALUES (?1, ?2, 'postgres', ?3, '{}', ?4, ?5)", params![id, owner.id, endpoint_json, secret_id, name]).map_err(internal)?;
+        tx.execute("INSERT INTO connections(id, owner_identity_id, kind, endpoint, scope_json, secret_ref_id, name, test_target) VALUES (?1, ?2, 'postgres', ?3, '{}', ?4, ?5, ?6)", params![id, owner.id, endpoint_json, secret_id, name, test_target]).map_err(internal)?;
         tx.execute("INSERT INTO policies(id, version, connection_id, rules_json) VALUES (?1, 1, ?2, '{\"rules\":[]}')", params![format!("default:{id}"), id]).map_err(internal)?;
         record_connection_event(&tx, &owner.id, &id, "connection_created")?;
         tx.commit().map_err(internal)?;
@@ -313,20 +335,21 @@ impl Store {
             kind: "postgres",
             endpoint,
             revoked: false,
+            test_target,
         })
     }
 
     pub fn connection(&self, actor: &Principal, id: &str) -> Result<ConnectionRecord, StoreError> {
         let connection = self.db.connect().map_err(internal)?;
-        let row: Option<(String, String, String, Option<String>)> = connection
+        let row: Option<(String, String, String, Option<String>, bool)> = connection
             .query_row(
-                "SELECT name, kind, endpoint, revoked_at FROM connections WHERE id = ?1",
+                "SELECT name, kind, endpoint, revoked_at, test_target FROM connections WHERE id = ?1",
                 [id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             )
             .optional()
             .map_err(internal)?;
-        let Some((name, kind, endpoint, revoked_at)) = row else {
+        let Some((name, kind, endpoint, revoked_at, test_target)) = row else {
             return Err(StoreError::NotFound);
         };
         if revoked_at.is_some()
@@ -345,6 +368,7 @@ impl Store {
             kind: "postgres",
             endpoint,
             revoked: false,
+            test_target,
         })
     }
 
@@ -386,6 +410,18 @@ impl Store {
             .map_err(internal)?;
         if exists == 0 {
             return Err(StoreError::NotFound);
+        }
+        if role == Role::Execute {
+            let test_target: bool = tx
+                .query_row(
+                    "SELECT test_target FROM connections WHERE id=?1",
+                    [connection_id],
+                    |row| row.get(0),
+                )
+                .map_err(internal)?;
+            if test_target {
+                return Err(StoreError::Invalid);
+            }
         }
         let has_role: i64 = tx.query_row("SELECT count(*) FROM identity_roles ir JOIN identities i ON i.id = ir.identity_id WHERE ir.identity_id = ?1 AND ir.role = ?2 AND i.revoked_at IS NULL", params![identity_id, role_name(role)], |row| row.get(0)).map_err(internal)?;
         if has_role == 0 {

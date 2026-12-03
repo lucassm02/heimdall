@@ -7,6 +7,8 @@ pub mod mcp;
 pub mod operations;
 pub mod paging;
 pub mod policy;
+pub mod risk;
+pub mod simulation;
 pub mod store;
 pub mod vault;
 pub mod worker;

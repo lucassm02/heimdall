@@ -803,6 +803,7 @@ mod tests {
                     aliases: Default::default(),
                     parameters: vec![],
                     limit: 10,
+                    max_runtime_seconds: 86_400,
                     transform_version: TRANSFORM_VERSION,
                     transform: Default::default(),
                 },

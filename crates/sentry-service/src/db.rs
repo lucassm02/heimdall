@@ -1,13 +1,14 @@
 use rusqlite::{Connection, OpenFlags};
 use std::{fs, io, path::PathBuf, time::Duration};
 
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_foundation.sql"),
     include_str!("../migrations/0002_identity_vault.sql"),
     include_str!("../migrations/0003_policy_audit.sql"),
     include_str!("../migrations/0004_worker_execution.sql"),
     include_str!("../migrations/0005_result_inspection.sql"),
+    include_str!("../migrations/0006_catalog.sql"),
 ];
 
 #[derive(Debug, Clone)]
@@ -146,7 +147,7 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(count, 5);
+        assert_eq!(count, 6);
     }
 
     #[test]
@@ -186,6 +187,37 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn upgrades_v5_catalog_without_changing_existing_connections() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        secure_directory(&data).unwrap();
+        let path = data.join("sentry.db");
+        secure_file(&path).unwrap();
+        let connection = Connection::open(&path).unwrap();
+        configure_connection(&connection).unwrap();
+        for sql in MIGRATIONS.iter().take(5) {
+            connection.execute_batch(sql).unwrap();
+        }
+        connection.pragma_update(None, "user_version", 5).unwrap();
+        drop(connection);
+        let upgraded = Database::initialize(data).unwrap();
+        upgraded.check_ready().unwrap();
+        let db = upgraded.connect().unwrap();
+        let version: u32 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 6);
+        let exists: i64 = db
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name='simulation_runs'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(exists, 1);
     }
 
     #[cfg(unix)]

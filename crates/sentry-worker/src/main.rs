@@ -15,7 +15,7 @@ async fn main() -> io::Result<()> {
     loop {
         tokio::select! {
         Some(event) = events_rx.recv() => {
-            if let WorkerEvent::ReadFinished { attempt_id, .. } = &event {
+            if let WorkerEvent::ReadFinished { attempt_id, .. } | WorkerEvent::SimulationFinished { attempt_id, .. } = &event {
                 if active.as_ref().is_some_and(|(id, _)| id == attempt_id) { active = None; }
             }
             write_event(&mut stdout, &event).await?;
@@ -93,6 +93,27 @@ async fn main() -> io::Result<()> {
                         };
                         let _ = forward.await;
                         let _ = finish_tx.send(WorkerEvent::ReadFinished { contract_version: CONTRACT_VERSION, correlation_id, attempt_id, outcome, row_count }).await;
+                    });
+                    None
+                }
+            }
+            Ok(WorkerCommand::SimulateRead { contract_version, correlation_id, attempt_id, host, port, database, username, password, template, parameters, deadline_epoch, result_policy }) => {
+                if contract_version != CONTRACT_VERSION || active.is_some() {
+                    Some(WorkerEvent::Rejected { contract_version: CONTRACT_VERSION, correlation_id, code: ErrorCode::InvalidRequest })
+                } else {
+                    let (cancel_tx, cancel_rx) = watch::channel(false);
+                    active = Some((attempt_id, cancel_tx));
+                    let tx = events_tx.clone();
+                    let job = ReadJob { host, port, database, username, password: Zeroizing::new(password), template, parameters, result_policy, deadline_epoch };
+                    tokio::spawn(async move {
+                        let (batch_tx, mut batch_rx) = mpsc::channel::<Vec<serde_json::Value>>(1);
+                        let drain = tokio::spawn(async move { while batch_rx.recv().await.is_some() {} });
+                        let (outcome, row_count) = match PostgresConnector.execute_read(job, cancel_rx, batch_tx).await {
+                            Ok(count) => (ReadOutcome::Completed, count as u64),
+                            Err(value) => (value, 0),
+                        };
+                        let _ = drain.await;
+                        let _ = tx.send(WorkerEvent::SimulationFinished { contract_version: CONTRACT_VERSION, correlation_id, attempt_id, outcome, row_count }).await;
                     });
                     None
                 }

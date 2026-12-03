@@ -9,6 +9,7 @@ pub enum PolicyClass {
     Preapproved,
     Parameterized,
     Temporary,
+    Once,
     Conditional,
     Unknown,
     MandatoryApproval,
@@ -111,9 +112,13 @@ pub fn evaluate(
         };
     };
     match rule.class {
-        PolicyClass::Preapproved | PolicyClass::Parameterized => Evaluation {
+        PolicyClass::Preapproved | PolicyClass::Parameterized | PolicyClass::Once => Evaluation {
             decision: Decision::Authorized,
-            reason: "policy_allow",
+            reason: if rule.class == PolicyClass::Once {
+                "single_use_allow"
+            } else {
+                "policy_allow"
+            },
             valid_until_epoch: None,
         },
         PolicyClass::Temporary => match rule.valid_until_epoch {
@@ -173,7 +178,9 @@ impl PolicySet {
                                 || condition.equals.is_number())
                     })
                     && match rule.class {
-                        PolicyClass::Preapproved | PolicyClass::Parameterized => {
+                        PolicyClass::Preapproved
+                        | PolicyClass::Parameterized
+                        | PolicyClass::Once => {
                             rule.revision.is_some()
                                 && rule.conditions.is_empty()
                                 && rule.valid_until_epoch.is_none()
@@ -218,6 +225,7 @@ mod tests {
             (PolicyClass::Preapproved, Decision::Authorized),
             (PolicyClass::Parameterized, Decision::Authorized),
             (PolicyClass::Temporary, Decision::Authorized),
+            (PolicyClass::Once, Decision::Authorized),
             (PolicyClass::Conditional, Decision::Authorized),
             (PolicyClass::Unknown, Decision::AwaitingApproval),
             (PolicyClass::MandatoryApproval, Decision::AwaitingApproval),

@@ -150,6 +150,25 @@ if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$approver_id\",\"role\":\"approve\"}" http://127.0.0.1:18080/v1/connections/$reader_id/grants >/dev/null
   read_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Read test orders","template":{"table":"sentry_test_orders","columns":["id","status"],"parameters":[{"name":"customer_id","column":"customer_id","kind":"integer","min":1,"max":1000}],"limit":10}}' http://127.0.0.1:18080/v1/connections/$reader_id/operations)
   read_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$read_operation")
+  test_target_response=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"name\":\"Segregated simulation\",\"endpoint\":{\"host\":\"$pg_host\",\"port\":$pg_port,\"database\":\"sentry_simulation\",\"username\":\"sentry_sim_reader\"},\"password\":\"sentry_sim_reader_test\",\"test_target\":true}" http://127.0.0.1:18080/v1/connections)
+  test_target_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$test_target_response")
+  [[ "$test_target_response" == *'"test_target":true'* && "$test_target_response" != *sentry_sim_reader_test* ]]
+  test_grant_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$test_target_id/grants)
+  [[ "$test_grant_status" == 400 ]]
+  simulation_body="{\"test_connection_id\":\"$test_target_id\",\"parameters\":{\"customer_id\":7}}"
+  wrong_target_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"test_connection_id\":\"$reader_id\",\"parameters\":{\"customer_id\":7}}" http://127.0.0.1:18080/v1/operations/$read_id/revisions/1/simulate)
+  [[ "$wrong_target_status" == 400 ]]
+  simulation_agent_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$simulation_body" http://127.0.0.1:18080/v1/operations/$read_id/revisions/1/simulate)
+  [[ "$simulation_agent_status" == 403 ]]
+  test_count_before=$("$PWD/target/debug/sentry-pg-fixture" simulation_count "${SENTRY_TEST_PG_URL%/*}/sentry_simulation")
+  simulation_response=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "$simulation_body" http://127.0.0.1:18080/v1/operations/$read_id/revisions/1/simulate)
+  [[ "$simulation_response" == *'"outcome":"completed"'* && "$simulation_response" == *'"inspected_rows":2'* && "$simulation_response" == *'"predicted_effect":"read_only_on_test_target"'* ]]
+  simulation_history=$(curl --fail --silent -H "Authorization: Bearer $admin_token" http://127.0.0.1:18080/v1/console/operations/$read_id/simulations)
+  [[ "$simulation_history" == *'"inspected_rows":2'* && "$simulation_history" == *"$test_target_id"* ]]
+  test_count_after=$("$PWD/target/debug/sentry-pg-fixture" simulation_count "${SENTRY_TEST_PG_URL%/*}/sentry_simulation")
+  [[ "$test_count_before" == 3 && "$test_count_after" == 3 ]]
+  revision_history=$(curl --fail --silent -H "Authorization: Bearer $admin_token" http://127.0.0.1:18080/v1/console/operations/$read_id/revisions)
+  [[ "$revision_history" == *'"revision":1'* && "$revision_history" == *'"author_id":'* && "$revision_history" == *'"capacity":"read"'* ]]
   wait_state() {
     local id=$1 desired=$2 body
     for ((i=0; i<${SENTRY_TEST_WAIT_LOOPS:-100}; i++)); do
