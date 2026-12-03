@@ -83,7 +83,7 @@ jobs:
           SENTRY_TEST_MONGO_CONTAINER: ${{ job.services.mongo.id }}
       - name: Seed key-value conformance fixtures
         run: bash scripts/key_value_fixture.sh
-      - run: 'cargo test -p sentry-connectors -- --ignored --skip mysql:: --skip oracle:: --skip cassandra::'
+      - run: 'cargo test -p sentry-connectors -- --ignored --skip mysql:: --skip oracle:: --skip cassandra:: --skip dynamodb::'
       - run: cargo build --workspace
       - name: Smoke test service and persistence
         run: bash scripts/smoke.sh
@@ -268,6 +268,49 @@ jobs:
         env:
           SENTRY_TEST_CASSANDRA_CONTAINER: ${{ job.services.cassandra.id }}
       - run: cargo test -p sentry-connectors cassandra::tests::real_cassandra_reads_pages_masks_and_rejects_large_cells -- --ignored
+      - run: cargo build --workspace
+      - run: bash scripts/smoke.sh
+
+  dynamodb:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: sentry_test
+          POSTGRES_PASSWORD: sentry_test
+          POSTGRES_DB: sentry_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sentry_test -d sentry_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+      dynamodb:
+        image: amazon/dynamodb-local@sha256:6ada631ec7aa5fc83446855eb17233e3dad184fec47477e8140c6c569cfe0c86
+        ports:
+          - 8000:8000
+    env:
+      SENTRY_TEST_PG_URL: postgres://sentry_test:sentry_test@127.0.0.1:5432/sentry_test
+      SENTRY_TEST_DYNAMODB_PORT: 8000
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: console/package-lock.json
+      - run: npm ci && npm run build
+        working-directory: console
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - name: Seed DynamoDB Local conformance fixture
+        run: bash scripts/dynamodb_fixture.sh
+      - run: cargo test -p sentry-connectors dynamodb::tests::real_dynamodb_queries_pages_masks_and_rejects_large_cells -- --ignored
       - run: cargo build --workspace
       - run: bash scripts/smoke.sh
 

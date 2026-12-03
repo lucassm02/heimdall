@@ -130,6 +130,12 @@ pub enum WorkerCommand {
         endpoint: Value,
         password: String,
     },
+    TestDynamoDb {
+        contract_version: u16,
+        correlation_id: Uuid,
+        endpoint: Value,
+        password: String,
+    },
     ExecuteRead {
         contract_version: u16,
         correlation_id: Uuid,
@@ -190,6 +196,17 @@ pub enum WorkerCommand {
         deadline_epoch: i64,
     },
     ExecuteCassandra {
+        contract_version: u16,
+        correlation_id: Uuid,
+        attempt_id: Uuid,
+        endpoint: Value,
+        password: String,
+        template: Value,
+        parameters: Value,
+        result_policy: inspector::ResultPolicy,
+        deadline_epoch: i64,
+    },
+    ExecuteDynamoDb {
         contract_version: u16,
         correlation_id: Uuid,
         attempt_id: Uuid,

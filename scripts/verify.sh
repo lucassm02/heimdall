@@ -20,6 +20,9 @@ if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   if [[ -z "${SENTRY_TEST_CASSANDRA_PORT:-}" ]]; then
     ignored_args+=(--skip cassandra::)
   fi
+  if [[ -z "${SENTRY_TEST_DYNAMODB_PORT:-}" ]]; then
+    ignored_args+=(--skip dynamodb::)
+  fi
   cargo test -p sentry-connectors -- "${ignored_args[@]}"
 fi
 cargo build --workspace

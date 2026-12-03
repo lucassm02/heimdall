@@ -165,6 +165,10 @@ fn review_template(
             vec![template.partition_parameter.clone()],
             risk::analyze_cassandra(&template),
         )),
+        OperationTemplate::DynamoDb(template) => Ok((
+            vec![template.partition_parameter.clone()],
+            risk::analyze_dynamodb(&template),
+        )),
         OperationTemplate::Sqlite(template) => Ok((
             template
                 .parameters
