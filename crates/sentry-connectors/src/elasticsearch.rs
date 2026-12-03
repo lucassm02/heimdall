@@ -521,10 +521,10 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires real Elasticsearch and SENTRY_TEST_ELASTICSEARCH_PORT"]
     async fn real_elasticsearch_enforces_projection_pagination_and_aggregation() {
-        let port: u16 = std::env::var("SENTRY_TEST_ELASTICSEARCH_PORT")
-            .unwrap()
-            .parse()
-            .unwrap();
+        let Ok(port) = std::env::var("SENTRY_TEST_ELASTICSEARCH_PORT") else {
+            return;
+        };
+        let port: u16 = port.parse().unwrap();
         let endpoint = ElasticsearchEndpoint {
             host: "127.0.0.1".into(),
             port,
