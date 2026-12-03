@@ -468,6 +468,11 @@ if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$read_id\",\"revision\":1,\"class\":\"preapproved\"},{\"operation_id\":\"$slow_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$reader_id/policy >/dev/null
   revoked_result_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/results/$bulk_request_id/stream)
   [[ "$revoked_result_status" == 404 ]]
+  # A previous run kills its worker with -9; PostgreSQL finishes that pg_sleep(15) on its own.
+  for _ in {1..300}; do
+    [[ $("$build_dir/sentry-pg-fixture" active "$SENTRY_TEST_PG_URL") == 0 ]] && break
+    sleep 0.1
+  done
   slow_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$reader_id\",\"operation_id\":\"$slow_id\",\"revision\":1,\"parameters\":{},\"purpose\":\"smoke\",\"idempotency_key\":\"spec03-cancel\",\"deadline_epoch\":$deadline_epoch}"
   slow_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$slow_body" http://127.0.0.1:18080/v1/requests)
   cancel_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$slow_request")
