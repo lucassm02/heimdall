@@ -14,6 +14,7 @@ use sentry_connectors::mongo::{MongoEndpoint, MongoTemplate};
 use sentry_connectors::mysql::{MySqlEndpoint, MySqlTemplate};
 use sentry_connectors::oracle::{OracleEndpoint, OracleTemplate};
 use sentry_connectors::s3::{S3Endpoint, S3Template};
+use sentry_connectors::sftp::{SftpEndpoint, SftpTemplate};
 use sentry_connectors::soap::{SoapEndpoint, SoapTemplate};
 use sentry_connectors::sql_server::{SqlServerEndpoint, SqlServerTemplate};
 use sentry_connectors::sqlite::{
@@ -100,6 +101,10 @@ pub enum JobTarget {
     S3 {
         endpoint: S3Endpoint,
         template: S3Template,
+    },
+    Sftp {
+        endpoint: SftpEndpoint,
+        template: SftpTemplate,
     },
     Sqlite {
         endpoint: SqliteEndpoint,
@@ -286,6 +291,10 @@ impl Store {
                 endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
                 template,
             },
+            OperationTemplate::Sftp(template) => JobTarget::Sftp {
+                endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
+                template,
+            },
             OperationTemplate::Sqlite(template) => JobTarget::Sqlite {
                 endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
                 template,
@@ -327,6 +336,7 @@ impl Store {
             JobTarget::Soap { endpoint, .. } => endpoint.valid(),
             JobTarget::Grpc { endpoint, .. } => endpoint.valid(),
             JobTarget::S3 { endpoint, .. } => endpoint.valid(),
+            JobTarget::Sftp { endpoint, .. } => endpoint.valid(),
             JobTarget::Sqlite {
                 endpoint,
                 allowed_root,
@@ -596,6 +606,7 @@ impl Store {
             OperationTemplate::S3(template) | OperationTemplate::Minio(template) => {
                 (template.field_names(), BTreeMap::new(), 1)
             }
+            OperationTemplate::Sftp(template) => (template.field_names(), BTreeMap::new(), 1),
             OperationTemplate::Sqlite(template) => (
                 template.column_names(),
                 BTreeMap::new(),
@@ -847,6 +858,7 @@ impl Store {
                 OperationTemplate::S3(_) | OperationTemplate::Minio(_) => {
                     ("complete", false, "objects", 1)
                 }
+                OperationTemplate::Sftp(_) => ("complete", false, "files", 1),
                 OperationTemplate::Sqlite(template) => (
                     if safe_rows < template.limit as i64 {
                         "complete"

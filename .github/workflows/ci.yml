@@ -602,3 +602,53 @@ jobs:
           cargo test -p sentry-connectors s3::tests::real_minio_inspects_a_fixed_object_and_enforces_size -- --ignored
           cargo build --workspace
           bash scripts/smoke.sh
+
+  sftp:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: sentry_test
+          POSTGRES_PASSWORD: sentry_test
+          POSTGRES_DB: sentry_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sentry_test -d sentry_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      SENTRY_TEST_PG_URL: postgres://sentry_test:sentry_test@127.0.0.1:5432/sentry_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: sudo apt-get update && sudo apt-get install -y openssh-server
+      - run: npm ci && npm run build && npm run lint
+        working-directory: console
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - name: SFTP conformance and API smoke
+        run: |
+          sudo mkdir -p /run/sshd
+          bash scripts/sftp_fixture.sh "$RUNNER_TEMP/sentry-sftp"
+          set -a
+          source "$RUNNER_TEMP/sentry-sftp/metadata.env"
+          set +a
+          /usr/sbin/sshd -D -e -f "$RUNNER_TEMP/sentry-sftp/sshd_config" &
+          fixture_pid=$!
+          trap 'kill "$fixture_pid" 2>/dev/null || true' EXIT
+          for i in {1..50}; do
+            if bash -c 'echo > /dev/tcp/127.0.0.1/19022' 2>/dev/null; then break; fi
+            sleep 0.2
+          done
+          bash -c 'echo > /dev/tcp/127.0.0.1/19022'
+          cargo test -p sentry-connectors sftp::tests::real_sftp_pins_host_inspects_and_rejects_escapes -- --ignored
+          cargo build --workspace
+          bash scripts/smoke.sh

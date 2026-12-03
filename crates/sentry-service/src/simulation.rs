@@ -153,6 +153,7 @@ impl Store {
             OperationTemplate::S3(_) | OperationTemplate::Minio(_) => {
                 return Err(StoreError::Invalid)
             }
+            OperationTemplate::Sftp(_) => return Err(StoreError::Invalid),
             OperationTemplate::DynamoDb(_) => return Err(StoreError::Invalid),
             OperationTemplate::Sqlite(_) => return Err(StoreError::Invalid),
             OperationTemplate::Mongo(_) => return Err(StoreError::Invalid),

@@ -14,6 +14,7 @@ use sentry_connectors::mongo::MongoTemplate;
 use sentry_connectors::mysql::MySqlTemplate;
 use sentry_connectors::oracle::OracleTemplate;
 use sentry_connectors::s3::S3Template;
+use sentry_connectors::sftp::SftpTemplate;
 use sentry_connectors::soap::SoapTemplate;
 use sentry_connectors::sql_server::SqlServerTemplate;
 use sentry_connectors::sqlite::SqliteTemplate;
@@ -84,6 +85,7 @@ pub enum OperationTemplate {
     Grpc(GrpcTemplate),
     S3(S3Template),
     Minio(S3Template),
+    Sftp(SftpTemplate),
 }
 
 impl OperationTemplate {
@@ -226,6 +228,14 @@ impl OperationTemplate {
                     Self::Minio(template)
                 })
             }
+            "sftp" => {
+                let template: SftpTemplate =
+                    serde_json::from_value(value.clone()).map_err(|_| StoreError::Invalid)?;
+                if !template.valid() {
+                    return Err(StoreError::Invalid);
+                }
+                Ok(Self::Sftp(template))
+            }
             _ => Err(StoreError::Unavailable),
         }
     }
@@ -249,6 +259,7 @@ impl OperationTemplate {
             Self::Soap(value) => value.accepts(parameters),
             Self::Grpc(value) => value.accepts(parameters),
             Self::S3(value) | Self::Minio(value) => value.accepts(parameters),
+            Self::Sftp(value) => value.accepts(parameters),
         }
     }
 
@@ -272,6 +283,7 @@ impl OperationTemplate {
             Self::Soap(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
             Self::Grpc(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
             Self::S3(value) | Self::Minio(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
+            Self::Sftp(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
         }
     }
 }
