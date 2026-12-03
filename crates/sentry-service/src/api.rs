@@ -38,6 +38,7 @@ use sentry_connectors::mongo::MongoEndpoint;
 use sentry_connectors::mysql::MySqlEndpoint;
 use sentry_connectors::oracle::OracleEndpoint;
 use sentry_connectors::s3::S3Endpoint;
+use sentry_connectors::sftp::SftpEndpoint;
 use sentry_connectors::soap::SoapEndpoint;
 use sentry_connectors::sql_server::SqlServerEndpoint;
 use sentry_connectors::sqlite::SqliteEndpoint;
@@ -544,6 +545,17 @@ async fn create_connection(
                 body.test_target,
             )
         }
+        "sftp" => {
+            let endpoint: SftpEndpoint =
+                serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
+            store.create_sftp_connection(
+                &actor,
+                body.name,
+                endpoint,
+                body.password,
+                body.test_target,
+            )
+        }
         "sqlite" => {
             let endpoint: SqliteEndpoint =
                 serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
@@ -763,6 +775,21 @@ async fn test_connection(
             .lock()
             .await
             .test_s3(endpoint, secret)
+            .await
+            .map_err(|_| ApiError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: ErrorCode::Unavailable,
+            })?;
+        return Ok(Json(TestResponse { ok }));
+    }
+    if kind == "sftp" {
+        let (endpoint, private_key) =
+            run(state.store.clone(), move |store| store.sftp_material(&id)).await?;
+        let ok = state
+            .worker
+            .lock()
+            .await
+            .test_sftp(endpoint, private_key)
             .await
             .map_err(|_| ApiError {
                 status: StatusCode::SERVICE_UNAVAILABLE,

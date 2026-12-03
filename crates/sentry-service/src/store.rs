@@ -14,6 +14,7 @@ use sentry_connectors::mongo::MongoEndpoint;
 use sentry_connectors::mysql::MySqlEndpoint;
 use sentry_connectors::oracle::OracleEndpoint;
 use sentry_connectors::s3::S3Endpoint;
+use sentry_connectors::sftp::SftpEndpoint;
 use sentry_connectors::soap::SoapEndpoint;
 use sentry_connectors::sql_server::SqlServerEndpoint;
 use sentry_connectors::sqlite::{validate_path as validate_sqlite_path, SqliteEndpoint};
@@ -596,6 +597,27 @@ impl Store {
         )
     }
 
+    pub fn create_sftp_connection(
+        &self,
+        owner: &Principal,
+        name: String,
+        endpoint: SftpEndpoint,
+        private_key: String,
+        test_target: bool,
+    ) -> Result<ConnectionRecord, StoreError> {
+        if !endpoint.valid() || private_key.is_empty() || private_key.len() > 4096 {
+            return Err(StoreError::Invalid);
+        }
+        self.create_secret_connection(
+            owner,
+            name,
+            "sftp",
+            serde_json::to_value(endpoint).map_err(internal)?,
+            private_key,
+            test_target,
+        )
+    }
+
     pub fn create_sqlite_connection(
         &self,
         owner: &Principal,
@@ -840,6 +862,13 @@ impl Store {
                 }
                 serde_json::to_value(parsed).map_err(internal)?
             }
+            "sftp" => {
+                let parsed: SftpEndpoint = serde_json::from_str(&endpoint).map_err(internal)?;
+                if !parsed.valid() {
+                    return Err(StoreError::Unavailable);
+                }
+                serde_json::to_value(parsed).map_err(internal)?
+            }
             "sqlite" => {
                 let parsed: SqliteEndpoint = serde_json::from_str(&endpoint).map_err(internal)?;
                 let root = std::env::var("SENTRY_SQLITE_ALLOWED_ROOT")
@@ -889,6 +918,7 @@ impl Store {
                 "grpc" => "grpc",
                 "s3" => "s3",
                 "minio" => "minio",
+                "sftp" => "sftp",
                 "sqlite" => "sqlite",
                 "mongo" => "mongo",
                 "redis" => "redis",
@@ -1226,6 +1256,27 @@ impl Store {
             return Err(StoreError::Unavailable);
         }
         let endpoint: S3Endpoint = serde_json::from_str(&endpoint_json).map_err(internal)?;
+        if !endpoint.valid() {
+            return Err(StoreError::Unavailable);
+        }
+        let cleartext = self
+            .vault
+            .decrypt(&secret_id, &encrypted)
+            .map_err(|_| StoreError::Unavailable)?;
+        let secret = String::from_utf8(cleartext.to_vec()).map_err(|_| StoreError::Unavailable)?;
+        Ok((endpoint, Zeroizing::new(secret)))
+    }
+
+    pub fn sftp_material(&self, id: &str) -> Result<(SftpEndpoint, Zeroizing<String>), StoreError> {
+        let connection = self.db.connect().map_err(internal)?;
+        let row: Option<(String, String, Vec<u8>, i64)> = connection.query_row("SELECT c.endpoint,s.id,s.encrypted_value,s.key_version FROM connections c JOIN secret_refs s ON s.id=c.secret_ref_id WHERE c.id=?1 AND c.kind='sftp' AND c.revoked_at IS NULL AND s.revoked_at IS NULL", [id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional().map_err(internal)?;
+        let Some((endpoint_json, secret_id, encrypted, key_version)) = row else {
+            return Err(StoreError::NotFound);
+        };
+        if key_version != KEY_VERSION {
+            return Err(StoreError::Unavailable);
+        }
+        let endpoint: SftpEndpoint = serde_json::from_str(&endpoint_json).map_err(internal)?;
         if !endpoint.valid() {
             return Err(StoreError::Unavailable);
         }

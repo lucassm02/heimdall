@@ -11,6 +11,7 @@ use sentry_connectors::mongo::MongoTemplate;
 use sentry_connectors::mysql::MySqlTemplate;
 use sentry_connectors::oracle::OracleTemplate;
 use sentry_connectors::s3::S3Template;
+use sentry_connectors::sftp::SftpTemplate;
 use sentry_connectors::soap::SoapTemplate;
 use sentry_connectors::sql_server::SqlServerTemplate;
 use sentry_connectors::sqlite::SqliteTemplate;
@@ -55,6 +56,35 @@ pub fn analyze_s3(template: &S3Template) -> RiskReport {
         classified: true,
         reasons: vec!["object_content_may_contain_sensitive_data"],
         limitations: vec!["object_contents_are_inspected_after_bounded_download"],
+    }
+}
+
+pub fn analyze_sftp(template: &SftpTemplate) -> RiskReport {
+    if !template.valid() {
+        return RiskReport {
+            version: 1,
+            capacity: "unknown",
+            scope: "unknown",
+            effect: "unknown",
+            level: "unclassified",
+            classified: false,
+            reasons: vec!["unsupported_sftp_template"],
+            limitations: vec!["unclassified_operations_require_explicit_policy_review"],
+        };
+    }
+    RiskReport {
+        version: 1,
+        capacity: "read",
+        scope: "fixed_remote_path",
+        effect: "remote_read",
+        level: if template.max_object_bytes > 16 * 1024 {
+            "medium"
+        } else {
+            "low"
+        },
+        classified: true,
+        reasons: vec!["remote_file_may_contain_sensitive_data"],
+        limitations: vec!["remote_symlink_state_can_change_after_path_resolution"],
     }
 }
 

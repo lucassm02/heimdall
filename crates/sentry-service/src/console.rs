@@ -225,6 +225,7 @@ fn review_template(
         OperationTemplate::S3(template) | OperationTemplate::Minio(template) => {
             Ok((vec![], risk::analyze_s3(&template)))
         }
+        OperationTemplate::Sftp(template) => Ok((vec![], risk::analyze_sftp(&template))),
     }
 }
 

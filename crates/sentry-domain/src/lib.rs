@@ -142,6 +142,12 @@ pub enum WorkerCommand {
         endpoint: Value,
         password: String,
     },
+    TestSftp {
+        contract_version: u16,
+        correlation_id: Uuid,
+        endpoint: Value,
+        password: String,
+    },
     TestGraphQl {
         contract_version: u16,
         correlation_id: Uuid,
@@ -230,6 +236,17 @@ pub enum WorkerCommand {
         deadline_epoch: i64,
     },
     ExecuteS3 {
+        contract_version: u16,
+        correlation_id: Uuid,
+        attempt_id: Uuid,
+        endpoint: Value,
+        password: String,
+        template: Value,
+        parameters: Value,
+        result_policy: inspector::ResultPolicy,
+        deadline_epoch: i64,
+    },
+    ExecuteSftp {
         contract_version: u16,
         correlation_id: Uuid,
         attempt_id: Uuid,

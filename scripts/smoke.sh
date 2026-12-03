@@ -83,10 +83,11 @@ http_test_pid=$!
 SENTRY_ECHO_TOKEN=sentry-echo-test-secret "$build_dir/sentry-connector-echo" >"$smoke_dir/echo.log" 2>&1 &
 echo_pid=$!
 for _ in {1..50}; do
-  if curl --fail --silent http://127.0.0.1:18083/manifest | grep -q '"kind":"local_echo"'; then break; fi
+  if ! kill -0 "$echo_pid" 2>/dev/null; then cat "$smoke_dir/echo.log"; exit 1; fi
+  if curl --fail --silent --max-time 2 http://127.0.0.1:18083/manifest | grep -q '"kind":"local_echo"'; then break; fi
   sleep 0.1
 done
-curl --fail --silent http://127.0.0.1:18083/manifest | grep -q '"contract_version":1'
+curl --fail --silent --max-time 2 http://127.0.0.1:18083/manifest | grep -q '"contract_version":1'
 for _ in {1..50}; do
   if curl --fail --silent http://127.0.0.1:18081/metrics >/dev/null && curl --fail --silent http://127.0.0.1:18082/metrics >/dev/null; then break; fi
   sleep 0.1
@@ -453,7 +454,7 @@ http_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$http_connection")
 [[ -n "$http_connection_id" && "$http_connection" == *'"kind":"http"'* && "$http_connection" != *http-smoke-secret* ]]
 curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$http_connection_id/grants >/dev/null
 curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$approver_id\",\"role\":\"approve\"}" http://127.0.0.1:18080/v1/connections/$http_connection_id/grants >/dev/null
-http_get_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"GET order","template":{"method":"get","path":"/orders","headers":{},"parameters":[{"name":"id","kind":"integer","max_length":null}],"response_fields":["status"],"max_request_bytes":1024,"max_response_bytes":4096,"timeout_ms":1000,"effect":"read"}}' http://127.0.0.1:18080/v1/connections/$http_connection_id/operations)
+http_get_operation=$(curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"GET order","template":{"method":"get","path":"/orders","headers":{},"parameters":[{"name":"id","kind":"integer","max_length":null}],"response_fields":["status"],"max_request_bytes":1024,"max_response_bytes":4096,"timeout_ms":1000,"effect":"read"}}' http://127.0.0.1:18080/v1/connections/$http_connection_id/operations)
 http_get_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$http_get_operation")
 [[ -n "$http_get_id" ]]
 http_policy=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$http_get_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$http_connection_id/policy)
@@ -932,6 +933,49 @@ if [[ -n "${SENTRY_TEST_MINIO_PORT:-}" ]]; then
     storage_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$storage_request_id/page?limit=10&max_bytes=4096")
     [[ "$storage_revoked_status" == 404 ]]
   done
+fi
+if [[ -n "${SENTRY_TEST_SFTP_PORT:-}" ]]; then
+  sftp_connection_body=$(python3 - "$SENTRY_TEST_SFTP_PORT" "$SENTRY_TEST_SFTP_USERNAME" "$SENTRY_TEST_SFTP_ROOT" "$SENTRY_TEST_SFTP_HOST_KEY_SHA256" "$SENTRY_TEST_SFTP_PRIVATE_KEY_FILE" <<'PY'
+import json
+import pathlib
+import sys
+
+port, username, root, host_hash, key_file = sys.argv[1:]
+print(json.dumps({
+    "kind": "sftp",
+    "name": "Controlled SFTP",
+    "endpoint": {
+        "host": "127.0.0.1",
+        "port": int(port),
+        "username": username,
+        "root": root,
+        "host_key_sha256": host_hash,
+    },
+    "password": pathlib.Path(key_file).read_text(),
+}))
+PY
+)
+  sftp_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "$sftp_connection_body" http://127.0.0.1:18080/v1/connections)
+  sftp_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$sftp_connection")
+  [[ -n "$sftp_connection_id" && "$sftp_connection" == *'"kind":"sftp"'* ]]
+  sftp_test=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$sftp_connection_id/test)
+  [[ "$sftp_test" == '{"ok":true}' ]]
+  curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$sftp_connection_id/grants >/dev/null
+  sftp_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Fixed SFTP read","template":{"path":"reports/one.txt","max_object_bytes":64,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$sftp_connection_id/operations)
+  sftp_operation_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$sftp_operation")
+  [[ -n "$sftp_operation_id" ]]
+  sftp_unsafe_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Unsafe SFTP path","template":{"path":"reports/../secret","max_object_bytes":64,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$sftp_connection_id/operations)
+  [[ "$sftp_unsafe_status" == 400 ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$sftp_operation_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$sftp_connection_id/policy >/dev/null
+  sftp_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$sftp_connection_id\",\"operation_id\":\"$sftp_operation_id\",\"revision\":1,\"parameters\":{},\"purpose\":\"sftp smoke\",\"idempotency_key\":\"sftp-get\",\"deadline_epoch\":$(( $(date +%s) + 9 ))}"
+  sftp_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$sftp_body" http://127.0.0.1:18080/v1/requests)
+  sftp_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$sftp_request")
+  wait_http_state "$sftp_request_id" completed
+  sftp_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$sftp_request_id/page?limit=10&max_bytes=4096")
+  [[ "$sftp_page" == *'"content":"private fixture"'* && "$sftp_page" == *'"size_bytes":15'* ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$sftp_connection_id/revoke >/dev/null
+  sftp_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$sftp_request_id/page?limit=10&max_bytes=4096")
+  [[ "$sftp_revoked_status" == 404 ]]
 fi
 if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   curl --silent --max-time 3 --limit-rate 16 -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/results/$listing_request_id/stream >/dev/null &
