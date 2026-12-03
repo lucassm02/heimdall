@@ -7,7 +7,12 @@ smoke_pid=''
 http_pid=''
 http_test_pid=''
 echo_pid=''
+advisor_pid=''
 cleanup() {
+  if [[ -n "$advisor_pid" ]]; then
+    kill "$advisor_pid" 2>/dev/null || true
+    wait "$advisor_pid" 2>/dev/null || true
+  fi
   if [[ -n "$smoke_pid" ]]; then
     kill "$smoke_pid" 2>/dev/null || true
     wait "$smoke_pid" 2>/dev/null || true
@@ -40,6 +45,16 @@ db.executescript("CREATE TABLE orders(id INTEGER PRIMARY KEY, customer_id INTEGE
 db.close()
 PY
 export SENTRY_BIND='127.0.0.1:18080'
+if [[ -n "${SENTRY_TEST_RISK_ADVISOR_PORT:-}" ]]; then
+  export SENTRY_RISK_ADVISOR_URL="http://127.0.0.1:$SENTRY_TEST_RISK_ADVISOR_PORT/v1/analyze"
+  PYTHONDONTWRITEBYTECODE=1 python3 scripts/risk_advisor_fixture.py >"$smoke_dir/risk-advisor.log" 2>&1 &
+  advisor_pid=$!
+  for _ in {1..50}; do
+    if bash -c "echo > /dev/tcp/127.0.0.1/$SENTRY_TEST_RISK_ADVISOR_PORT" 2>/dev/null; then break; fi
+    sleep 0.1
+  done
+  bash -c "echo > /dev/tcp/127.0.0.1/$SENTRY_TEST_RISK_ADVISOR_PORT"
+fi
 export SENTRY_WORKER_BIN="$build_dir/sentry-worker"
 export SENTRY_MASTER_KEY_B64
 SENTRY_MASTER_KEY_B64=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
@@ -146,6 +161,21 @@ console_queue=$(curl --fail --silent -H "Authorization: Bearer $approver_token" 
 [[ "$console_queue" == *"$request_id"* && "$console_queue" != *'"customer_id":7'* ]]
 console_detail=$(curl --fail --silent -H "Authorization: Bearer $approver_token" http://127.0.0.1:18080/v1/console/requests/$request_id)
 [[ "$console_detail" == *'"protected_parameters":["customer_id"]'* && "$console_detail" == *'"risk_hint":"review_required"'* && "$console_detail" != *'"customer_id":7'* ]]
+if [[ -n "${SENTRY_TEST_RISK_ADVISOR_PORT:-}" ]]; then
+  advisor_agent_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/console/requests/$request_id/risk-advice)
+  [[ "$advisor_agent_status" == 403 ]]
+  advisor_ready=$(curl --fail --silent -H "Authorization: Bearer $approver_token" http://127.0.0.1:18080/v1/console/requests/$request_id/risk-advice)
+  python3 - "$console_detail" "$advisor_ready" <<'PY'
+import json
+import sys
+detail, response = map(json.loads, sys.argv[1:])
+assert response["decision"] == detail["decision"]
+assert response["advice"]["status"] == "ready"
+assert response["advice"]["model_level"] == "high"
+assert response["advice"]["divergent"] is True
+assert response["advice"]["reason_codes"] == ["fixture_disagreement"]
+PY
+fi
 conflict_body=${request_body/\"customer_id\":7/\"customer_id\":8}
 conflict_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$conflict_body" http://127.0.0.1:18080/v1/requests)
 [[ "$conflict_status" == 409 ]]
@@ -244,6 +274,17 @@ if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   curl --fail --silent -H "Authorization: Bearer $approver_token" -X POST http://127.0.0.1:18080/v1/requests/$denied_id/deny | grep -q '"state":"denied"'
   denied_events=$(curl --fail --silent -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/requests/$denied_id/events)
   [[ "$denied_events" != *job_reserved* ]]
+  if [[ -n "${SENTRY_TEST_RISK_ADVISOR_PORT:-}" ]]; then
+    advisor_denied=$(curl --fail --silent -H "Authorization: Bearer $approver_token" http://127.0.0.1:18080/v1/console/requests/$denied_id/risk-advice)
+    [[ "$advisor_denied" == *'"decision":"denied"'* && "$advisor_denied" == *'"divergent":true'* ]]
+    denied_after_advice=$(curl --fail --silent -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/requests/$denied_id)
+    [[ "$denied_after_advice" == *'"state":"denied"'* ]]
+    kill "$advisor_pid"
+    wait "$advisor_pid" 2>/dev/null || true
+    advisor_pid=''
+    advisor_unavailable=$(curl --fail --silent -H "Authorization: Bearer $approver_token" http://127.0.0.1:18080/v1/console/requests/$denied_id/risk-advice)
+    [[ "$advisor_unavailable" == *'"status":"unavailable"'* && "$advisor_unavailable" == *'"decision":"denied"'* ]]
+  fi
 
   approved_body=${read_body/spec03-denied/spec03-approved}
   approved_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$approved_body" http://127.0.0.1:18080/v1/requests)

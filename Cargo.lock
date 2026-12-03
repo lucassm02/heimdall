@@ -3656,6 +3656,7 @@ dependencies = [
  "chacha20poly1305",
  "futures-util",
  "libc",
+ "reqwest",
  "rusqlite",
  "sentry-connectors",
  "sentry-domain",
