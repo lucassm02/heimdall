@@ -234,6 +234,17 @@ pub enum WorkerCommand {
         result_policy: inspector::ResultPolicy,
         deadline_epoch: i64,
     },
+    ExecuteSoap {
+        contract_version: u16,
+        correlation_id: Uuid,
+        attempt_id: Uuid,
+        endpoint: Value,
+        password: String,
+        template: Value,
+        parameters: Value,
+        result_policy: inspector::ResultPolicy,
+        deadline_epoch: i64,
+    },
     ExecuteSqlite {
         contract_version: u16,
         correlation_id: Uuid,

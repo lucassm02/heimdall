@@ -9,6 +9,7 @@ use sentry_connectors::key_value::{KeyValueTemplate, Protocol};
 use sentry_connectors::mongo::MongoTemplate;
 use sentry_connectors::mysql::MySqlTemplate;
 use sentry_connectors::oracle::OracleTemplate;
+use sentry_connectors::soap::SoapTemplate;
 use sentry_connectors::sql_server::SqlServerTemplate;
 use sentry_connectors::sqlite::SqliteTemplate;
 use sentry_domain::transform::Transform;
@@ -451,6 +452,34 @@ pub fn analyze_graphql(template: &GraphQlTemplate) -> RiskReport {
         limitations: vec![
             "resolver_side_effects_and_cost_cannot_be_verified",
             "remote_server_must_enforce_the_requested_limit",
+        ],
+    }
+}
+
+pub fn analyze_soap(template: &SoapTemplate) -> RiskReport {
+    if !template.valid() {
+        return RiskReport {
+            version: 1,
+            capacity: "unknown",
+            scope: "unknown",
+            effect: "unknown",
+            level: "unclassified",
+            classified: false,
+            reasons: vec!["unsupported_soap_template"],
+            limitations: vec!["unclassified_operations_require_explicit_policy_review"],
+        };
+    }
+    RiskReport {
+        version: 1,
+        capacity: "read",
+        scope: "soap_action",
+        effect: "remote_call",
+        level: "high",
+        classified: true,
+        reasons: vec!["declared_soap_action_and_bounded_response"],
+        limitations: vec![
+            "soap_action_side_effects_cannot_be_verified",
+            "remote_service_must_enforce_the_requested_limit",
         ],
     }
 }

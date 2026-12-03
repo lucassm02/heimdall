@@ -9,6 +9,7 @@ pub mod mongo;
 pub mod mysql;
 pub mod oracle;
 pub mod postgres;
+pub mod soap;
 pub mod sql_server;
 pub mod sqlite;
 use sentry_domain::ReadOutcome;
