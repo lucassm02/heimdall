@@ -5,6 +5,7 @@ smoke_dir=$(mktemp -d)
 smoke_pid=''
 http_pid=''
 http_test_pid=''
+echo_pid=''
 cleanup() {
   if [[ -n "$smoke_pid" ]]; then
     kill "$smoke_pid" 2>/dev/null || true
@@ -18,10 +19,14 @@ cleanup() {
     kill "$http_test_pid" 2>/dev/null || true
     wait "$http_test_pid" 2>/dev/null || true
   fi
-  rm -rf "$smoke_dir"
+  if [[ -n "$echo_pid" ]]; then
+    kill "$echo_pid" 2>/dev/null || true
+    wait "$echo_pid" 2>/dev/null || true
+  fi
+  if [[ "${SENTRY_SMOKE_KEEP:-0}" == 1 ]]; then echo "smoke artifacts: $smoke_dir" >&2; else rm -rf "$smoke_dir"; fi
 }
 trap cleanup EXIT
-trap 'status=$?; echo "smoke failed at line $LINENO (status $status)" >&2' ERR
+trap 'status=$?; echo "smoke failed at line $LINENO (status $status)" >&2; tail -35 "$smoke_dir/service.log" >&2' ERR
 
 export SENTRY_DATA_DIR="$smoke_dir/data"
 export SENTRY_SQLITE_ALLOWED_ROOT="$smoke_dir/external"
@@ -74,6 +79,13 @@ python3 scripts/http_fixture.py >"$smoke_dir/http.log" 2>&1 &
 http_pid=$!
 HTTP_FIXTURE_PORT=18082 HTTP_FIXTURE_SECRET=http-test-secret python3 scripts/http_fixture.py >"$smoke_dir/http-test.log" 2>&1 &
 http_test_pid=$!
+SENTRY_ECHO_TOKEN=sentry-echo-test-secret "$PWD/target/debug/sentry-connector-echo" >"$smoke_dir/echo.log" 2>&1 &
+echo_pid=$!
+for _ in {1..50}; do
+  if curl --fail --silent http://127.0.0.1:18083/manifest | grep -q '"kind":"local_echo"'; then break; fi
+  sleep 0.1
+done
+curl --fail --silent http://127.0.0.1:18083/manifest | grep -q '"contract_version":1'
 for _ in {1..50}; do
   if curl --fail --silent http://127.0.0.1:18081/metrics >/dev/null && curl --fail --silent http://127.0.0.1:18082/metrics >/dev/null; then break; fi
   sleep 0.1
@@ -508,6 +520,27 @@ http_revoked_body=${http_get_body/http-get/http-revoked}
 http_revoked_body=${http_revoked_body/$http_deadline/$(( $(date +%s) + 5 ))}
 http_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$http_revoked_body" http://127.0.0.1:18080/v1/requests)
 [[ "$http_revoked_status" == 403 || "$http_revoked_status" == 404 ]]
+echo_wrong_status=$(curl --silent -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer wrong' 'http://127.0.0.1:18083/echo?message=safe')
+[[ "$echo_wrong_status" == 401 ]]
+echo_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"kind":"http","name":"SDK echo example","endpoint":{"scheme":"http","host":"127.0.0.1","port":18083,"base_path":"/"},"password":"sentry-echo-test-secret"}' http://127.0.0.1:18080/v1/connections)
+echo_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$echo_connection")
+[[ -n "$echo_connection_id" ]]
+curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$echo_connection_id/grants >/dev/null
+echo_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"SDK echo read","template":{"method":"get","path":"/echo","headers":{},"parameters":[{"name":"message","kind":"text","max_length":128}],"response_fields":["message"],"max_request_bytes":1024,"max_response_bytes":4096,"timeout_ms":1000,"effect":"read"}}' http://127.0.0.1:18080/v1/connections/$echo_connection_id/operations)
+echo_operation_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$echo_operation")
+[[ -n "$echo_operation_id" ]]
+echo_bad_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Undeclared write","template":{"method":"post","path":"/echo","headers":{},"parameters":[],"response_fields":["message"],"max_request_bytes":1024,"max_response_bytes":4096,"timeout_ms":1000,"effect":"read"}}' http://127.0.0.1:18080/v1/connections/$echo_connection_id/operations)
+[[ "$echo_bad_status" == 400 ]]
+curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$echo_operation_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$echo_connection_id/policy >/dev/null
+echo_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$echo_connection_id\",\"operation_id\":\"$echo_operation_id\",\"revision\":1,\"parameters\":{\"message\":\"safe\"},\"purpose\":\"SDK conformance\",\"idempotency_key\":\"sdk-echo\",\"deadline_epoch\":$(( $(date +%s) + 5 ))}"
+echo_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$echo_body" http://127.0.0.1:18080/v1/requests)
+echo_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$echo_request")
+wait_http_state "$echo_request_id" completed
+echo_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$echo_request_id/page?limit=10&max_bytes=4096")
+[[ "$echo_page" == *'"message":"safe"'* ]]
+curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$echo_connection_id/revoke >/dev/null
+echo_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$echo_request_id/page?limit=10&max_bytes=4096")
+[[ "$echo_revoked_status" == 404 ]]
 for refused_file in "$SENTRY_SQLITE_ALLOWED_ROOT/internal-alias.db" "$SENTRY_SQLITE_ALLOWED_ROOT/internal-hardlink.db" "$SENTRY_SQLITE_ALLOWED_ROOT/internal-backup.db" "$SENTRY_DATA_DIR/sentry.db"; do
   sqlite_refused_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"kind\":\"sqlite\",\"name\":\"Blocked alias\",\"endpoint\":{\"path\":\"$refused_file\"}}" http://127.0.0.1:18080/v1/connections)
   [[ "$sqlite_refused_status" == 400 ]]
