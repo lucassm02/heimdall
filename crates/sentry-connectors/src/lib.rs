@@ -3,6 +3,7 @@ pub mod elasticsearch;
 pub mod http;
 pub mod key_value;
 pub mod mongo;
+pub mod mysql;
 pub mod postgres;
 pub mod sql_server;
 pub mod sqlite;

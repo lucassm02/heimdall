@@ -4,6 +4,7 @@ use sentry_connectors::elasticsearch::ElasticsearchTemplate;
 use sentry_connectors::http::{HttpEffect, HttpTemplate};
 use sentry_connectors::key_value::{KeyValueTemplate, Protocol};
 use sentry_connectors::mongo::MongoTemplate;
+use sentry_connectors::mysql::MySqlTemplate;
 use sentry_connectors::sql_server::SqlServerTemplate;
 use sentry_connectors::sqlite::SqliteTemplate;
 use sentry_domain::transform::Transform;
@@ -154,6 +155,47 @@ pub fn analyze_sql_server(template: &SqlServerTemplate) -> RiskReport {
         },
         limitations: vec![
             "sql_server_planner_cost_and_row_distribution_are_not_predicted",
+            "read_query_requires_a_database_read_only_login",
+        ],
+    }
+}
+
+pub fn analyze_mysql(template: &MySqlTemplate) -> RiskReport {
+    if !template.valid() {
+        return RiskReport {
+            version: 1,
+            capacity: "unknown",
+            scope: "unknown",
+            effect: "unknown",
+            level: "unclassified",
+            classified: false,
+            reasons: vec!["unsupported_mysql_template"],
+            limitations: vec!["unclassified_operations_require_explicit_policy_review"],
+        };
+    }
+    let filtered = !template.parameters.is_empty();
+    let large = template.limit > 1000;
+    RiskReport {
+        version: 1,
+        capacity: "read",
+        scope: if filtered { "filtered" } else { "table" },
+        effect: "remote_read",
+        level: if large && !filtered {
+            "high"
+        } else if large || !filtered {
+            "medium"
+        } else {
+            "low"
+        },
+        classified: true,
+        reasons: if filtered {
+            vec!["parameterized_table_read"]
+        } else {
+            vec!["no_parameter_filter"]
+        },
+        limitations: vec![
+            "mysql_mariadb_planner_cost_and_row_distribution_are_not_predicted",
+            "offset_pages_are_distinct_snapshots_and_require_a_unique_sort_key",
             "read_query_requires_a_database_read_only_login",
         ],
     }

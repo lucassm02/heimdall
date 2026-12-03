@@ -7,6 +7,7 @@ use sentry_connectors::elasticsearch::{ElasticsearchEndpoint, ElasticsearchTempl
 use sentry_connectors::http::{HttpEffect, HttpEndpoint, HttpTemplate};
 use sentry_connectors::key_value::{KeyValueEndpoint, KeyValueTemplate, Protocol};
 use sentry_connectors::mongo::{MongoEndpoint, MongoTemplate};
+use sentry_connectors::mysql::{MySqlEndpoint, MySqlTemplate};
 use sentry_connectors::sql_server::{SqlServerEndpoint, SqlServerTemplate};
 use sentry_connectors::sqlite::{
     validate_path as validate_sqlite_path, SqliteEndpoint, SqliteTemplate,
@@ -60,6 +61,10 @@ pub enum JobTarget {
     SqlServer {
         endpoint: SqlServerEndpoint,
         template: SqlServerTemplate,
+    },
+    MySql {
+        endpoint: MySqlEndpoint,
+        template: MySqlTemplate,
     },
     Sqlite {
         endpoint: SqliteEndpoint,
@@ -214,6 +219,10 @@ impl Store {
                 endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
                 template,
             },
+            OperationTemplate::MySql(template) => JobTarget::MySql {
+                endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
+                template,
+            },
             OperationTemplate::Sqlite(template) => JobTarget::Sqlite {
                 endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
                 template,
@@ -246,6 +255,7 @@ impl Store {
             JobTarget::Postgres { endpoint, .. } => endpoint.is_loopback(),
             JobTarget::Http { endpoint, .. } => endpoint.valid(),
             JobTarget::SqlServer { endpoint, .. } => endpoint.valid(),
+            JobTarget::MySql { endpoint, .. } => endpoint.valid(),
             JobTarget::Sqlite {
                 endpoint,
                 allowed_root,
@@ -477,6 +487,11 @@ impl Store {
                 BTreeMap::new(),
                 template.limit as usize,
             ),
+            OperationTemplate::MySql(template) => (
+                template.column_names(),
+                BTreeMap::new(),
+                template.limit as usize,
+            ),
             OperationTemplate::Sqlite(template) => (
                 template.column_names(),
                 BTreeMap::new(),
@@ -645,6 +660,16 @@ impl Store {
                 }
                 OperationTemplate::Http(_) => ("complete", false, "http_response", 1),
                 OperationTemplate::SqlServer(template) => (
+                    if safe_rows < template.limit as i64 {
+                        "complete"
+                    } else {
+                        "limited"
+                    },
+                    safe_rows >= template.limit as i64,
+                    "rows",
+                    1,
+                ),
+                OperationTemplate::MySql(template) => (
                     if safe_rows < template.limit as i64 {
                         "complete"
                     } else {

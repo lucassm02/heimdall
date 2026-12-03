@@ -31,6 +31,7 @@ use sentry_connectors::elasticsearch::ElasticsearchEndpoint;
 use sentry_connectors::http::HttpEndpoint;
 use sentry_connectors::key_value::KeyValueEndpoint;
 use sentry_connectors::mongo::MongoEndpoint;
+use sentry_connectors::mysql::MySqlEndpoint;
 use sentry_connectors::sql_server::SqlServerEndpoint;
 use sentry_connectors::sqlite::SqliteEndpoint;
 use sentry_domain::{ErrorCode, ErrorResponse, IdentityKind, Role, CONTRACT_VERSION};
@@ -442,6 +443,22 @@ async fn create_connection(
                 body.test_target,
             )
         }
+        "mysql" | "mariadb" => {
+            let endpoint: MySqlEndpoint =
+                serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
+            store.create_mysql_connection(
+                &actor,
+                body.name,
+                if body.kind == "mysql" {
+                    "mysql"
+                } else {
+                    "mariadb"
+                },
+                endpoint,
+                body.password,
+                body.test_target,
+            )
+        }
         "sqlite" => {
             let endpoint: SqliteEndpoint =
                 serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
@@ -581,6 +598,21 @@ async fn test_connection(
             .lock()
             .await
             .test_sql_server(endpoint, password)
+            .await
+            .map_err(|_| ApiError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: ErrorCode::Unavailable,
+            })?;
+        return Ok(Json(TestResponse { ok }));
+    }
+    if matches!(kind, "mysql" | "mariadb") {
+        let (endpoint, password) =
+            run(state.store.clone(), move |store| store.mysql_material(&id)).await?;
+        let ok = state
+            .worker
+            .lock()
+            .await
+            .test_mysql(endpoint, password)
             .await
             .map_err(|_| ApiError {
                 status: StatusCode::SERVICE_UNAVAILABLE,

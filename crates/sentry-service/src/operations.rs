@@ -7,6 +7,7 @@ use sentry_connectors::elasticsearch::ElasticsearchTemplate;
 use sentry_connectors::http::HttpTemplate;
 use sentry_connectors::key_value::{KeyValueTemplate, Protocol};
 use sentry_connectors::mongo::MongoTemplate;
+use sentry_connectors::mysql::MySqlTemplate;
 use sentry_connectors::sql_server::SqlServerTemplate;
 use sentry_connectors::sqlite::SqliteTemplate;
 use sentry_domain::{
@@ -61,6 +62,7 @@ pub enum OperationTemplate {
     Postgres(ReadTemplate),
     Http(HttpTemplate),
     SqlServer(SqlServerTemplate),
+    MySql(MySqlTemplate),
     Sqlite(SqliteTemplate),
     Mongo(MongoTemplate),
     Redis(KeyValueTemplate),
@@ -94,6 +96,14 @@ impl OperationTemplate {
                     return Err(StoreError::Invalid);
                 }
                 Ok(Self::SqlServer(template))
+            }
+            "mysql" | "mariadb" => {
+                let template: MySqlTemplate =
+                    serde_json::from_value(value.clone()).map_err(|_| StoreError::Invalid)?;
+                if !template.valid() {
+                    return Err(StoreError::Invalid);
+                }
+                Ok(Self::MySql(template))
             }
             "sqlite" => {
                 let template: SqliteTemplate =
@@ -145,6 +155,7 @@ impl OperationTemplate {
             Self::Postgres(value) => value.accepts(parameters),
             Self::Http(value) => value.accepts(parameters),
             Self::SqlServer(value) => value.accepts(parameters),
+            Self::MySql(value) => value.accepts(parameters),
             Self::Sqlite(value) => value.accepts(parameters),
             Self::Mongo(value) => value.accepts(parameters),
             Self::Redis(value) => value.keys(parameters, Protocol::Redis).is_some(),
@@ -158,6 +169,7 @@ impl OperationTemplate {
             Self::Postgres(value) => i64::from(value.max_runtime_seconds),
             Self::Http(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
             Self::SqlServer(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
+            Self::MySql(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
             Self::Sqlite(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
             Self::Mongo(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
             Self::Redis(value) | Self::Memcached(value) => {

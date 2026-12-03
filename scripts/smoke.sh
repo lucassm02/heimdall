@@ -689,6 +689,31 @@ if [[ -n "${SENTRY_TEST_MSSQL_PORT:-}" ]]; then
   sql_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$sql_revoked_body" http://127.0.0.1:18080/v1/requests)
   [[ "$sql_revoked_status" == 403 || "$sql_revoked_status" == 404 ]]
 fi
+for sql_kind in mysql mariadb; do
+  if [[ "$sql_kind" == mysql ]]; then sql_port=${SENTRY_TEST_MYSQL_PORT:-}; else sql_port=${SENTRY_TEST_MARIADB_PORT:-}; fi
+  if [[ -z "$sql_port" ]]; then continue; fi
+  mysql_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"kind\":\"$sql_kind\",\"name\":\"Controlled $sql_kind\",\"endpoint\":{\"host\":\"127.0.0.1\",\"port\":$sql_port,\"database\":\"sentry_test\",\"username\":\"sentry_reader\"},\"password\":\"SentryReader2026!\"}" http://127.0.0.1:18080/v1/connections)
+  mysql_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$mysql_connection")
+  [[ -n "$mysql_connection_id" && "$mysql_connection" == *"\"kind\":\"$sql_kind\""* && "$mysql_connection" != *SentryReader* ]]
+  mysql_test=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$mysql_connection_id/test)
+  [[ "$mysql_test" == '{"ok":true}' ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$mysql_connection_id/grants >/dev/null
+  mysql_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"MySQL family orders","template":{"table":"orders","columns":[{"name":"id","kind":"integer"},{"name":"status","kind":"text"},{"name":"paid","kind":"boolean"}],"parameters":[{"name":"customer_id","column":"customer_id","kind":"integer"}],"limit":10,"offset":0,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$mysql_connection_id/operations)
+  mysql_operation_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$mysql_operation")
+  [[ -n "$mysql_operation_id" ]]
+  mysql_unsafe_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Unsafe MySQL","template":{"table":"orders;DROP","columns":[{"name":"id","kind":"integer"}],"parameters":[],"limit":10,"offset":0,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$mysql_connection_id/operations)
+  [[ "$mysql_unsafe_status" == 400 ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$mysql_operation_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$mysql_connection_id/policy >/dev/null
+  mysql_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$mysql_connection_id\",\"operation_id\":\"$mysql_operation_id\",\"revision\":1,\"parameters\":{\"customer_id\":7},\"purpose\":\"$sql_kind smoke\",\"idempotency_key\":\"$sql_kind-get\",\"deadline_epoch\":$(( $(date +%s) + 8 ))}"
+  mysql_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$mysql_body" http://127.0.0.1:18080/v1/requests)
+  mysql_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$mysql_request")
+  wait_http_state "$mysql_request_id" completed
+  mysql_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$mysql_request_id/page?limit=10&max_bytes=4096")
+  [[ "$mysql_page" == *'"status":"paid"'* && "$mysql_page" == *'"status":"pending"'* && "$mysql_page" == *'"paid":true'* ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$mysql_connection_id/revoke >/dev/null
+  mysql_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$mysql_request_id/page?limit=10&max_bytes=4096")
+  [[ "$mysql_revoked_status" == 404 ]]
+done
 if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   curl --silent --max-time 3 --limit-rate 16 -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/results/$listing_request_id/stream >/dev/null &
   slow_consumer_pid=$!

@@ -17,6 +17,7 @@ mssql = { version = "3.0.0", default-features = false, features = ["tds73", "rus
 tokio-util = { version = "0.7", features = ["compat"] }
 rusqlite = { version = "0.32", features = ["bundled", "hooks"] }
 mongodb = { version = "=3.10.2", default-features = false, features = ["rustls-tls", "compat-3-0-0"] }
+mysql_async = { version = "=0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "ring"] }
 
 [dev-dependencies]
 tempfile = "3"

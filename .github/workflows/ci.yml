@@ -83,7 +83,7 @@ jobs:
           SENTRY_TEST_MONGO_CONTAINER: ${{ job.services.mongo.id }}
       - name: Seed key-value conformance fixtures
         run: bash scripts/key_value_fixture.sh
-      - run: cargo test -p sentry-connectors -- --ignored
+      - run: 'cargo test -p sentry-connectors -- --ignored --skip mysql::'
       - run: cargo build --workspace
       - name: Smoke test service and persistence
         run: bash scripts/smoke.sh
@@ -99,6 +99,73 @@ jobs:
       - name: Install Tauri Linux prerequisites
         run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
       - run: cargo check --manifest-path console/src-tauri/Cargo.toml --locked
+
+  mysql_mariadb:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: sentry_test
+          POSTGRES_PASSWORD: sentry_test
+          POSTGRES_DB: sentry_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sentry_test -d sentry_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: sentry_root_test
+          MYSQL_DATABASE: sentry_test
+          MYSQL_USER: sentry_test
+          MYSQL_PASSWORD: sentry_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -usentry_test -psentry_test"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      mariadb:
+        image: mariadb:11.8
+        env:
+          MARIADB_ROOT_PASSWORD: sentry_root_test
+          MARIADB_DATABASE: sentry_test
+          MARIADB_USER: sentry_test
+          MARIADB_PASSWORD: sentry_test
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd "mariadb-admin ping -h 127.0.0.1 -usentry_test -psentry_test"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      SENTRY_TEST_PG_URL: postgres://sentry_test:sentry_test@127.0.0.1:5432/sentry_test
+      SENTRY_TEST_MYSQL_PORT: 3306
+      SENTRY_TEST_MARIADB_PORT: 3307
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: console/package-lock.json
+      - run: npm ci && npm run build
+        working-directory: console
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - name: Seed MySQL and MariaDB conformance fixtures
+        run: bash scripts/mysql_fixture.sh
+        env:
+          SENTRY_TEST_MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+          SENTRY_TEST_MARIADB_CONTAINER: ${{ job.services.mariadb.id }}
+      - run: cargo test -p sentry-connectors mysql::tests::real_ -- --ignored
+      - run: cargo build --workspace
+      - run: bash scripts/smoke.sh
 
   elasticsearch:
     runs-on: ubuntu-latest
