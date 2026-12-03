@@ -9,6 +9,7 @@ use sentry_connectors::elasticsearch::ElasticsearchTemplate;
 use sentry_connectors::graphql::GraphQlTemplate;
 use sentry_connectors::grpc::GrpcTemplate;
 use sentry_connectors::http::HttpTemplate;
+use sentry_connectors::kafka::KafkaTemplate;
 use sentry_connectors::key_value::{KeyValueTemplate, Protocol};
 use sentry_connectors::mongo::MongoTemplate;
 use sentry_connectors::mysql::MySqlTemplate;
@@ -90,6 +91,7 @@ pub enum OperationTemplate {
     Sftp(SftpTemplate),
     Sqs(SqsTemplate),
     RabbitMq(RabbitTemplate),
+    Kafka(KafkaTemplate),
 }
 
 impl OperationTemplate {
@@ -256,6 +258,14 @@ impl OperationTemplate {
                 }
                 Ok(Self::RabbitMq(template))
             }
+            "kafka" => {
+                let template: KafkaTemplate =
+                    serde_json::from_value(value.clone()).map_err(|_| StoreError::Invalid)?;
+                if !template.valid() {
+                    return Err(StoreError::Invalid);
+                }
+                Ok(Self::Kafka(template))
+            }
             _ => Err(StoreError::Unavailable),
         }
     }
@@ -282,6 +292,7 @@ impl OperationTemplate {
             Self::Sftp(value) => value.accepts(parameters),
             Self::Sqs(value) => value.accepts(parameters),
             Self::RabbitMq(value) => value.accepts(parameters),
+            Self::Kafka(value) => value.accepts(parameters),
         }
     }
 
@@ -308,6 +319,7 @@ impl OperationTemplate {
             Self::Sftp(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
             Self::Sqs(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
             Self::RabbitMq(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
+            Self::Kafka(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
         }
     }
 }

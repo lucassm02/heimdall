@@ -1102,6 +1102,43 @@ if [[ -n "${SENTRY_TEST_RABBIT_PORT:-}" ]]; then
   rabbit_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$rabbit_confirm_request_id/page?limit=10&max_bytes=4096")
   [[ "$rabbit_revoked_status" == 404 ]]
 fi
+if [[ -n "${SENTRY_TEST_KAFKA_PORT:-}" ]]; then
+  kafka_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"kind\":\"kafka\",\"name\":\"Controlled Kafka\",\"endpoint\":{\"host\":\"127.0.0.1\",\"port\":$SENTRY_TEST_KAFKA_PORT},\"password\":\"\"}" http://127.0.0.1:18080/v1/connections)
+  kafka_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$kafka_connection")
+  [[ -n "$kafka_connection_id" && "$kafka_connection" == *'"kind":"kafka"'* ]]
+  kafka_test=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$kafka_connection_id/test)
+  [[ "$kafka_test" == '{"ok":true}' ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$kafka_connection_id/grants >/dev/null
+  kafka_publish=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Kafka publish","template":{"topic":"sentry_gateway_fixture","action":"publish","group_id":null,"max_message_bytes":1024,"timeout_ms":15000}}' http://127.0.0.1:18080/v1/connections/$kafka_connection_id/operations)
+  kafka_publish_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$kafka_publish")
+  kafka_consume=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Kafka consume","template":{"topic":"sentry_gateway_fixture","action":"consume","group_id":"sentry_gateway_group","max_message_bytes":1024,"timeout_ms":15000}}' http://127.0.0.1:18080/v1/connections/$kafka_connection_id/operations)
+  kafka_consume_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$kafka_consume")
+  kafka_confirm=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Kafka consume and confirm","template":{"topic":"sentry_gateway_fixture","action":"consume_confirm","group_id":"sentry_gateway_group","max_message_bytes":1024,"timeout_ms":15000}}' http://127.0.0.1:18080/v1/connections/$kafka_connection_id/operations)
+  kafka_confirm_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$kafka_confirm")
+  [[ -n "$kafka_publish_id" && -n "$kafka_consume_id" && -n "$kafka_confirm_id" ]]
+  kafka_unsafe_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Unsafe Kafka action","template":{"topic":"sentry_gateway_fixture","action":"delete_topic","group_id":null,"max_message_bytes":1024,"timeout_ms":15000}}' http://127.0.0.1:18080/v1/connections/$kafka_connection_id/operations)
+  [[ "$kafka_unsafe_status" == 400 ]]
+  kafka_policy="{\"rules\":[{\"operation_id\":\"$kafka_publish_id\",\"revision\":1,\"class\":\"preapproved\"},{\"operation_id\":\"$kafka_consume_id\",\"revision\":1,\"class\":\"preapproved\"},{\"operation_id\":\"$kafka_confirm_id\",\"revision\":1,\"class\":\"preapproved\"}],\"result\":{\"fields\":[{\"path\":[\"body\"],\"action\":\"mask\"},{\"path\":[\"partition\"],\"action\":\"allow\"},{\"path\":[\"offset\"],\"action\":\"allow\"},{\"path\":[\"committed\"],\"action\":\"allow\"}]}}"
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "$kafka_policy" http://127.0.0.1:18080/v1/connections/$kafka_connection_id/policy >/dev/null
+  kafka_run() {
+    local operation_id=$1 parameters=$2 idempotency=$3 response request_id
+    response=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "{\"session_id\":\"$session_id\",\"connection_id\":\"$kafka_connection_id\",\"operation_id\":\"$operation_id\",\"revision\":1,\"parameters\":$parameters,\"purpose\":\"kafka smoke\",\"idempotency_key\":\"$idempotency\",\"deadline_epoch\":$(( $(date +%s) + 20 ))}" http://127.0.0.1:18080/v1/requests)
+    request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$response")
+    wait_http_state "$request_id" completed
+    printf '%s' "$request_id" >"$smoke_dir/kafka-last-request-id"
+    curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$request_id/page?limit=10&max_bytes=4096"
+  }
+  kafka_publish_page=$(kafka_run "$kafka_publish_id" '{"body":"private fixture"}' kafka-publish)
+  [[ "$kafka_publish_page" == *'"partition":0'* ]]
+  kafka_consume_page=$(kafka_run "$kafka_consume_id" '{}' kafka-consume)
+  [[ "$kafka_consume_page" == *'"committed":false'* && "$kafka_consume_page" != *'private fixture'* ]]
+  kafka_confirm_page=$(kafka_run "$kafka_confirm_id" '{}' kafka-confirm)
+  [[ "$kafka_confirm_page" == *'"committed":true'* && "$kafka_confirm_page" != *'private fixture'* ]]
+  kafka_confirm_request_id=$(cat "$smoke_dir/kafka-last-request-id")
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$kafka_connection_id/revoke >/dev/null
+  kafka_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$kafka_confirm_request_id/page?limit=10&max_bytes=4096")
+  [[ "$kafka_revoked_status" == 404 ]]
+fi
 if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   curl --silent --max-time 3 --limit-rate 16 -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/results/$listing_request_id/stream >/dev/null &
   slow_consumer_pid=$!

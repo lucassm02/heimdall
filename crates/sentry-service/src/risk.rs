@@ -6,6 +6,7 @@ use sentry_connectors::elasticsearch::ElasticsearchTemplate;
 use sentry_connectors::graphql::GraphQlTemplate;
 use sentry_connectors::grpc::GrpcTemplate;
 use sentry_connectors::http::{HttpEffect, HttpTemplate};
+use sentry_connectors::kafka::{KafkaAction, KafkaTemplate};
 use sentry_connectors::key_value::{KeyValueTemplate, Protocol};
 use sentry_connectors::mongo::MongoTemplate;
 use sentry_connectors::mysql::MySqlTemplate;
@@ -30,6 +31,54 @@ pub struct RiskReport {
     pub classified: bool,
     pub reasons: Vec<&'static str>,
     pub limitations: Vec<&'static str>,
+}
+
+pub fn analyze_kafka(template: &KafkaTemplate) -> RiskReport {
+    if !template.valid() {
+        return RiskReport {
+            version: 1,
+            capacity: "unknown",
+            scope: "unknown",
+            effect: "unknown",
+            level: "unclassified",
+            classified: false,
+            reasons: vec!["unsupported_kafka_template"],
+            limitations: vec!["unclassified_operations_require_explicit_policy_review"],
+        };
+    }
+    let (capacity, effect, level, reasons) = match template.action {
+        KafkaAction::Publish => (
+            "publish",
+            "remote_write",
+            "high",
+            vec!["broker_ack_is_not_consumer_processing"],
+        ),
+        KafkaAction::Consume => (
+            "consume",
+            "uncommitted_read",
+            "medium",
+            vec!["offset_is_not_committed"],
+        ),
+        KafkaAction::ConsumeConfirm => (
+            "consume_confirm",
+            "offset_commit",
+            "high",
+            vec!["commit_advances_group_offset"],
+        ),
+    };
+    RiskReport {
+        version: 1,
+        capacity,
+        scope: "fixed_single_partition_topic",
+        effect,
+        level,
+        classified: true,
+        reasons,
+        limitations: vec![
+            "remote_outcome_may_be_uncertain_after_dispatch",
+            "commit_applies_to_all_prior_partition_offsets",
+        ],
+    }
 }
 
 pub fn analyze_rabbitmq(template: &RabbitTemplate) -> RiskReport {

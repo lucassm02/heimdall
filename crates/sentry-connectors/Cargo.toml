@@ -24,6 +24,7 @@ aws-sdk-dynamodb = "=1.141.0"
 aws-sdk-s3 = "=1.152.0"
 aws-sdk-sqs = "=1.100.0"
 lapin = { version = "=2.5.5", default-features = false }
+rdkafka = { version = "=0.38.0", default-features = false, features = ["tokio"] }
 ssh2 = { version = "=0.9.7", features = ["vendored-openssl"] }
 roxmltree = "=0.21.1"
 tonic = "=0.14.9"
