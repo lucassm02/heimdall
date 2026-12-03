@@ -54,6 +54,47 @@ curl --fail --silent -H "Authorization: Bearer $agent_token" -X POST http://127.
 session_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/sessions/$session_id)
 [[ "$session_status" == 404 ]]
 
+session_response=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -X POST http://127.0.0.1:18080/v1/sessions)
+session_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$session_response")
+approver_response=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"kind":"operator","display_name":"Smoke approver","roles":["approve"]}' http://127.0.0.1:18080/v1/identities)
+approver_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$approver_response")
+approver_token_response=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/identities/$approver_id/tokens)
+approver_token=$(sed -n 's/.*"token":"\([[:xdigit:]]*\)".*/\1/p' <<<"$approver_token_response")
+[[ ${#approver_token} -eq 64 ]]
+policy_connection_response=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Policy test","endpoint":{"host":"127.0.0.1","port":5432,"database":"test","username":"test"},"password":"sentry-synthetic-secret-02"}' http://127.0.0.1:18080/v1/connections)
+policy_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$policy_connection_response")
+[[ "$policy_connection_response" != *sentry-synthetic-secret-02* ]]
+curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$policy_connection_id/grants >/dev/null
+curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$approver_id\",\"role\":\"approve\"}" http://127.0.0.1:18080/v1/connections/$policy_connection_id/grants >/dev/null
+operation_response=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Read orders","template":{"table":"orders","columns":["id","status"],"parameters":[{"name":"customer_id","column":"customer_id","kind":"integer","min":1,"max":1000}],"limit":100}}' http://127.0.0.1:18080/v1/connections/$policy_connection_id/operations)
+operation_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$operation_response")
+[[ -n "$operation_id" ]]
+deadline_epoch=$(( $(date +%s) + 3600 ))
+request_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$policy_connection_id\",\"operation_id\":\"$operation_id\",\"revision\":1,\"parameters\":{\"customer_id\":7},\"purpose\":\"support\",\"idempotency_key\":\"smoke-unknown\",\"deadline_epoch\":$deadline_epoch}"
+request_response=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$request_body" http://127.0.0.1:18080/v1/requests)
+request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$request_response")
+[[ "$request_response" == *'"state":"awaiting_approval"'* ]]
+retry_response=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$request_body" http://127.0.0.1:18080/v1/requests)
+[[ "$retry_response" == *"$request_id"* ]]
+conflict_body=${request_body/\"customer_id\":7/\"customer_id\":8}
+conflict_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$conflict_body" http://127.0.0.1:18080/v1/requests)
+[[ "$conflict_status" == 409 ]]
+approval_response=$(curl --fail --silent -H "Authorization: Bearer $approver_token" -X POST http://127.0.0.1:18080/v1/requests/$request_id/approve)
+[[ "$approval_response" == *'"state":"queued"'* ]]
+second_approval=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $approver_token" -X POST http://127.0.0.1:18080/v1/requests/$request_id/approve)
+[[ "$second_approval" == 409 ]]
+policy_response=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$operation_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$policy_connection_id/policy)
+[[ "$policy_response" == *'"version":2'* ]]
+auto_body=${request_body/smoke-unknown/smoke-auto}
+auto_response=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$auto_body" http://127.0.0.1:18080/v1/requests)
+[[ "$auto_response" == *'"state":"queued"'* ]]
+history_response=$(curl --fail --silent -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/connections/$policy_connection_id/history)
+[[ "$history_response" == *'"kind":"operator_decided"'* ]]
+if grep -q 'sentry-synthetic-secret-02' "$smoke_dir/service.log" "$SENTRY_DATA_DIR/sentry.db"; then
+  echo 'policy test secret leaked into logs or database' >&2
+  exit 1
+fi
+
 if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   if [[ ! "$SENTRY_TEST_PG_URL" =~ ^postgres://([^:]+):([^@]+)@([^:]+):([0-9]+)/([^/]+)$ ]]; then
     echo 'SENTRY_TEST_PG_URL must use a simple username, password, host, port and database' >&2

@@ -1,6 +1,8 @@
 pub mod api;
 pub mod config;
 pub mod db;
+pub mod operations;
+pub mod policy;
 pub mod store;
 pub mod vault;
 pub mod worker;

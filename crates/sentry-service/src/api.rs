@@ -1,4 +1,6 @@
 use crate::{
+    operations::{OperationRecord, PolicyRecord, ReadTemplate, RequestRecord, SubmitInput},
+    policy::PolicySet,
     store::{
         ConnectionRecord, HistoryRecord, IdentityRecord, PgEndpoint, Principal, ResultMetadata,
         Store, StoreError,
@@ -34,6 +36,13 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/connections/{id}/test", post(test_connection))
         .route("/v1/connections/{id}/history", get(connection_history))
         .route("/v1/results/{id}", get(get_result_metadata))
+        .route("/v1/connections/{id}/operations", post(create_operation))
+        .route("/v1/operations/{id}/revisions", post(revise_operation))
+        .route("/v1/connections/{id}/policy", post(set_policy))
+        .route("/v1/requests", post(submit_request))
+        .route("/v1/requests/{id}", get(get_request))
+        .route("/v1/requests/{id}/approve", post(approve_request))
+        .route("/v1/requests/{id}/deny", post(deny_request))
 }
 
 #[derive(Debug)]
@@ -386,4 +395,105 @@ async fn get_result_metadata(
     let actor = principal(&state, &headers).await?;
     let result = run(state.store, move |store| store.result_metadata(&actor, &id)).await?;
     Ok(Json(result))
+}
+
+#[derive(Deserialize)]
+struct NewOperation {
+    name: String,
+    template: ReadTemplate,
+}
+
+async fn create_operation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<NewOperation>, JsonRejection>,
+) -> Result<(StatusCode, Json<OperationRecord>), ApiError> {
+    let actor = administrator(&state, &headers).await?;
+    let body = parse_body(body)?;
+    let record = run(state.store, move |store| {
+        store.create_operation(&actor, &id, &body.name, body.template)
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(record)))
+}
+
+async fn revise_operation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<ReadTemplate>, JsonRejection>,
+) -> Result<(StatusCode, Json<OperationRecord>), ApiError> {
+    let actor = administrator(&state, &headers).await?;
+    let template = parse_body(body)?;
+    let record = run(state.store, move |store| {
+        store.revise_operation(&actor, &id, template)
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(record)))
+}
+
+async fn set_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<PolicySet>, JsonRejection>,
+) -> Result<(StatusCode, Json<PolicyRecord>), ApiError> {
+    let actor = administrator(&state, &headers).await?;
+    let policy = parse_body(body)?;
+    let record = run(state.store, move |store| {
+        store.set_policy(&actor, &id, policy)
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(record)))
+}
+
+async fn submit_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<SubmitInput>, JsonRejection>,
+) -> Result<(StatusCode, Json<RequestRecord>), ApiError> {
+    let actor = principal(&state, &headers).await?;
+    let input = parse_body(body)?;
+    let record = run(state.store, move |store| {
+        store.submit_request(&actor, input)
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(record)))
+}
+
+async fn get_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<RequestRecord>, ApiError> {
+    let actor = principal(&state, &headers).await?;
+    let record = run(state.store, move |store| store.request(&actor, &id)).await?;
+    Ok(Json(record))
+}
+
+async fn approve_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<RequestRecord>, ApiError> {
+    let actor = principal(&state, &headers).await?;
+    let record = run(state.store, move |store| {
+        store.decide_request(&actor, &id, true)
+    })
+    .await?;
+    Ok(Json(record))
+}
+
+async fn deny_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<RequestRecord>, ApiError> {
+    let actor = principal(&state, &headers).await?;
+    let record = run(state.store, move |store| {
+        store.decide_request(&actor, &id, false)
+    })
+    .await?;
+    Ok(Json(record))
 }

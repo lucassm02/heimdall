@@ -1,0 +1,1032 @@
+use crate::{
+    policy::{self, Decision, PolicySet},
+    store::{Principal, Store, StoreError},
+};
+use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use sentry_domain::{IdentityKind, Role};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParameterKind {
+    Integer,
+    Text,
+    Boolean,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParameterSpec {
+    pub name: String,
+    pub column: String,
+    pub kind: ParameterKind,
+    pub min: Option<i64>,
+    pub max: Option<i64>,
+    pub max_length: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadTemplate {
+    pub table: String,
+    pub columns: Vec<String>,
+    pub parameters: Vec<ParameterSpec>,
+    pub limit: u32,
+}
+
+impl ReadTemplate {
+    pub fn valid(&self) -> bool {
+        valid_identifier(&self.table)
+            && !self.columns.is_empty()
+            && self.columns.len() <= 20
+            && self.columns.iter().all(|value| valid_identifier(value))
+            && (1..=1000).contains(&self.limit)
+            && self.parameters.len() <= 16
+            && self.parameters.iter().all(|param| {
+                valid_identifier(&param.name)
+                    && valid_identifier(&param.column)
+                    && param.min.zip(param.max).is_none_or(|(min, max)| min <= max)
+                    && param
+                        .max_length
+                        .is_none_or(|length| (1..=4096).contains(&length))
+                    && match param.kind {
+                        ParameterKind::Integer => param.max_length.is_none(),
+                        ParameterKind::Text => param.min.is_none() && param.max.is_none(),
+                        ParameterKind::Boolean => {
+                            param.min.is_none() && param.max.is_none() && param.max_length.is_none()
+                        }
+                    }
+            })
+            && self.parameters.iter().enumerate().all(|(index, param)| {
+                self.parameters[..index]
+                    .iter()
+                    .all(|earlier| earlier.name != param.name)
+            })
+    }
+
+    pub fn accepts(&self, parameters: &Value) -> bool {
+        let Some(map) = parameters.as_object() else {
+            return false;
+        };
+        map.len() == self.parameters.len()
+            && self.parameters.iter().all(|spec| {
+                let Some(value) = map.get(&spec.name) else {
+                    return false;
+                };
+                match spec.kind {
+                    ParameterKind::Integer => value.as_i64().is_some_and(|number| {
+                        spec.min.is_none_or(|min| number >= min)
+                            && spec.max.is_none_or(|max| number <= max)
+                    }),
+                    ParameterKind::Text => value
+                        .as_str()
+                        .is_some_and(|text| text.len() <= spec.max_length.unwrap_or(4096)),
+                    ParameterKind::Boolean => value.is_boolean(),
+                }
+            })
+    }
+}
+
+fn valid_identifier(value: &str) -> bool {
+    value.len() <= 63
+        && value
+            .as_bytes()
+            .first()
+            .is_some_and(|first| first.is_ascii_alphabetic() || *first == b'_')
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+#[derive(Clone, Deserialize)]
+pub struct SubmitInput {
+    pub session_id: String,
+    pub connection_id: String,
+    pub operation_id: String,
+    pub revision: i64,
+    pub parameters: Value,
+    pub purpose: String,
+    pub idempotency_key: String,
+    pub deadline_epoch: i64,
+}
+
+#[derive(Clone, Serialize)]
+pub struct RequestRecord {
+    pub id: String,
+    pub correlation_id: String,
+    pub connection_id: String,
+    pub state: String,
+    pub decision: String,
+    pub reason: String,
+    pub policy_version: i64,
+}
+
+#[derive(Serialize)]
+pub struct OperationRecord {
+    pub id: String,
+    pub connection_id: String,
+    pub revision: i64,
+}
+
+#[derive(Serialize)]
+pub struct PolicyRecord {
+    pub id: String,
+    pub version: i64,
+}
+
+impl Store {
+    pub fn create_operation(
+        &self,
+        actor: &Principal,
+        connection_id: &str,
+        name: &str,
+        template: ReadTemplate,
+    ) -> Result<OperationRecord, StoreError> {
+        if !actor.has(Role::Administer) {
+            return Err(StoreError::Forbidden);
+        }
+        if name.trim().is_empty() || name.len() > 100 || !template.valid() {
+            return Err(StoreError::Invalid);
+        }
+        let mut db = self.db.connect().map_err(internal)?;
+        let tx = db.transaction().map_err(internal)?;
+        require_scope(&tx, actor, connection_id, Role::Administer)?;
+        let id = Uuid::new_v4().to_string();
+        let definition = serde_json::to_string(&template).map_err(internal)?;
+        let hash = digest(definition.as_bytes());
+        tx.execute(
+            "INSERT INTO operations(id,connection_id,name) VALUES (?1,?2,?3)",
+            params![id, connection_id, name],
+        )
+        .map_err(internal)?;
+        tx.execute("INSERT INTO operation_revisions(operation_id,revision,definition_json,definition_hash) VALUES (?1,1,?2,?3)", params![id,definition,hash]).map_err(internal)?;
+        audit(
+            &tx,
+            connection_id,
+            &actor.id,
+            "operation_created",
+            AuditMeta::new("created"),
+        )?;
+        tx.commit().map_err(internal)?;
+        Ok(OperationRecord {
+            id,
+            connection_id: connection_id.into(),
+            revision: 1,
+        })
+    }
+
+    pub fn revise_operation(
+        &self,
+        actor: &Principal,
+        operation_id: &str,
+        template: ReadTemplate,
+    ) -> Result<OperationRecord, StoreError> {
+        if !actor.has(Role::Administer) {
+            return Err(StoreError::Forbidden);
+        }
+        if !template.valid() {
+            return Err(StoreError::Invalid);
+        }
+        let mut db = self.db.connect().map_err(internal)?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(internal)?;
+        let row: Option<(String,i64)> = tx.query_row("SELECT o.connection_id,o.current_revision FROM operations o JOIN connections c ON c.id=o.connection_id WHERE o.id=?1 AND c.revoked_at IS NULL", [operation_id], |row| Ok((row.get(0)?,row.get(1)?))).optional().map_err(internal)?;
+        let Some((connection_id, current)) = row else {
+            return Err(StoreError::NotFound);
+        };
+        require_scope(&tx, actor, &connection_id, Role::Administer)?;
+        let revision = current + 1;
+        let definition = serde_json::to_string(&template).map_err(internal)?;
+        tx.execute("INSERT INTO operation_revisions(operation_id,revision,definition_json,definition_hash) VALUES (?1,?2,?3,?4)", params![operation_id,revision,definition,digest(definition.as_bytes())]).map_err(internal)?;
+        tx.execute(
+            "UPDATE operations SET current_revision=?1 WHERE id=?2",
+            params![revision, operation_id],
+        )
+        .map_err(internal)?;
+        audit(
+            &tx,
+            &connection_id,
+            &actor.id,
+            "operation_revised",
+            AuditMeta::new("revised"),
+        )?;
+        tx.commit().map_err(internal)?;
+        Ok(OperationRecord {
+            id: operation_id.into(),
+            connection_id,
+            revision,
+        })
+    }
+
+    pub fn set_policy(
+        &self,
+        actor: &Principal,
+        connection_id: &str,
+        policy: PolicySet,
+    ) -> Result<PolicyRecord, StoreError> {
+        if !actor.has(Role::Administer) {
+            return Err(StoreError::Forbidden);
+        }
+        if !policy.valid() {
+            return Err(StoreError::Invalid);
+        }
+        let mut db = self.db.connect().map_err(internal)?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(internal)?;
+        require_scope(&tx, actor, connection_id, Role::Administer)?;
+        for rule in &policy.rules {
+            let exists: i64 = tx
+                .query_row(
+                    "SELECT count(*) FROM operations WHERE id=?1 AND connection_id=?2",
+                    params![rule.operation_id, connection_id],
+                    |row| row.get(0),
+                )
+                .map_err(internal)?;
+            if exists == 0 {
+                return Err(StoreError::Invalid);
+            }
+            if let Some(revision) = rule.revision {
+                let exists: i64 = tx.query_row("SELECT count(*) FROM operation_revisions WHERE operation_id=?1 AND revision=?2",params![rule.operation_id,revision],|row| row.get(0)).map_err(internal)?;
+                if exists == 0 {
+                    return Err(StoreError::Invalid);
+                }
+            }
+        }
+        let id = format!("default:{connection_id}");
+        let latest: i64 = tx
+            .query_row(
+                "SELECT max(version) FROM policies WHERE id=?1",
+                [&id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .map_err(internal)?
+            .unwrap_or(0);
+        let version = latest + 1;
+        tx.execute(
+            "INSERT INTO policies(id,version,connection_id,rules_json) VALUES (?1,?2,?3,?4)",
+            params![
+                id,
+                version,
+                connection_id,
+                serde_json::to_string(&policy).map_err(internal)?
+            ],
+        )
+        .map_err(internal)?;
+        audit(
+            &tx,
+            connection_id,
+            &actor.id,
+            "policy_version_created",
+            AuditMeta {
+                version: Some(version),
+                ..AuditMeta::new("created")
+            },
+        )?;
+        tx.commit().map_err(internal)?;
+        Ok(PolicyRecord { id, version })
+    }
+
+    pub fn submit_request(
+        &self,
+        actor: &Principal,
+        input: SubmitInput,
+    ) -> Result<RequestRecord, StoreError> {
+        if actor.kind != IdentityKind::Agent || !actor.has(Role::Execute) {
+            return Err(StoreError::Forbidden);
+        }
+        let now = epoch();
+        if input.deadline_epoch <= now
+            || input.deadline_epoch > now + 86_400
+            || input.revision < 1
+            || input.purpose.trim().is_empty()
+            || input.purpose.len() > 200
+            || input.idempotency_key.is_empty()
+            || input.idempotency_key.len() > 128
+            || serde_json::to_vec(&input.parameters)
+                .map_err(internal)?
+                .len()
+                > 16_384
+        {
+            return Err(StoreError::Invalid);
+        }
+        let started = Instant::now();
+        let mut db = self.db.connect().map_err(internal)?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(internal)?;
+        let identity_active: i64 = tx.query_row("SELECT count(*) FROM identities i JOIN identity_roles r ON r.identity_id=i.id WHERE i.id=?1 AND i.revoked_at IS NULL AND r.role='execute'",[&actor.id],|row|row.get(0)).map_err(internal)?;
+        if identity_active == 0 {
+            return Err(StoreError::Forbidden);
+        }
+        let idem = digest(
+            &serde_json::to_vec(&(
+                &input.connection_id,
+                &input.operation_id,
+                input.revision,
+                &input.parameters,
+                &input.purpose,
+                input.deadline_epoch,
+            ))
+            .map_err(internal)?,
+        );
+        let session: i64 = tx.query_row("SELECT count(*) FROM sessions WHERE id=?1 AND agent_id=?2 AND revoked_at IS NULL AND expires_at>CURRENT_TIMESTAMP",params![input.session_id,actor.id],|row|row.get(0)).map_err(internal)?;
+        if session == 0 {
+            return Err(StoreError::Forbidden);
+        }
+        require_scope(&tx, actor, &input.connection_id, Role::Execute)?;
+        let prior: Option<(String,String)> = tx.query_row("SELECT id,idempotency_hash FROM requests WHERE session_id=?1 AND idempotency_key=?2",params![input.session_id,input.idempotency_key],|row| Ok((row.get(0)?,row.get(1)?))).optional().map_err(internal)?;
+        if let Some((id, hash)) = prior {
+            return if hash == idem {
+                load_record(&tx, &id)
+            } else {
+                Err(StoreError::Conflict)
+            };
+        }
+        let (revision,definition,definition_hash): (i64,String,String) = tx.query_row("SELECT o.current_revision,r.definition_json,r.definition_hash FROM operations o JOIN operation_revisions r ON r.operation_id=o.id AND r.revision=?2 WHERE o.id=?1 AND o.connection_id=?3",params![input.operation_id,input.revision,input.connection_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional().map_err(internal)?.ok_or(StoreError::NotFound)?;
+        if revision != input.revision {
+            return Err(StoreError::Conflict);
+        }
+        let template: ReadTemplate = serde_json::from_str(&definition).map_err(internal)?;
+        if !template.accepts(&input.parameters) {
+            return Err(StoreError::Invalid);
+        }
+        let (policy_id, version, rules_json) = latest_policy(&tx, &input.connection_id)?;
+        let policy: PolicySet = serde_json::from_str(&rules_json).map_err(internal)?;
+        if !policy.valid() {
+            return Err(StoreError::Unavailable);
+        }
+        let evaluated = policy::evaluate(
+            &policy,
+            &input.operation_id,
+            input.revision,
+            &input.parameters,
+            now,
+        );
+        let id = Uuid::new_v4().to_string();
+        let correlation_id = Uuid::new_v4().to_string();
+        let payload = serde_json::to_vec(&input.parameters).map_err(internal)?;
+        let payload_hash = digest(&payload);
+        let encrypted = self
+            .vault
+            .encrypt(&id, &payload)
+            .map_err(|_| StoreError::Unavailable)?;
+        let connection_fingerprint = connection_fingerprint(&tx, &input.connection_id)?;
+        let fingerprint = digest(
+            format!(
+                "{connection_fingerprint}:{definition_hash}:{payload_hash}:{policy_id}:{version}"
+            )
+            .as_bytes(),
+        );
+        let valid_until = evaluated
+            .valid_until_epoch
+            .unwrap_or(input.deadline_epoch)
+            .min(input.deadline_epoch);
+        let state = match evaluated.decision {
+            Decision::Authorized => "queued",
+            Decision::AwaitingApproval => "awaiting_approval",
+            Decision::Denied => "denied",
+        };
+        tx.execute("INSERT INTO requests(id,correlation_id,session_id,connection_id,operation_id,revision,idempotency_key,payload_hash,protected_payload,purpose,state,deadline_epoch,idempotency_hash) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",params![id,correlation_id,input.session_id,input.connection_id,input.operation_id,input.revision,input.idempotency_key,payload_hash,encrypted,input.purpose,state,input.deadline_epoch,idem]).map_err(internal)?;
+        tx.execute("INSERT INTO decisions(id,request_id,policy_id,policy_version,actor_id,decision,fingerprint,valid_until_epoch) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",params![Uuid::new_v4().to_string(),id,policy_id,version,actor.id,evaluated.decision.as_str(),fingerprint,valid_until]).map_err(internal)?;
+        if evaluated.decision == Decision::Authorized {
+            tx.execute(
+                "UPDATE decisions SET consumed_at=CURRENT_TIMESTAMP WHERE request_id=?1",
+                [&id],
+            )
+            .map_err(internal)?;
+        }
+        audit(
+            &tx,
+            &input.connection_id,
+            &actor.id,
+            "request_evaluated",
+            AuditMeta {
+                version: Some(version),
+                decision: Some(evaluated.decision.as_str()),
+                duration_ms: started.elapsed().as_millis() as i64,
+                outcome: evaluated.reason,
+                correlation_id: &correlation_id,
+            },
+        )?;
+        if evaluated.decision == Decision::Authorized {
+            queue(
+                &tx,
+                &id,
+                &input.connection_id,
+                &actor.id,
+                version,
+                &correlation_id,
+            )?;
+        }
+        tx.commit().map_err(internal)?;
+        Ok(RequestRecord {
+            id,
+            correlation_id,
+            connection_id: input.connection_id,
+            state: state.into(),
+            decision: evaluated.decision.as_str().into(),
+            reason: evaluated.reason.into(),
+            policy_version: version,
+        })
+    }
+
+    pub fn request(&self, actor: &Principal, id: &str) -> Result<RequestRecord, StoreError> {
+        let db = self.db.connect().map_err(internal)?;
+        let owner: Option<(String,String)> = db.query_row("SELECT s.agent_id,r.connection_id FROM requests r JOIN sessions s ON s.id=r.session_id WHERE r.id=?1",[id],|row|Ok((row.get(0)?,row.get(1)?))).optional().map_err(internal)?;
+        let Some((agent_id, connection_id)) = owner else {
+            return Err(StoreError::NotFound);
+        };
+        if actor.id == agent_id {
+            require_scope(&db, actor, &connection_id, Role::Execute)?;
+        } else {
+            require_scope(&db, actor, &connection_id, Role::Approve)?;
+        }
+        load_record(&db, id)
+    }
+
+    pub fn decide_request(
+        &self,
+        actor: &Principal,
+        id: &str,
+        approve: bool,
+    ) -> Result<RequestRecord, StoreError> {
+        if actor.kind != IdentityKind::Operator
+            || (!actor.has(Role::Approve) && !actor.has(Role::Administer))
+        {
+            return Err(StoreError::Forbidden);
+        }
+        let mut db = self.db.connect().map_err(internal)?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(internal)?;
+        let record = load_record(&tx, id)?;
+        if record.state != "awaiting_approval" {
+            return Err(StoreError::Conflict);
+        }
+        require_scope(&tx, actor, &record.connection_id, Role::Approve)?;
+        if !snapshot_valid(&tx, &self.vault, id)? {
+            return Err(StoreError::Conflict);
+        }
+        let decision = if approve { "authorized" } else { "denied" };
+        let state = if approve { "queued" } else { "denied" };
+        let changed = tx.execute("UPDATE decisions SET decision=?1,actor_id=?2,consumed_at=CURRENT_TIMESTAMP WHERE request_id=?3 AND consumed_at IS NULL",params![decision,actor.id,id]).map_err(internal)?;
+        if changed != 1 {
+            return Err(StoreError::Conflict);
+        }
+        tx.execute(
+            "UPDATE requests SET state=?1 WHERE id=?2 AND state='awaiting_approval'",
+            params![state, id],
+        )
+        .map_err(internal)?;
+        audit(
+            &tx,
+            &record.connection_id,
+            &actor.id,
+            "operator_decided",
+            AuditMeta {
+                version: Some(record.policy_version),
+                decision: Some(decision),
+                outcome: decision,
+                correlation_id: &record.correlation_id,
+                ..AuditMeta::new(decision)
+            },
+        )?;
+        if approve {
+            queue(
+                &tx,
+                id,
+                &record.connection_id,
+                &actor.id,
+                record.policy_version,
+                &record.correlation_id,
+            )?;
+        }
+        tx.commit().map_err(internal)?;
+        Ok(RequestRecord {
+            state: state.into(),
+            decision: decision.into(),
+            reason: "operator_decision".into(),
+            ..record
+        })
+    }
+
+    pub fn dispatch_valid(&self, id: &str) -> Result<bool, StoreError> {
+        let db = self.db.connect().map_err(internal)?;
+        snapshot_valid(&db, &self.vault, id)
+    }
+}
+
+fn internal<E>(_error: E) -> StoreError {
+    StoreError::Internal
+}
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+fn epoch() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+fn require_connection(db: &rusqlite::Connection, id: &str) -> Result<(), StoreError> {
+    let count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM connections WHERE id=?1 AND revoked_at IS NULL",
+            [id],
+            |row| row.get(0),
+        )
+        .map_err(internal)?;
+    if count == 0 {
+        Err(StoreError::NotFound)
+    } else {
+        Ok(())
+    }
+}
+fn require_scope(
+    db: &rusqlite::Connection,
+    actor: &Principal,
+    id: &str,
+    role: Role,
+) -> Result<(), StoreError> {
+    require_connection(db, id)?;
+    if actor.has(Role::Administer) {
+        let active:i64=db.query_row("SELECT count(*) FROM identities i JOIN identity_roles r ON r.identity_id=i.id WHERE i.id=?1 AND i.revoked_at IS NULL AND r.role='administer'",[&actor.id],|row|row.get(0)).map_err(internal)?;
+        if active > 0 {
+            return Ok(());
+        }
+    }
+    if !actor.has(role) {
+        return Err(StoreError::NotFound);
+    }
+    let count:i64=db.query_row("SELECT count(*) FROM identities i JOIN identity_roles r ON r.identity_id=i.id JOIN connection_grants g ON g.identity_id=i.id AND g.role=r.role WHERE i.id=?1 AND i.revoked_at IS NULL AND r.role=?2 AND g.connection_id=?3",params![actor.id,match role{Role::Execute=>"execute",Role::Approve=>"approve",Role::Administer=>"administer"},id],|row|row.get(0)).map_err(internal)?;
+    if count > 0 {
+        Ok(())
+    } else {
+        Err(StoreError::NotFound)
+    }
+}
+fn latest_policy(
+    db: &rusqlite::Connection,
+    connection_id: &str,
+) -> Result<(String, i64, String), StoreError> {
+    db.query_row(
+        "SELECT id,version,rules_json FROM policies WHERE id=?1 ORDER BY version DESC LIMIT 1",
+        [format!("default:{connection_id}")],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .optional()
+    .map_err(internal)?
+    .ok_or(StoreError::Unavailable)
+}
+fn connection_fingerprint(db: &rusqlite::Connection, id: &str) -> Result<String, StoreError> {
+    let (endpoint, secret): (String, String) = db
+        .query_row(
+            "SELECT endpoint,secret_ref_id FROM connections WHERE id=?1 AND revoked_at IS NULL",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(internal)?
+        .ok_or(StoreError::NotFound)?;
+    Ok(digest(format!("{endpoint}:{secret}").as_bytes()))
+}
+fn load_record(db: &rusqlite::Connection, id: &str) -> Result<RequestRecord, StoreError> {
+    db.query_row("SELECT r.id,r.correlation_id,r.connection_id,r.state,d.decision,COALESCE((SELECT outcome FROM audit_events a WHERE a.correlation_id=r.correlation_id AND a.kind IN ('request_evaluated','operator_decided') ORDER BY a.rowid DESC LIMIT 1),''),d.policy_version FROM requests r JOIN decisions d ON d.request_id=r.id WHERE r.id=?1",[id],|row|Ok(RequestRecord{id:row.get(0)?,correlation_id:row.get(1)?,connection_id:row.get(2)?,state:row.get(3)?,decision:row.get(4)?,reason:row.get(5)?,policy_version:row.get(6)?})).optional().map_err(internal)?.ok_or(StoreError::NotFound)
+}
+struct AuditMeta<'a> {
+    version: Option<i64>,
+    decision: Option<&'a str>,
+    duration_ms: i64,
+    outcome: &'a str,
+    correlation_id: &'a str,
+}
+impl<'a> AuditMeta<'a> {
+    fn new(outcome: &'a str) -> Self {
+        Self {
+            version: None,
+            decision: None,
+            duration_ms: 0,
+            outcome,
+            correlation_id: "",
+        }
+    }
+}
+
+fn audit(
+    db: &rusqlite::Connection,
+    connection_id: &str,
+    actor_id: &str,
+    kind: &str,
+    meta: AuditMeta<'_>,
+) -> Result<(), StoreError> {
+    let correlation_id = if meta.correlation_id.is_empty() {
+        Uuid::new_v4().to_string()
+    } else {
+        meta.correlation_id.to_owned()
+    };
+    db.execute("INSERT INTO audit_events(id,correlation_id,actor_id,kind,details_json,connection_id,policy_version,decision,duration_ms,volume_bytes,outcome) VALUES (?1,?2,?3,?4,'{}',?5,?6,?7,?8,0,?9)",params![Uuid::new_v4().to_string(),correlation_id,actor_id,kind,connection_id,meta.version,meta.decision,meta.duration_ms,meta.outcome]).map_err(internal)?;
+    Ok(())
+}
+fn queue(
+    tx: &Transaction<'_>,
+    id: &str,
+    connection_id: &str,
+    actor_id: &str,
+    version: i64,
+    correlation_id: &str,
+) -> Result<(), StoreError> {
+    tx.execute("INSERT INTO jobs(id,request_id,state,available_at) VALUES (?1,?2,'ready',CURRENT_TIMESTAMP)",params![Uuid::new_v4().to_string(),id]).map_err(internal)?;
+    audit(
+        tx,
+        connection_id,
+        actor_id,
+        "job_queued",
+        AuditMeta {
+            version: Some(version),
+            decision: Some("authorized"),
+            correlation_id,
+            ..AuditMeta::new("queued")
+        },
+    )
+}
+fn snapshot_valid(
+    db: &rusqlite::Connection,
+    vault: &crate::vault::Vault,
+    id: &str,
+) -> Result<bool, StoreError> {
+    type SnapshotRow = (
+        String,
+        String,
+        String,
+        i64,
+        String,
+        String,
+        String,
+        i64,
+        Vec<u8>,
+        i64,
+        i64,
+        String,
+        String,
+        i64,
+    );
+    let row:Option<SnapshotRow> = db.query_row("SELECT r.connection_id,r.operation_id,r.session_id,r.revision,r.payload_hash,d.policy_id,d.fingerprint,d.policy_version,r.protected_payload,o.current_revision,r.deadline_epoch,rev.definition_hash,r.state,d.valid_until_epoch FROM requests r JOIN decisions d ON d.request_id=r.id JOIN operations o ON o.id=r.operation_id JOIN operation_revisions rev ON rev.operation_id=r.operation_id AND rev.revision=r.revision WHERE r.id=?1",[id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?,row.get(8)?,row.get(9)?,row.get(10)?,row.get(11)?,row.get(12)?,row.get(13)?))).optional().map_err(internal)?;
+    let Some((
+        connection_id,
+        operation_id,
+        session_id,
+        revision,
+        payload_hash,
+        policy_id,
+        fingerprint,
+        policy_version,
+        encrypted,
+        current_revision,
+        deadline,
+        definition_hash,
+        state,
+        valid_until,
+    )) = row
+    else {
+        return Ok(false);
+    };
+    if !matches!(state.as_str(), "queued" | "awaiting_approval")
+        || revision != current_revision
+        || deadline <= epoch()
+        || valid_until <= epoch()
+    {
+        return Ok(false);
+    }
+    let (decision_actor,decision,consumed_at,agent_id):(String,String,Option<String>,String)=db.query_row("SELECT d.actor_id,d.decision,d.consumed_at,s.agent_id FROM decisions d JOIN requests r ON r.id=d.request_id JOIN sessions s ON s.id=r.session_id WHERE r.id=?1",[id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).map_err(internal)?;
+    if state == "queued" && (decision != "authorized" || consumed_at.is_none()) {
+        return Ok(false);
+    }
+    if state == "awaiting_approval" && (decision != "awaiting_approval" || consumed_at.is_some()) {
+        return Ok(false);
+    }
+    if state == "queued" && decision_actor != agent_id {
+        let approver_active:i64=db.query_row("SELECT count(*) FROM identities i JOIN identity_roles r ON r.identity_id=i.id WHERE i.id=?1 AND i.kind='operator' AND i.revoked_at IS NULL AND ((r.role='administer') OR (r.role='approve' AND EXISTS(SELECT 1 FROM connection_grants g WHERE g.identity_id=i.id AND g.connection_id=?2 AND g.role='approve')))",params![decision_actor,connection_id],|row|row.get(0)).map_err(internal)?;
+        if approver_active == 0 {
+            return Ok(false);
+        }
+    }
+    let scope:i64=db.query_row("SELECT count(*) FROM sessions s JOIN identities i ON i.id=s.agent_id JOIN identity_roles ir ON ir.identity_id=i.id AND ir.role='execute' JOIN connection_grants g ON g.identity_id=i.id AND g.role='execute' JOIN connections c ON c.id=g.connection_id WHERE s.id=?1 AND g.connection_id=?2 AND s.revoked_at IS NULL AND s.expires_at>CURRENT_TIMESTAMP AND i.revoked_at IS NULL AND c.revoked_at IS NULL",params![session_id,connection_id],|row|row.get(0)).map_err(internal)?;
+    if scope == 0 {
+        return Ok(false);
+    }
+    let (_, latest, _) = latest_policy(db, &connection_id)?;
+    if latest != policy_version {
+        return Ok(false);
+    }
+    let clear = vault
+        .decrypt(id, &encrypted)
+        .map_err(|_| StoreError::Unavailable)?;
+    if digest(&clear) != payload_hash {
+        return Ok(false);
+    }
+    let current = connection_fingerprint(db, &connection_id)?;
+    let expected = digest(
+        format!("{current}:{definition_hash}:{payload_hash}:{policy_id}:{policy_version}")
+            .as_bytes(),
+    );
+    let _ = operation_id;
+    Ok(expected == fingerprint)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        db::Database,
+        policy::{PolicyClass, PolicyRule},
+        store::PgEndpoint,
+        vault::Vault,
+    };
+    use std::{
+        sync::{Arc, Barrier},
+        thread,
+    };
+
+    struct Fixture {
+        _root: tempfile::TempDir,
+        store: Arc<Store>,
+        admin: Principal,
+        agent: Principal,
+        approver: Principal,
+        connection_id: String,
+        operation_id: String,
+        session_id: String,
+    }
+    fn template() -> ReadTemplate {
+        ReadTemplate {
+            table: "orders".into(),
+            columns: vec!["id".into(), "status".into()],
+            parameters: vec![ParameterSpec {
+                name: "customer_id".into(),
+                column: "customer_id".into(),
+                kind: ParameterKind::Integer,
+                min: Some(1),
+                max: Some(1000),
+                max_length: None,
+            }],
+            limit: 100,
+        }
+    }
+    fn fixture() -> Fixture {
+        let root = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::initialize(root.path().join("data")).unwrap());
+        let vault = Arc::new(Vault::from_key([31; 32]));
+        vault.verify_or_initialize(&db).unwrap();
+        let store = Arc::new(Store::new(db, vault));
+        let admin_token = store.bootstrap_admin().unwrap();
+        let admin = store.authenticate(&admin_token.value).unwrap().unwrap();
+        let agent_id = store
+            .create_identity(IdentityKind::Agent, "Agent".into(), vec![Role::Execute])
+            .unwrap()
+            .id;
+        let agent_token = store.issue_token(&agent_id).unwrap();
+        let agent = store.authenticate(&agent_token.value).unwrap().unwrap();
+        let approver_id = store
+            .create_identity(
+                IdentityKind::Operator,
+                "Approver".into(),
+                vec![Role::Approve],
+            )
+            .unwrap()
+            .id;
+        let approver_token = store.issue_token(&approver_id).unwrap();
+        let approver = store.authenticate(&approver_token.value).unwrap().unwrap();
+        let connection = store
+            .create_connection(
+                &admin,
+                "Test".into(),
+                PgEndpoint {
+                    host: "127.0.0.1".into(),
+                    port: 5432,
+                    database: "test".into(),
+                    username: "test".into(),
+                },
+                "secret".into(),
+            )
+            .unwrap();
+        store
+            .grant(&admin, &connection.id, &agent.id, Role::Execute)
+            .unwrap();
+        store
+            .grant(&admin, &connection.id, &approver.id, Role::Approve)
+            .unwrap();
+        let operation = store
+            .create_operation(&admin, &connection.id, "Read orders", template())
+            .unwrap();
+        let session_id = store.create_session(&agent).unwrap();
+        Fixture {
+            _root: root,
+            store,
+            admin,
+            agent,
+            approver,
+            connection_id: connection.id,
+            operation_id: operation.id,
+            session_id,
+        }
+    }
+    fn input(f: &Fixture, key: &str) -> SubmitInput {
+        SubmitInput {
+            session_id: f.session_id.clone(),
+            connection_id: f.connection_id.clone(),
+            operation_id: f.operation_id.clone(),
+            revision: 1,
+            parameters: serde_json::json!({"customer_id":7}),
+            purpose: "support".into(),
+            idempotency_key: key.into(),
+            deadline_epoch: epoch() + 3600,
+        }
+    }
+    fn set_class(f: &Fixture, class: PolicyClass) {
+        let db = f.store.db.connect().unwrap();
+        let revision: i64 = db
+            .query_row(
+                "SELECT current_revision FROM operations WHERE id=?1",
+                [&f.operation_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        f.store
+            .set_policy(
+                &f.admin,
+                &f.connection_id,
+                PolicySet {
+                    rules: vec![PolicyRule {
+                        operation_id: f.operation_id.clone(),
+                        revision: Some(revision),
+                        class,
+                        conditions: vec![],
+                        valid_until_epoch: None,
+                    }],
+                },
+            )
+            .unwrap();
+    }
+    #[test]
+    fn idempotency_and_single_concurrent_approval() {
+        let f = fixture();
+        let request = input(&f, "same");
+        let first = f.store.submit_request(&f.agent, request.clone()).unwrap();
+        assert_eq!(first.state, "awaiting_approval");
+        assert_eq!(
+            f.store
+                .submit_request(&f.agent, request.clone())
+                .unwrap()
+                .id,
+            first.id
+        );
+        let mut changed = request;
+        changed.parameters = serde_json::json!({"customer_id":8});
+        assert!(matches!(
+            f.store.submit_request(&f.agent, changed),
+            Err(StoreError::Conflict)
+        ));
+        let barrier = Arc::new(Barrier::new(3));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let store = f.store.clone();
+                let actor = f.approver.clone();
+                let id = first.id.clone();
+                let barrier = barrier.clone();
+                thread::spawn(move || {
+                    barrier.wait();
+                    store.decide_request(&actor, &id, true)
+                })
+            })
+            .collect();
+        barrier.wait();
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, Err(StoreError::Conflict)))
+                .count(),
+            1
+        );
+        let db = f.store.db.connect().unwrap();
+        let jobs: i64 = db
+            .query_row(
+                "SELECT count(*) FROM jobs WHERE request_id=?1",
+                [&first.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(jobs, 1);
+        assert!(f.store.dispatch_valid(&first.id).unwrap());
+        f.store.revoke_identity(&f.approver.id).unwrap();
+        assert!(!f.store.dispatch_valid(&first.id).unwrap());
+        assert!(db
+            .execute(
+                "UPDATE audit_events SET kind='tampered' WHERE correlation_id=?1",
+                [&first.correlation_id]
+            )
+            .is_err());
+    }
+    #[test]
+    fn revision_destination_policy_and_payload_changes_invalidate() {
+        let f = fixture();
+        set_class(&f, PolicyClass::Preapproved);
+        let first = f
+            .store
+            .submit_request(&f.agent, input(&f, "rotation"))
+            .unwrap();
+        assert_eq!(first.state, "queued");
+        assert!(f.store.dispatch_valid(&first.id).unwrap());
+        f.store
+            .rotate_connection(&f.admin, &f.connection_id, "new-secret".into())
+            .unwrap();
+        assert!(!f.store.dispatch_valid(&first.id).unwrap());
+
+        let second = f
+            .store
+            .submit_request(&f.agent, input(&f, "revision"))
+            .unwrap();
+        assert!(f.store.dispatch_valid(&second.id).unwrap());
+        f.store
+            .revise_operation(&f.admin, &f.operation_id, template())
+            .unwrap();
+        assert!(!f.store.dispatch_valid(&second.id).unwrap());
+
+        let mut untrusted_input = input(&f, "untrusted-revision");
+        untrusted_input.revision = 2;
+        let untrusted = f.store.submit_request(&f.agent, untrusted_input).unwrap();
+        assert_eq!(untrusted.state, "awaiting_approval");
+        set_class(&f, PolicyClass::Preapproved);
+        assert!(matches!(
+            f.store.decide_request(&f.approver, &untrusted.id, true),
+            Err(StoreError::Conflict)
+        ));
+
+        let mut third_input = input(&f, "policy");
+        third_input.revision = 2;
+        let third = f.store.submit_request(&f.agent, third_input).unwrap();
+        assert!(f.store.dispatch_valid(&third.id).unwrap());
+        set_class(&f, PolicyClass::Preapproved);
+        assert!(!f.store.dispatch_valid(&third.id).unwrap());
+
+        let mut fourth_input = input(&f, "payload");
+        fourth_input.revision = 2;
+        let fourth = f.store.submit_request(&f.agent, fourth_input).unwrap();
+        let db = f.store.db.connect().unwrap();
+        assert!(db
+            .execute(
+                "UPDATE requests SET protected_payload=x'00' WHERE id=?1",
+                [&fourth.id]
+            )
+            .is_err());
+        db.execute_batch("DROP TRIGGER requests_immutable").unwrap();
+        let changed = f
+            .store
+            .vault
+            .encrypt(&fourth.id, br#"{"customer_id":8}"#)
+            .unwrap();
+        db.execute(
+            "UPDATE requests SET protected_payload=?1 WHERE id=?2",
+            params![changed, fourth.id],
+        )
+        .unwrap();
+        assert!(!f.store.dispatch_valid(&fourth.id).unwrap());
+    }
+    #[test]
+    fn audit_failure_rolls_back_authorization_and_queue() {
+        let f = fixture();
+        set_class(&f, PolicyClass::Preapproved);
+        let db = f.store.db.connect().unwrap();
+        db.execute_batch("CREATE TRIGGER reject_decision_audit BEFORE INSERT ON audit_events WHEN NEW.kind='request_evaluated' BEGIN SELECT RAISE(ABORT,'simulated audit failure'); END;").unwrap();
+        let result = f
+            .store
+            .submit_request(&f.agent, input(&f, "blocked-by-audit"));
+        assert!(matches!(result, Err(StoreError::Internal)));
+        let requests: i64 = db
+            .query_row("SELECT count(*) FROM requests", [], |row| row.get(0))
+            .unwrap();
+        let jobs: i64 = db
+            .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!((requests, jobs), (0, 0));
+    }
+    #[test]
+    fn template_rejects_unsafe_names_and_wrong_values() {
+        let mut value = template();
+        assert!(value.valid());
+        assert!(value.accepts(&serde_json::json!({"customer_id":7})));
+        assert!(!value.accepts(&serde_json::json!({"customer_id":"7"})));
+        assert!(!value.accepts(&serde_json::json!({"customer_id":1001})));
+        value.table = "orders; DROP TABLE orders".into();
+        assert!(!value.valid());
+    }
+}

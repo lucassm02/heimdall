@@ -1,10 +1,11 @@
 use rusqlite::{Connection, OpenFlags};
 use std::{fs, io, path::PathBuf, time::Duration};
 
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_foundation.sql"),
     include_str!("../migrations/0002_identity_vault.sql"),
+    include_str!("../migrations/0003_policy_audit.sql"),
 ];
 
 #[derive(Debug, Clone)]
@@ -143,7 +144,46 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(count, 2);
+        assert_eq!(count, 3);
+    }
+
+    #[test]
+    fn upgrades_v2_connections_with_default_policy() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        secure_directory(&data).unwrap();
+        let path = data.join("sentry.db");
+        secure_file(&path).unwrap();
+        let connection = Connection::open(&path).unwrap();
+        configure_connection(&connection).unwrap();
+        connection.execute_batch(MIGRATIONS[0]).unwrap();
+        connection.execute_batch(MIGRATIONS[1]).unwrap();
+        connection
+            .execute(
+                "INSERT INTO identities(id,kind,display_name) VALUES ('admin','operator','Admin')",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO secret_refs(id,encrypted_value,key_version) VALUES ('secret',x'00',1)",
+                [],
+            )
+            .unwrap();
+        connection.execute("INSERT INTO connections(id,owner_identity_id,kind,endpoint,scope_json,secret_ref_id,name) VALUES ('connection','admin','postgres','{}','{}','secret','Legacy')", []).unwrap();
+        connection.pragma_update(None, "user_version", 2).unwrap();
+        drop(connection);
+        let upgraded = Database::initialize(data).unwrap();
+        upgraded.check_ready().unwrap();
+        let connection = upgraded.connect().unwrap();
+        let count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM policies WHERE id='default:connection' AND version=1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
     }
 
     #[cfg(unix)]

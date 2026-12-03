@@ -30,8 +30,8 @@ impl std::error::Error for StoreError {}
 
 #[derive(Clone)]
 pub struct Store {
-    db: Arc<Database>,
-    vault: Arc<Vault>,
+    pub(crate) db: Arc<Database>,
+    pub(crate) vault: Arc<Vault>,
 }
 
 #[derive(Clone)]
@@ -303,6 +303,7 @@ impl Store {
         )
         .map_err(internal)?;
         tx.execute("INSERT INTO connections(id, owner_identity_id, kind, endpoint, scope_json, secret_ref_id, name) VALUES (?1, ?2, 'postgres', ?3, '{}', ?4, ?5)", params![id, owner.id, endpoint_json, secret_id, name]).map_err(internal)?;
+        tx.execute("INSERT INTO policies(id, version, connection_id, rules_json) VALUES (?1, 1, ?2, '{\"rules\":[]}')", params![format!("default:{id}"), id]).map_err(internal)?;
         record_connection_event(&tx, &owner.id, &id, "connection_created")?;
         tx.commit().map_err(internal)?;
         Ok(ConnectionRecord {
@@ -506,15 +507,31 @@ impl Store {
         actor: &Principal,
         connection_id: &str,
     ) -> Result<Vec<HistoryRecord>, StoreError> {
-        self.connection(actor, connection_id)?;
         let connection = self.db.connect().map_err(internal)?;
-        let mut stmt = connection.prepare("SELECT id, kind, occurred_at FROM audit_events WHERE connection_id = ?1 ORDER BY occurred_at DESC LIMIT 100").map_err(internal)?;
+        if actor.has(Role::Administer) {
+            let allowed: i64 = connection.query_row("SELECT count(*) FROM connections c JOIN identities i ON i.id=?1 JOIN identity_roles r ON r.identity_id=i.id AND r.role='administer' WHERE c.id=?2 AND i.revoked_at IS NULL", params![actor.id, connection_id], |row| row.get(0)).map_err(internal)?;
+            if allowed == 0 {
+                return Err(StoreError::NotFound);
+            }
+        } else {
+            self.connection(actor, connection_id)?;
+        }
+        let mut stmt = connection.prepare("SELECT a.id, a.kind, a.occurred_at, a.correlation_id, a.actor_id, a.policy_version, a.decision, a.duration_ms, a.volume_bytes, a.outcome, r.operation_id, r.revision FROM audit_events a LEFT JOIN requests r ON r.correlation_id = a.correlation_id WHERE a.connection_id = ?1 ORDER BY a.occurred_at DESC LIMIT 100").map_err(internal)?;
         let rows = stmt
             .query_map([connection_id], |row| {
                 Ok(HistoryRecord {
                     id: row.get(0)?,
                     kind: row.get(1)?,
                     occurred_at: row.get(2)?,
+                    correlation_id: row.get(3)?,
+                    actor_id: row.get(4)?,
+                    policy_version: row.get(5)?,
+                    decision: row.get(6)?,
+                    duration_ms: row.get(7)?,
+                    volume_bytes: row.get(8)?,
+                    outcome: row.get(9)?,
+                    operation_id: row.get(10)?,
+                    revision: row.get(11)?,
                 })
             })
             .map_err(internal)?;
@@ -552,6 +569,15 @@ pub struct HistoryRecord {
     pub id: String,
     pub kind: String,
     pub occurred_at: String,
+    pub correlation_id: String,
+    pub actor_id: Option<String>,
+    pub policy_version: Option<i64>,
+    pub decision: Option<String>,
+    pub duration_ms: Option<i64>,
+    pub volume_bytes: i64,
+    pub outcome: Option<String>,
+    pub operation_id: Option<String>,
+    pub revision: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -707,6 +733,11 @@ mod tests {
         let (_, rotated) = store.test_material(&connection.id).unwrap();
         assert_eq!(rotated.as_str(), "rotated-secret");
         store.revoke_connection(&admin, &connection.id).unwrap();
+        assert!(store
+            .history(&admin, &connection.id)
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "connection_revoked"));
         assert!(matches!(
             store.test_material(&connection.id),
             Err(StoreError::NotFound)
