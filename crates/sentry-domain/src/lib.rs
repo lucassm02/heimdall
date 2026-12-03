@@ -1,0 +1,125 @@
+//! Contracts shared by the HTTP gateway, future MCP adapter, and workers.
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+pub const CONTRACT_VERSION: u16 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdentityKind {
+    Agent,
+    Operator,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Execute,
+    Approve,
+    Administer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    InvalidRequest,
+    Unauthorized,
+    Forbidden,
+    Conflict,
+    Unavailable,
+    Internal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ErrorResponse {
+    pub contract_version: u16,
+    pub code: ErrorCode,
+    pub message: String,
+    pub correlation_id: Uuid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OperationRequest {
+    pub correlation_id: Uuid,
+    pub session_id: Uuid,
+    pub connection_id: Uuid,
+    pub operation_id: Uuid,
+    pub revision: u64,
+    pub parameters: Value,
+    pub purpose: String,
+    pub idempotency_key: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventKind {
+    Received,
+    Evaluating,
+    AwaitingApproval,
+    Denied,
+    Authorized,
+    Queued,
+    Executing,
+    CancellationRequested,
+    Completed,
+    Failed,
+    CancelledConfirmed,
+    OutcomeUnknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditEvent {
+    pub contract_version: u16,
+    pub event_id: Uuid,
+    pub correlation_id: Uuid,
+    pub actor_id: Option<Uuid>,
+    pub kind: EventKind,
+    pub occurred_at: String,
+    pub details: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorkerCommand {
+    Ping {
+        contract_version: u16,
+        correlation_id: Uuid,
+    },
+    Execute {
+        contract_version: u16,
+        request: OperationRequest,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorkerEvent {
+    Pong {
+        contract_version: u16,
+        correlation_id: Uuid,
+    },
+    Rejected {
+        contract_version: u16,
+        correlation_id: Uuid,
+        code: ErrorCode,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_wire_contract_round_trips() {
+        let command = WorkerCommand::Ping {
+            contract_version: CONTRACT_VERSION,
+            correlation_id: Uuid::new_v4(),
+        };
+        let wire = serde_json::to_string(&command).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<WorkerCommand>(&wire).unwrap(),
+            WorkerCommand::Ping { .. }
+        ));
+    }
+}

@@ -1,0 +1,150 @@
+use rusqlite::{Connection, OpenFlags};
+use std::{fs, io, path::PathBuf, time::Duration};
+
+pub const SCHEMA_VERSION: u32 = 1;
+const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_foundation.sql")];
+
+#[derive(Debug, Clone)]
+pub struct Database {
+    path: PathBuf,
+}
+
+impl Database {
+    pub fn initialize(data_dir: PathBuf) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        secure_directory(&data_dir)?;
+        let path = data_dir.join("sentry.db");
+        secure_file(&path)?;
+        let mut connection = Connection::open(&path)?;
+        configure_connection(&connection)?;
+        let current: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if current > SCHEMA_VERSION {
+            return Err("database schema is newer than this binary".into());
+        }
+        for (index, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
+            let version = (index + 1) as u32;
+            let transaction = connection.transaction()?;
+            transaction.execute_batch(sql)?;
+            transaction.execute(
+                "INSERT INTO schema_migrations(version) VALUES (?1)",
+                [version],
+            )?;
+            transaction.pragma_update(None, "user_version", version)?;
+            transaction.commit()?;
+        }
+        Ok(Self { path })
+    }
+
+    pub fn check_ready(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let connection = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version != SCHEMA_VERSION {
+            return Err("unexpected database schema version".into());
+        }
+        let check: String = connection.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+        if check != "ok" {
+            return Err("database integrity check failed".into());
+        }
+        Ok(())
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+fn configure_connection(connection: &Connection) -> rusqlite::Result<()> {
+    connection.busy_timeout(Duration::from_secs(5))?;
+    connection.pragma_update(None, "journal_mode", "WAL")?;
+    connection.pragma_update(None, "foreign_keys", "ON")?;
+    connection.pragma_update(None, "synchronous", "FULL")?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn secure_directory(path: &std::path::Path) -> io::Result<()> {
+    use std::os::unix::{fs::DirBuilderExt, fs::PermissionsExt};
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700).create(path)?;
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_dir()
+        || metadata.permissions().mode() & 0o077 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "data directory must be a private directory (mode 0700)",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn secure_directory(path: &std::path::Path) -> io::Result<()> {
+    fs::create_dir_all(path)
+}
+
+#[cfg(unix)]
+fn secure_file(path: &std::path::Path) -> io::Result<()> {
+    use std::os::unix::{fs::OpenOptionsExt, fs::PermissionsExt};
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let metadata = fs::symlink_metadata(path)?;
+            if metadata.file_type().is_symlink()
+                || !metadata.is_file()
+                || metadata.permissions().mode() & 0o077 != 0
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "database file must be private (mode 0600)",
+                ));
+            }
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(unix))]
+fn secure_file(_path: &std::path::Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_install_and_restart_keep_schema() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let first = Database::initialize(data.clone()).unwrap();
+        first.check_ready().unwrap();
+        drop(first);
+        let restarted = Database::initialize(data).unwrap();
+        restarted.check_ready().unwrap();
+        let connection = Connection::open(restarted.path()).unwrap();
+        let count: i64 = connection
+            .query_row("SELECT count(*) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn insecure_directory_blocks_startup() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        fs::create_dir(&data).unwrap();
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(Database::initialize(data).is_err());
+    }
+}

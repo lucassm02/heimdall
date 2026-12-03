@@ -1,0 +1,10 @@
+[package]
+name = "sentry-worker"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+sentry-domain = { path = "../sentry-domain" }
+serde_json.workspace = true
+tokio.workspace = true
