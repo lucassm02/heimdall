@@ -1,8 +1,11 @@
 use rusqlite::{Connection, OpenFlags};
 use std::{fs, io, path::PathBuf, time::Duration};
 
-pub const SCHEMA_VERSION: u32 = 1;
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_foundation.sql")];
+pub const SCHEMA_VERSION: u32 = 2;
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_foundation.sql"),
+    include_str!("../migrations/0002_identity_vault.sql"),
+];
 
 #[derive(Debug, Clone)]
 pub struct Database {
@@ -49,6 +52,12 @@ impl Database {
 
     pub fn path(&self) -> &std::path::Path {
         &self.path
+    }
+
+    pub fn connect(&self) -> rusqlite::Result<Connection> {
+        let connection = Connection::open(&self.path)?;
+        configure_connection(&connection)?;
+        Ok(connection)
     }
 }
 
@@ -134,7 +143,7 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(count, 2);
     }
 
     #[cfg(unix)]

@@ -6,6 +6,9 @@ use tokio::{
     time::{timeout, Duration},
 };
 use uuid::Uuid;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::store::PgEndpoint;
 
 pub struct WorkerProcess {
     child: Child,
@@ -59,5 +62,41 @@ impl WorkerProcess {
 
     pub fn is_alive(&mut self) -> io::Result<bool> {
         Ok(self.child.try_wait()?.is_none())
+    }
+
+    pub async fn test_connection(
+        &mut self,
+        endpoint: PgEndpoint,
+        password: Zeroizing<String>,
+    ) -> io::Result<bool> {
+        let correlation_id = Uuid::new_v4();
+        let mut command = WorkerCommand::TestConnection {
+            contract_version: CONTRACT_VERSION,
+            correlation_id,
+            host: endpoint.host,
+            port: endpoint.port,
+            database: endpoint.database,
+            username: endpoint.username,
+            password: password.to_string(),
+        };
+        let wire = Zeroizing::new(serde_json::to_vec(&command).map_err(io::Error::other)?);
+        if let WorkerCommand::TestConnection { password, .. } = &mut command {
+            password.zeroize();
+        }
+        self._stdin.write_all(&wire).await?;
+        self._stdin.write_all(b"\n").await?;
+        self._stdin.flush().await?;
+        let mut line = String::new();
+        timeout(Duration::from_secs(15), self._stdout.read_line(&mut line))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "worker test timed out"))??;
+        match serde_json::from_str::<WorkerEvent>(&line) {
+            Ok(WorkerEvent::ConnectionTested {
+                contract_version,
+                correlation_id: received,
+                ok,
+            }) if contract_version == CONTRACT_VERSION && received == correlation_id => Ok(ok),
+            _ => Err(io::Error::other("worker test response invalid")),
+        }
     }
 }

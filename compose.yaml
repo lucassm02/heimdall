@@ -1,6 +1,8 @@
 services:
   sentry:
     build: .
+    environment:
+      SENTRY_MASTER_KEY_B64: ${SENTRY_MASTER_KEY_B64:-}
     ports:
       - "127.0.0.1:8080:8080"
     volumes:

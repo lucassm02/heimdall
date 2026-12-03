@@ -8,3 +8,5 @@ version.workspace = true
 sentry-domain = { path = "../sentry-domain" }
 serde_json.workspace = true
 tokio.workspace = true
+tokio-postgres = "0.7"
+zeroize = "1"

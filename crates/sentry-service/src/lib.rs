@@ -1,5 +1,8 @@
+pub mod api;
 pub mod config;
 pub mod db;
+pub mod store;
+pub mod vault;
 pub mod worker;
 
 use axum::{extract::State, http::StatusCode, routing::get, Json, Router};
@@ -10,6 +13,7 @@ use tower::limit::ConcurrencyLimitLayer;
 #[derive(Clone)]
 pub struct AppState {
     pub database: Arc<db::Database>,
+    pub store: Arc<store::Store>,
     pub worker: Arc<tokio::sync::Mutex<worker::WorkerProcess>>,
 }
 
@@ -23,6 +27,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health/live", get(live))
         .route("/health/ready", get(ready))
+        .merge(api::routes())
         .layer(ConcurrencyLimitLayer::new(128))
         .with_state(state)
 }

@@ -90,6 +90,15 @@ pub enum WorkerCommand {
         contract_version: u16,
         request: OperationRequest,
     },
+    TestConnection {
+        contract_version: u16,
+        correlation_id: Uuid,
+        host: String,
+        port: u16,
+        database: String,
+        username: String,
+        password: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +112,11 @@ pub enum WorkerEvent {
         contract_version: u16,
         correlation_id: Uuid,
         code: ErrorCode,
+    },
+    ConnectionTested {
+        contract_version: u16,
+        correlation_id: Uuid,
+        ok: bool,
     },
 }
 
