@@ -10,11 +10,14 @@ fi
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
-  if [[ -n "${SENTRY_TEST_MYSQL_PORT:-}" && -n "${SENTRY_TEST_MARIADB_PORT:-}" ]]; then
-    cargo test -p sentry-connectors -- --ignored
-  else
-    cargo test -p sentry-connectors -- --ignored --skip mysql::
+  ignored_args=(--ignored)
+  if [[ -z "${SENTRY_TEST_MYSQL_PORT:-}" || -z "${SENTRY_TEST_MARIADB_PORT:-}" ]]; then
+    ignored_args+=(--skip mysql::)
   fi
+  if [[ -z "${SENTRY_TEST_ORACLE_PORT:-}" ]]; then
+    ignored_args+=(--skip oracle::)
+  fi
+  cargo test -p sentry-connectors -- "${ignored_args[@]}"
 fi
 cargo build --workspace
 bash scripts/smoke.sh
