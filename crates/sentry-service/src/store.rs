@@ -12,6 +12,7 @@ use sentry_connectors::key_value::KeyValueEndpoint;
 use sentry_connectors::mongo::MongoEndpoint;
 use sentry_connectors::mysql::MySqlEndpoint;
 use sentry_connectors::oracle::OracleEndpoint;
+use sentry_connectors::soap::SoapEndpoint;
 use sentry_connectors::sql_server::SqlServerEndpoint;
 use sentry_connectors::sqlite::{validate_path as validate_sqlite_path, SqliteEndpoint};
 use sentry_domain::{IdentityKind, Role};
@@ -512,6 +513,34 @@ impl Store {
         )
     }
 
+    pub fn create_soap_connection(
+        &self,
+        owner: &Principal,
+        name: String,
+        endpoint: SoapEndpoint,
+        password: String,
+        test_target: bool,
+    ) -> Result<ConnectionRecord, StoreError> {
+        if !endpoint.valid()
+            || (endpoint.username.is_some() && (password.is_empty() || password.len() > 4096))
+        {
+            return Err(StoreError::Invalid);
+        }
+        let secret = if endpoint.username.is_some() {
+            password
+        } else {
+            "soap-local".into()
+        };
+        self.create_secret_connection(
+            owner,
+            name,
+            "soap",
+            serde_json::to_value(endpoint).map_err(internal)?,
+            secret,
+            test_target,
+        )
+    }
+
     pub fn create_sqlite_connection(
         &self,
         owner: &Principal,
@@ -735,6 +764,13 @@ impl Store {
                 }
                 serde_json::to_value(parsed).map_err(internal)?
             }
+            "soap" => {
+                let parsed: SoapEndpoint = serde_json::from_str(&endpoint).map_err(internal)?;
+                if !parsed.valid() {
+                    return Err(StoreError::Unavailable);
+                }
+                serde_json::to_value(parsed).map_err(internal)?
+            }
             "sqlite" => {
                 let parsed: SqliteEndpoint = serde_json::from_str(&endpoint).map_err(internal)?;
                 let root = std::env::var("SENTRY_SQLITE_ALLOWED_ROOT")
@@ -780,6 +816,7 @@ impl Store {
                 "cassandra" => "cassandra",
                 "dynamodb" => "dynamodb",
                 "graphql" => "graphql",
+                "soap" => "soap",
                 "sqlite" => "sqlite",
                 "mongo" => "mongo",
                 "redis" => "redis",

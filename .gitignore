@@ -1,5 +1,6 @@
 /target/
 /.sentry-target/
+/.sentry-toolchain/
 /data/
 /.env
 /.secrets/

@@ -211,6 +211,14 @@ fn review_template(
                 .collect(),
             risk::analyze_graphql(&template),
         )),
+        OperationTemplate::Soap(template) => Ok((
+            template
+                .parameters
+                .iter()
+                .map(|item| item.name.clone())
+                .collect(),
+            risk::analyze_soap(&template),
+        )),
     }
 }
 

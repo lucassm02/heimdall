@@ -842,6 +842,39 @@ if [[ -n "${SENTRY_TEST_GRAPHQL_PORT:-}" ]]; then
   graphql_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$graphql_request_id/page?limit=10&max_bytes=4096")
   [[ "$graphql_revoked_status" == 404 ]]
 fi
+if [[ -n "${SENTRY_TEST_SOAP_PORT:-}" ]]; then
+  soap_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"kind\":\"soap\",\"name\":\"Controlled SOAP\",\"endpoint\":{\"host\":\"127.0.0.1\",\"port\":$SENTRY_TEST_SOAP_PORT,\"path\":\"/soap\",\"username\":\"sentry\"},\"password\":\"soap-test-secret\"}" http://127.0.0.1:18080/v1/connections)
+  soap_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$soap_connection")
+  [[ -n "$soap_connection_id" && "$soap_connection" == *'"kind":"soap"'* ]]
+  curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$soap_connection_id/grants >/dev/null
+  soap_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"SOAP orders","template":{"effect":"read","namespace":"urn:sentry:orders","action":"urn:sentry:orders:List","operation":"ListOrders","limit_argument":"limit","parameters":[{"name":"customer_id","kind":"integer","max_length":null}],"fields":[{"name":"status","kind":"text"},{"name":"paid","kind":"boolean"}],"limit":10,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$soap_connection_id/operations)
+  soap_operation_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$soap_operation")
+  [[ -n "$soap_operation_id" ]]
+  soap_unsafe_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Unsafe SOAP","template":{"effect":"read","namespace":"urn:sentry:orders","action":"urn:sentry:orders:List\r\nX-Evil: true","operation":"ListOrders","limit_argument":"limit","parameters":[],"fields":[{"name":"status","kind":"text"}],"limit":10,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$soap_connection_id/operations)
+  [[ "$soap_unsafe_status" == 400 ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$soap_operation_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$soap_connection_id/policy >/dev/null
+  soap_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$soap_connection_id\",\"operation_id\":\"$soap_operation_id\",\"revision\":1,\"parameters\":{\"customer_id\":7},\"purpose\":\"soap smoke\",\"idempotency_key\":\"soap-get\",\"deadline_epoch\":$(( $(date +%s) + 9 ))}"
+  soap_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$soap_body" http://127.0.0.1:18080/v1/requests)
+  soap_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$soap_request")
+  wait_http_state "$soap_request_id" completed
+  soap_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$soap_request_id/page?limit=10&max_bytes=4096")
+  [[ "$soap_page" == *'"status":"paid"'* && "$soap_page" == *'"status":"pending"'* && "$soap_page" == *'"paid":true'* ]]
+  soap_slow_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"SOAP slow orders","template":{"effect":"read","namespace":"urn:sentry:orders","action":"urn:sentry:orders:List","operation":"ListOrders","limit_argument":"limit","parameters":[{"name":"customer_id","kind":"integer","max_length":null}],"fields":[{"name":"status","kind":"text"},{"name":"paid","kind":"boolean"}],"limit":10,"timeout_ms":200}}' http://127.0.0.1:18080/v1/connections/$soap_connection_id/operations)
+  soap_slow_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$soap_slow_operation")
+  [[ -n "$soap_slow_id" ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$soap_slow_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$soap_connection_id/policy >/dev/null
+  soap_slow_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$soap_connection_id\",\"operation_id\":\"$soap_slow_id\",\"revision\":1,\"parameters\":{\"customer_id\":77},\"purpose\":\"soap uncertain smoke\",\"idempotency_key\":\"soap-unknown\",\"deadline_epoch\":$(( $(date +%s) + 5 ))}"
+  soap_slow_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$soap_slow_body" http://127.0.0.1:18080/v1/requests)
+  soap_slow_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$soap_slow_request")
+  wait_http_state "$soap_slow_request_id" outcome_unknown
+  soap_retry_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"retry":true}' http://127.0.0.1:18080/v1/requests/$soap_slow_request_id/reconcile)
+  [[ "$soap_retry_status" == 409 ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"retry":false}' http://127.0.0.1:18080/v1/requests/$soap_slow_request_id/reconcile >/dev/null
+  wait_http_state "$soap_slow_request_id" failed
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$soap_connection_id/revoke >/dev/null
+  soap_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$soap_request_id/page?limit=10&max_bytes=4096")
+  [[ "$soap_revoked_status" == 404 ]]
+fi
 if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   curl --silent --max-time 3 --limit-rate 16 -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/results/$listing_request_id/stream >/dev/null &
   slow_consumer_pid=$!

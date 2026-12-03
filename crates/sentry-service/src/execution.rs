@@ -12,6 +12,7 @@ use sentry_connectors::key_value::{KeyValueEndpoint, KeyValueTemplate, Protocol}
 use sentry_connectors::mongo::{MongoEndpoint, MongoTemplate};
 use sentry_connectors::mysql::{MySqlEndpoint, MySqlTemplate};
 use sentry_connectors::oracle::{OracleEndpoint, OracleTemplate};
+use sentry_connectors::soap::{SoapEndpoint, SoapTemplate};
 use sentry_connectors::sql_server::{SqlServerEndpoint, SqlServerTemplate};
 use sentry_connectors::sqlite::{
     validate_path as validate_sqlite_path, SqliteEndpoint, SqliteTemplate,
@@ -85,6 +86,10 @@ pub enum JobTarget {
     GraphQl {
         endpoint: GraphQlEndpoint,
         template: GraphQlTemplate,
+    },
+    Soap {
+        endpoint: SoapEndpoint,
+        template: SoapTemplate,
     },
     Sqlite {
         endpoint: SqliteEndpoint,
@@ -259,6 +264,10 @@ impl Store {
                 endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
                 template,
             },
+            OperationTemplate::Soap(template) => JobTarget::Soap {
+                endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
+                template,
+            },
             OperationTemplate::Sqlite(template) => JobTarget::Sqlite {
                 endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
                 template,
@@ -297,6 +306,7 @@ impl Store {
             JobTarget::Cassandra { endpoint, .. } => endpoint.valid(),
             JobTarget::DynamoDb { endpoint, .. } => endpoint.valid(),
             JobTarget::GraphQl { endpoint, .. } => endpoint.valid(),
+            JobTarget::Soap { endpoint, .. } => endpoint.valid(),
             JobTarget::Sqlite {
                 endpoint,
                 allowed_root,
@@ -553,6 +563,11 @@ impl Store {
                 BTreeMap::new(),
                 template.limit as usize,
             ),
+            OperationTemplate::Soap(template) => (
+                template.field_names(),
+                BTreeMap::new(),
+                template.limit as usize,
+            ),
             OperationTemplate::Sqlite(template) => (
                 template.column_names(),
                 BTreeMap::new(),
@@ -781,6 +796,16 @@ impl Store {
                     "rows",
                     1,
                 ),
+                OperationTemplate::Soap(template) => (
+                    if safe_rows < template.limit as i64 {
+                        "complete"
+                    } else {
+                        "limited"
+                    },
+                    safe_rows >= template.limit as i64,
+                    "rows",
+                    1,
+                ),
                 OperationTemplate::Sqlite(template) => (
                     if safe_rows < template.limit as i64 {
                         "complete"
@@ -981,8 +1006,12 @@ impl Store {
         if retry {
             let (kind, definition): (String, String) = tx.query_row("SELECT c.kind,rev.definition_json FROM requests r JOIN connections c ON c.id=r.connection_id JOIN operation_revisions rev ON rev.operation_id=r.operation_id AND rev.revision=r.revision WHERE r.id=?1", [id], |row| Ok((row.get(0)?,row.get(1)?))).map_err(internal)?;
             let value: Value = serde_json::from_str(&definition).map_err(internal)?;
-            if matches!(OperationTemplate::parse(&kind, &value)?, OperationTemplate::Http(template) if template.effect == HttpEffect::ExternalWrite)
-            {
+            let uncertain_effect = match OperationTemplate::parse(&kind, &value)? {
+                OperationTemplate::Http(template) => template.effect == HttpEffect::ExternalWrite,
+                OperationTemplate::Soap(_) => true,
+                _ => false,
+            };
+            if uncertain_effect {
                 return Err(StoreError::Conflict);
             }
             tx.execute("DELETE FROM result_metadata WHERE request_id=?1 AND json_extract(summary_json,'$.complete')=0",[id]).map_err(internal)?;

@@ -12,6 +12,7 @@ use sentry_connectors::key_value::{KeyValueTemplate, Protocol};
 use sentry_connectors::mongo::MongoTemplate;
 use sentry_connectors::mysql::MySqlTemplate;
 use sentry_connectors::oracle::OracleTemplate;
+use sentry_connectors::soap::SoapTemplate;
 use sentry_connectors::sql_server::SqlServerTemplate;
 use sentry_connectors::sqlite::SqliteTemplate;
 use sentry_domain::{
@@ -77,6 +78,7 @@ pub enum OperationTemplate {
     Elasticsearch(ElasticsearchTemplate),
     OpenSearch(ElasticsearchTemplate),
     GraphQl(GraphQlTemplate),
+    Soap(SoapTemplate),
 }
 
 impl OperationTemplate {
@@ -191,6 +193,14 @@ impl OperationTemplate {
                 }
                 Ok(Self::GraphQl(template))
             }
+            "soap" => {
+                let template: SoapTemplate =
+                    serde_json::from_value(value.clone()).map_err(|_| StoreError::Invalid)?;
+                if !template.valid() {
+                    return Err(StoreError::Invalid);
+                }
+                Ok(Self::Soap(template))
+            }
             _ => Err(StoreError::Unavailable),
         }
     }
@@ -211,6 +221,7 @@ impl OperationTemplate {
             Self::Elasticsearch(value) => value.accepts(parameters),
             Self::OpenSearch(value) => value.accepts(parameters),
             Self::GraphQl(value) => value.accepts(parameters),
+            Self::Soap(value) => value.accepts(parameters),
         }
     }
 
@@ -231,6 +242,7 @@ impl OperationTemplate {
             Self::Elasticsearch(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
             Self::OpenSearch(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
             Self::GraphQl(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
+            Self::Soap(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
         }
     }
 }
