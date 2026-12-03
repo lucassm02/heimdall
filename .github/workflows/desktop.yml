@@ -21,6 +21,11 @@ on:
         required: true
         type: string
 
+# A newer push to the same branch supersedes older runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
