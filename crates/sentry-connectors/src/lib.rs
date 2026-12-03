@@ -2,6 +2,7 @@
 pub mod cassandra;
 pub mod dynamodb;
 pub mod elasticsearch;
+pub mod graphql;
 pub mod http;
 pub mod key_value;
 pub mod mongo;

@@ -147,6 +147,7 @@ impl Store {
             OperationTemplate::MySql(_) => return Err(StoreError::Invalid),
             OperationTemplate::Oracle(_) => return Err(StoreError::Invalid),
             OperationTemplate::Cassandra(_) => return Err(StoreError::Invalid),
+            OperationTemplate::GraphQl(_) => return Err(StoreError::Invalid),
             OperationTemplate::DynamoDb(_) => return Err(StoreError::Invalid),
             OperationTemplate::Sqlite(_) => return Err(StoreError::Invalid),
             OperationTemplate::Mongo(_) => return Err(StoreError::Invalid),

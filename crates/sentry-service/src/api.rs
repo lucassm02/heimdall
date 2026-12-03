@@ -30,6 +30,7 @@ use futures_util::stream;
 use sentry_connectors::cassandra::CassandraEndpoint;
 use sentry_connectors::dynamodb::DynamoEndpoint;
 use sentry_connectors::elasticsearch::ElasticsearchEndpoint;
+use sentry_connectors::graphql::GraphQlEndpoint;
 use sentry_connectors::http::HttpEndpoint;
 use sentry_connectors::key_value::KeyValueEndpoint;
 use sentry_connectors::mongo::MongoEndpoint;
@@ -495,6 +496,17 @@ async fn create_connection(
                 body.test_target,
             )
         }
+        "graphql" => {
+            let endpoint: GraphQlEndpoint =
+                serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
+            store.create_graphql_connection(
+                &actor,
+                body.name,
+                endpoint,
+                body.password,
+                body.test_target,
+            )
+        }
         "sqlite" => {
             let endpoint: SqliteEndpoint =
                 serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
@@ -699,6 +711,23 @@ async fn test_connection(
             .lock()
             .await
             .test_dynamodb(endpoint, password)
+            .await
+            .map_err(|_| ApiError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: ErrorCode::Unavailable,
+            })?;
+        return Ok(Json(TestResponse { ok }));
+    }
+    if kind == "graphql" {
+        let (endpoint, bearer) = run(state.store.clone(), move |store| {
+            store.graphql_material(&id)
+        })
+        .await?;
+        let ok = state
+            .worker
+            .lock()
+            .await
+            .test_graphql(endpoint, bearer)
             .await
             .map_err(|_| ApiError {
                 status: StatusCode::SERVICE_UNAVAILABLE,
