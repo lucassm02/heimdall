@@ -22,6 +22,8 @@ export type RequestView = { id: string; correlation_id: string; connection_id: s
 export type RequestDetail = RequestView & { endpoint: Connection['endpoint']; protected_parameters: string[]; rule_class: string; risk_hint: string; risk: RiskReport; decision_valid_until_epoch: number }
 export type ProgressEvent = { sequence: number; id: string; kind: string; occurred_at: string; outcome: string | null }
 export type ResultPage = { version: number; rows: Record<string, unknown>[]; schema: { name: string; value_kind: string }[]; coverage: { kind: string; partial: boolean; truncated: boolean; units: string; emitted_rows: number; stored_rows: number }; next_cursor: string | null; budget: { tokenizer: string; tokens: number; estimated: boolean; bytes: number } }
+export type DispatchStatus = { suspended: boolean; generation: number; cancel_requested: number; cancelled_before_dispatch: number }
+export type MetricsReport = { samples: { name: string; count: number; p95_ms: number; max_ms: number }[]; wal_bytes: number; sample_limit: number }
 
 export class ApiFailure extends Error {
   status: number

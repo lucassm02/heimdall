@@ -153,14 +153,30 @@ pub async fn run_read(binary: &Path, store: Arc<Store>, job: ReservedJob) -> io:
         WorkerCommand::ExecuteElasticsearch { password, .. } => password.zeroize(),
         _ => {}
     }
+    if !store
+        .mark_dispatched(&job.request_id, job.attempt_id)
+        .map_err(io::Error::other)?
+    {
+        return Err(io::Error::other("attempt is suspended or no longer active"));
+    }
     worker._stdin.write_all(&wire).await?;
     worker._stdin.write_all(b"\n").await?;
     worker._stdin.flush().await?;
+    let target_started = std::time::Instant::now();
+    let now_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let watchdog = tokio::time::sleep(Duration::from_secs(
+        job.deadline_epoch.saturating_sub(now_epoch).max(0) as u64 + 2,
+    ));
+    tokio::pin!(watchdog);
     let mut interval = tokio::time::interval(Duration::from_millis(250));
     let mut ticks = 0_u32;
     let mut cancel_sent = false;
     loop {
         tokio::select! {
+            _ = &mut watchdog => return Err(io::Error::other("worker exceeded the durable deadline")),
             read = line_rx.recv() => {
                 let line = read.ok_or_else(|| io::Error::other("worker output closed"))??;
                 if line.is_empty() { return Err(io::Error::other("worker closed before outcome")); }
@@ -168,14 +184,15 @@ pub async fn run_read(binary: &Path, store: Arc<Store>, job: ReservedJob) -> io:
                 match event {
                     WorkerEvent::ReadStarted { contract_version, correlation_id, attempt_id }
                         if contract_version == CONTRACT_VERSION && correlation_id == job.correlation_id && attempt_id == job.attempt_id => {
-                        if !store.mark_dispatched(&job.request_id,job.attempt_id).map_err(io::Error::other)? {
-                            return Err(io::Error::other("attempt no longer active"));
-                        }
+                        // The durable dispatch marker was written before the command reached this worker.
                     }
                     WorkerEvent::ReadBatch { contract_version, correlation_id, attempt_id, sequence, rows }
                         if contract_version == CONTRACT_VERSION && correlation_id == job.correlation_id && attempt_id == job.attempt_id => {
                         if !store.append_safe_batch(&job.request_id, job.attempt_id, sequence, rows).map_err(io::Error::other)? {
                             return Err(io::Error::other("attempt batch rejected"));
+                        }
+                        if sequence == 1 {
+                            crate::metrics::observe(crate::metrics::Metric::FirstSafeRow,target_started.elapsed());
                         }
                     }
                     WorkerEvent::ReadFinished { contract_version, correlation_id, attempt_id, outcome, row_count }
@@ -183,6 +200,7 @@ pub async fn run_read(binary: &Path, store: Arc<Store>, job: ReservedJob) -> io:
                         if !store.finish_attempt(&job.request_id,job.attempt_id,outcome,row_count).map_err(io::Error::other)? {
                             return Err(io::Error::other("attempt completion rejected"));
                         }
+                        crate::metrics::observe(crate::metrics::Metric::Target,target_started.elapsed());
                         return Ok(());
                     }
                     _ => return Err(io::Error::other("worker event invalid")),
@@ -207,12 +225,32 @@ pub async fn run_read(binary: &Path, store: Arc<Store>, job: ReservedJob) -> io:
 
 impl WorkerProcess {
     pub async fn start(binary: &Path) -> io::Result<Self> {
-        let mut child = Command::new(binary)
+        let mut command = Command::new(binary);
+        command
             .kill_on_drop(true)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit())
-            .spawn()?;
+            .stderr(std::process::Stdio::inherit());
+        #[cfg(unix)]
+        unsafe {
+            command.pre_exec(|| {
+                let cpu = libc::rlimit {
+                    rlim_cur: 30,
+                    rlim_max: 31,
+                };
+                let memory = libc::rlimit {
+                    rlim_cur: 512 * 1024 * 1024,
+                    rlim_max: 512 * 1024 * 1024,
+                };
+                if libc::setrlimit(libc::RLIMIT_CPU, &cpu) != 0
+                    || libc::setrlimit(libc::RLIMIT_AS, &memory) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn()?;
         let mut stdin = child
             .stdin
             .take()

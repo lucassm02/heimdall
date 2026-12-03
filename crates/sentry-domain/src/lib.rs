@@ -30,6 +30,10 @@ pub enum ErrorCode {
     Unauthorized,
     Forbidden,
     Conflict,
+    RepeatedOperation,
+    QueueBudgetExceeded,
+    DispatchSuspended,
+    StorageBusy,
     Unavailable,
     Internal,
 }

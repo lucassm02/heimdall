@@ -518,9 +518,14 @@ impl Store {
         }
         let started = Instant::now();
         let mut db = self.db.connect().map_err(internal)?;
+        let write_wait = Instant::now();
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(internal)?;
+            .map_err(crate::metrics::sqlite_error)?;
+        crate::metrics::observe(
+            crate::metrics::Metric::SqliteWriteWait,
+            write_wait.elapsed(),
+        );
         let identity_active: i64 = tx.query_row("SELECT count(*) FROM identities i JOIN identity_roles r ON r.identity_id=i.id WHERE i.id=?1 AND i.revoked_at IS NULL AND r.role='execute'",[&actor.id],|row|row.get(0)).map_err(internal)?;
         if identity_active == 0 {
             return Err(StoreError::Forbidden);
@@ -548,6 +553,30 @@ impl Store {
             } else {
                 Err(StoreError::Conflict)
             };
+        }
+        let suspended: bool = tx
+            .query_row(
+                "SELECT suspended FROM dispatch_control WHERE id=1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(internal)?;
+        if suspended {
+            return Err(StoreError::DispatchSuspended);
+        }
+        let (session_open, agent_open, connection_open, total_open): (i64, i64, i64, i64) = tx
+            .query_row(
+                "SELECT \
+                 (SELECT count(*) FROM requests WHERE session_id=?1 AND state IN ('awaiting_approval','queued','executing')), \
+                 (SELECT count(*) FROM requests r JOIN sessions s ON s.id=r.session_id WHERE s.agent_id=?2 AND r.state IN ('awaiting_approval','queued','executing')), \
+                 (SELECT count(*) FROM requests WHERE connection_id=?3 AND state IN ('awaiting_approval','queued','executing')), \
+                 (SELECT count(*) FROM requests WHERE state IN ('awaiting_approval','queued','executing'))",
+                params![input.session_id, actor.id, input.connection_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .map_err(internal)?;
+        if session_open >= 16 || agent_open >= 32 || connection_open >= 64 || total_open >= 256 {
+            return Err(StoreError::QueueBudgetExceeded);
         }
         let (revision,definition,definition_hash,kind): (i64,String,String,String) = tx.query_row("SELECT o.current_revision,r.definition_json,r.definition_hash,c.kind FROM operations o JOIN connections c ON c.id=o.connection_id JOIN operation_revisions r ON r.operation_id=o.id AND r.revision=?2 WHERE o.id=?1 AND o.connection_id=?3",params![input.operation_id,input.revision,input.connection_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional().map_err(internal)?.ok_or(StoreError::NotFound)?;
         if revision != input.revision {
@@ -606,6 +635,16 @@ impl Store {
             )
             .as_bytes(),
         );
+        let recent_duplicate: i64 = tx
+            .query_row(
+                "SELECT count(*) FROM requests r JOIN decisions d ON d.request_id=r.id WHERE r.session_id=?1 AND d.fingerprint=?2 AND r.created_at>=datetime('now','-60 seconds')",
+                params![input.session_id, fingerprint],
+                |row| row.get(0),
+            )
+            .map_err(internal)?;
+        if recent_duplicate >= 3 {
+            return Err(StoreError::RepeatedOperation);
+        }
         let valid_until = evaluated
             .valid_until_epoch
             .unwrap_or(input.deadline_epoch)
@@ -650,7 +689,12 @@ impl Store {
                 &correlation_id,
             )?;
         }
-        tx.commit().map_err(internal)?;
+        let commit_started = Instant::now();
+        tx.commit().map_err(crate::metrics::sqlite_error)?;
+        crate::metrics::observe(
+            crate::metrics::Metric::SqliteCommit,
+            commit_started.elapsed(),
+        );
         Ok(RequestRecord {
             id,
             correlation_id,
@@ -688,9 +732,14 @@ impl Store {
             return Err(StoreError::Forbidden);
         }
         let mut db = self.db.connect().map_err(internal)?;
+        let write_wait = Instant::now();
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(internal)?;
+            .map_err(crate::metrics::sqlite_error)?;
+        crate::metrics::observe(
+            crate::metrics::Metric::SqliteWriteWait,
+            write_wait.elapsed(),
+        );
         let record = load_record(&tx, id)?;
         if record.state != "awaiting_approval" {
             return Err(StoreError::Conflict);
@@ -733,7 +782,12 @@ impl Store {
                 &record.correlation_id,
             )?;
         }
-        tx.commit().map_err(internal)?;
+        let commit_started = Instant::now();
+        tx.commit().map_err(crate::metrics::sqlite_error)?;
+        crate::metrics::observe(
+            crate::metrics::Metric::SqliteCommit,
+            commit_started.elapsed(),
+        );
         Ok(RequestRecord {
             state: state.into(),
             decision: decision.into(),
@@ -923,7 +977,7 @@ pub(crate) fn snapshot_valid(
     else {
         return Ok(false);
     };
-    if !matches!(state.as_str(), "queued" | "awaiting_approval")
+    if !matches!(state.as_str(), "queued" | "awaiting_approval" | "executing")
         || revision != current_revision
         || deadline <= epoch()
         || valid_until <= epoch()
@@ -931,13 +985,15 @@ pub(crate) fn snapshot_valid(
         return Ok(false);
     }
     let (decision_actor,decision,consumed_at,agent_id):(String,String,Option<String>,String)=db.query_row("SELECT d.actor_id,d.decision,d.consumed_at,s.agent_id FROM decisions d JOIN requests r ON r.id=d.request_id JOIN sessions s ON s.id=r.session_id WHERE r.id=?1",[id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).map_err(internal)?;
-    if state == "queued" && (decision != "authorized" || consumed_at.is_none()) {
+    if matches!(state.as_str(), "queued" | "executing")
+        && (decision != "authorized" || consumed_at.is_none())
+    {
         return Ok(false);
     }
     if state == "awaiting_approval" && (decision != "awaiting_approval" || consumed_at.is_some()) {
         return Ok(false);
     }
-    if state == "queued" && decision_actor != agent_id {
+    if matches!(state.as_str(), "queued" | "executing") && decision_actor != agent_id {
         let approver_active:i64=db.query_row("SELECT count(*) FROM identities i JOIN identity_roles r ON r.identity_id=i.id WHERE i.id=?1 AND i.kind='operator' AND i.revoked_at IS NULL AND ((r.role='administer') OR (r.role='approve' AND EXISTS(SELECT 1 FROM connection_grants g WHERE g.identity_id=i.id AND g.connection_id=?2 AND g.role='approve')))",params![decision_actor,connection_id],|row|row.get(0)).map_err(internal)?;
         if approver_active == 0 {
             return Ok(false);
@@ -1104,6 +1160,161 @@ mod tests {
                 },
             )
             .unwrap();
+    }
+    #[test]
+    fn repeated_requests_and_session_budget_leave_polling_available() {
+        let f = fixture();
+        let mut first_id = String::new();
+        for index in 0..3 {
+            let key = format!("repeat-{index}");
+            let record = f.store.submit_request(&f.agent, input(&f, &key)).unwrap();
+            assert_eq!(record.state, "awaiting_approval");
+            if index == 0 {
+                first_id = record.id;
+            }
+        }
+        assert!(matches!(
+            f.store.submit_request(&f.agent, input(&f, "repeat-four")),
+            Err(StoreError::RepeatedOperation)
+        ));
+        assert_eq!(f.store.request(&f.agent, &first_id).unwrap().id, first_id);
+        for index in 1..=13 {
+            let mut request = input(&f, &format!("different-{index}"));
+            request.parameters = serde_json::json!({"customer_id":index+20});
+            f.store.submit_request(&f.agent, request).unwrap();
+        }
+        let mut beyond = input(&f, "beyond-budget");
+        beyond.parameters = serde_json::json!({"customer_id":99});
+        assert!(matches!(
+            f.store.submit_request(&f.agent, beyond),
+            Err(StoreError::QueueBudgetExceeded)
+        ));
+        let suspension = f.store.set_dispatch_suspended(&f.admin, true).unwrap();
+        assert!(suspension.suspended);
+        let mut after_suspend = input(&f, "after-suspend");
+        after_suspend.parameters = serde_json::json!({"customer_id":100});
+        assert!(matches!(
+            f.store.submit_request(&f.agent, after_suspend),
+            Err(StoreError::DispatchSuspended)
+        ));
+    }
+    #[test]
+    fn blocked_sqlite_writer_fails_fast_without_a_decision_or_dispatch() {
+        let f = fixture();
+        let lock = f.store.db.connect().unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let started = Instant::now();
+        let blocked = f.store.submit_request(&f.agent, input(&f, "blocked"));
+        assert!(matches!(blocked, Err(StoreError::StorageBusy)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        lock.execute_batch("ROLLBACK").unwrap();
+        assert!(f.store.reserve_job("worker").unwrap().is_none());
+        let db = f.store.db.connect().unwrap();
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM requests", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        assert!(
+            crate::metrics::report(f.store.db.path()).samples
+                [crate::metrics::Metric::SqliteBusy as usize]
+                .count
+                > 0
+        );
+    }
+    #[test]
+    fn concurrent_decisions_cancellations_and_heartbeats_report_storage_latency() {
+        fn retry_busy<T>(mut action: impl FnMut() -> Result<T, StoreError>) -> T {
+            for _ in 0..20 {
+                match action() {
+                    Ok(value) => return value,
+                    Err(StoreError::StorageBusy) => {
+                        std::thread::sleep(std::time::Duration::from_millis(10))
+                    }
+                    Err(error) => panic!("unexpected control error: {error:?}"),
+                }
+            }
+            panic!("storage did not recover after bounded retries")
+        }
+        let f = fixture();
+        let mut requests = Vec::new();
+        for index in 1..=8 {
+            let mut request = input(&f, &format!("load-{index}"));
+            request.parameters = serde_json::json!({"customer_id":index});
+            requests.push(f.store.submit_request(&f.agent, request).unwrap());
+        }
+        for request in requests.iter().take(4) {
+            f.store
+                .decide_request(&f.approver, &request.id, true)
+                .unwrap();
+        }
+        let active = f.store.reserve_job("load-worker").unwrap().unwrap();
+        let queued: Vec<String> = requests
+            .iter()
+            .take(4)
+            .filter(|request| request.id != active.request_id)
+            .take(2)
+            .map(|request| request.id.clone())
+            .collect();
+        let anchor = f.store.db.connect().unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let decisions = {
+            let store = f.store.clone();
+            let actor = f.approver.clone();
+            let ids: Vec<_> = requests
+                .iter()
+                .skip(4)
+                .map(|request| request.id.clone())
+                .collect();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                for id in ids {
+                    retry_busy(|| store.decide_request(&actor, &id, true));
+                }
+            })
+        };
+        let cancellations = {
+            let store = f.store.clone();
+            let actor = f.agent.clone();
+            let active_id = active.request_id.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                retry_busy(|| store.cancel_request(&actor, &active_id));
+                for id in queued {
+                    retry_busy(|| store.cancel_request(&actor, &id));
+                }
+            })
+        };
+        let heartbeats = {
+            let store = f.store.clone();
+            let active_id = active.request_id.clone();
+            let attempt = active.attempt_id;
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..20 {
+                    assert!(retry_busy(|| store.renew_lease(&active_id, attempt)));
+                }
+            })
+        };
+        barrier.wait();
+        decisions.join().unwrap();
+        cancellations.join().unwrap();
+        heartbeats.join().unwrap();
+        let report = crate::metrics::report(f.store.db.path());
+        let wait = &report.samples[crate::metrics::Metric::SqliteWriteWait as usize];
+        let commit = &report.samples[crate::metrics::Metric::SqliteCommit as usize];
+        assert!(wait.count >= 20 && commit.count >= 20);
+        assert!(report.wal_bytes > 0);
+        eprintln!(
+            "storage load: write_wait_p95_ms={} commit_p95_ms={} wal_bytes={} busy_count={}",
+            wait.p95_ms,
+            commit.p95_ms,
+            report.wal_bytes,
+            report.samples[crate::metrics::Metric::SqliteBusy as usize].count
+        );
+        drop(anchor);
     }
     #[test]
     fn idempotency_and_single_concurrent_approval() {

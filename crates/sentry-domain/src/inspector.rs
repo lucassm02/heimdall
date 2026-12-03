@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_CELL_BYTES: usize = 64 * 1024;
 pub const MAX_BATCH_BYTES: usize = 64 * 1024;
-pub const MAX_RESULT_BYTES: usize = 1024 * 1024 * 1024;
+pub const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct InspectionError;

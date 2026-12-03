@@ -1,4 +1,5 @@
 use crate::{
+    control::{BreakerStatus, DispatchStatus},
     mcp,
     operations::{OperationRecord, PolicyRecord, RequestRecord, SubmitInput},
     policy::PolicySet,
@@ -70,10 +71,76 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/requests/{id}", get(get_request))
         .route("/v1/requests/{id}/events", get(get_request_events))
         .route("/v1/requests/{id}/stream", get(stream_request_events))
-        .route("/v1/requests/{id}/cancel", post(cancel_request))
         .route("/v1/requests/{id}/reconcile", post(reconcile_request))
+}
+
+pub fn control_routes() -> Router<AppState> {
+    Router::new()
+        .route("/v1/requests/{id}/cancel", post(cancel_request))
         .route("/v1/requests/{id}/approve", post(approve_request))
         .route("/v1/requests/{id}/deny", post(deny_request))
+        .route("/v1/control/dispatch", get(dispatch_status))
+        .route("/v1/control/dispatch/suspend", post(suspend_dispatch))
+        .route("/v1/control/dispatch/resume", post(resume_dispatch))
+        .route("/v1/connections/{id}/breaker", get(breaker_status))
+        .route("/v1/control/metrics", get(control_metrics))
+}
+
+async fn control_metrics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<crate::metrics::MetricsReport>, ApiError> {
+    let actor = administrator(&state, &headers).await?;
+    Ok(Json(
+        run(state.store, move |store| store.metrics_report(&actor)).await?,
+    ))
+}
+
+async fn breaker_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<BreakerStatus>, ApiError> {
+    let actor = administrator(&state, &headers).await?;
+    Ok(Json(
+        run(state.store, move |store| store.breaker_status(&actor, &id)).await?,
+    ))
+}
+
+async fn dispatch_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<DispatchStatus>, ApiError> {
+    let actor = administrator(&state, &headers).await?;
+    Ok(Json(
+        run(state.store, move |store| store.dispatch_status(&actor)).await?,
+    ))
+}
+
+async fn suspend_dispatch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<DispatchStatus>, ApiError> {
+    let actor = administrator(&state, &headers).await?;
+    Ok(Json(
+        run(state.store, move |store| {
+            store.set_dispatch_suspended(&actor, true)
+        })
+        .await?,
+    ))
+}
+
+async fn resume_dispatch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<DispatchStatus>, ApiError> {
+    let actor = administrator(&state, &headers).await?;
+    Ok(Json(
+        run(state.store, move |store| {
+            store.set_dispatch_suspended(&actor, false)
+        })
+        .await?,
+    ))
 }
 
 #[derive(Debug)]
@@ -122,6 +189,22 @@ impl From<StoreError> for ApiError {
                 status: StatusCode::CONFLICT,
                 code: ErrorCode::Conflict,
             },
+            StoreError::RepeatedOperation => Self {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                code: ErrorCode::RepeatedOperation,
+            },
+            StoreError::QueueBudgetExceeded => Self {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                code: ErrorCode::QueueBudgetExceeded,
+            },
+            StoreError::DispatchSuspended => Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: ErrorCode::DispatchSuspended,
+            },
+            StoreError::StorageBusy => Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: ErrorCode::StorageBusy,
+            },
             StoreError::Unavailable => Self {
                 status: StatusCode::SERVICE_UNAVAILABLE,
                 code: ErrorCode::Unavailable,
@@ -140,7 +223,13 @@ impl IntoResponse for ApiError {
         let body = ErrorResponse {
             contract_version: CONTRACT_VERSION,
             code: self.code,
-            message: "request could not be completed".into(),
+            message: match self.code {
+                ErrorCode::RepeatedOperation => "Repeated operation in this session; poll the existing request or retry after 60 seconds",
+                ErrorCode::QueueBudgetExceeded => "Request budget exceeded; wait for existing requests to finish before retrying",
+                ErrorCode::DispatchSuspended => "Dispatch is suspended; retry after an administrator resumes it",
+                ErrorCode::StorageBusy => "Control storage is busy; retry after a short delay; no new dispatch was recorded",
+                _ => "request could not be completed",
+            }.into(),
             correlation_id: Uuid::new_v4(),
         };
         (self.status, Json(body)).into_response()
@@ -553,7 +642,10 @@ async fn get_result_rows(
 ) -> Result<impl IntoResponse, ApiError> {
     let actor = principal(&state, &headers).await?;
     let result = run(state.store, move |store| store.result_data(&actor, &id)).await?;
-    Ok(([(CACHE_CONTROL, "no-store")], Json(result)))
+    let started = std::time::Instant::now();
+    let response = ([(CACHE_CONTROL, "no-store")], Json(result)).into_response();
+    crate::metrics::observe(crate::metrics::Metric::DeliveryHandoff, started.elapsed());
+    Ok(response)
 }
 
 async fn stream_result_rows(
@@ -644,7 +736,10 @@ async fn get_result_page(
         store.result_page(&actor, &id, query)
     })
     .await?;
-    Ok(([(CACHE_CONTROL, "no-store")], Json(page)))
+    let started = std::time::Instant::now();
+    let response = ([(CACHE_CONTROL, "no-store")], Json(page)).into_response();
+    crate::metrics::observe(crate::metrics::Metric::DeliveryHandoff, started.elapsed());
+    Ok(response)
 }
 
 async fn get_request_events(

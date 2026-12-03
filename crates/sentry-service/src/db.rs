@@ -1,7 +1,7 @@
 use rusqlite::{Connection, OpenFlags};
 use std::{fs, io, path::PathBuf, time::Duration};
 
-pub const SCHEMA_VERSION: u32 = 6;
+pub const SCHEMA_VERSION: u32 = 7;
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_foundation.sql"),
     include_str!("../migrations/0002_identity_vault.sql"),
@@ -9,6 +9,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0004_worker_execution.sql"),
     include_str!("../migrations/0005_result_inspection.sql"),
     include_str!("../migrations/0006_catalog.sql"),
+    include_str!("../migrations/0007_control.sql"),
 ];
 
 #[derive(Debug, Clone)]
@@ -66,7 +67,7 @@ impl Database {
 }
 
 fn configure_connection(connection: &Connection) -> rusqlite::Result<()> {
-    connection.busy_timeout(Duration::from_secs(5))?;
+    connection.busy_timeout(Duration::from_millis(250))?;
     connection.pragma_update(None, "journal_mode", "WAL")?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
     connection.pragma_update(None, "synchronous", "FULL")?;
@@ -147,7 +148,7 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(count, 6);
+        assert_eq!(count, i64::from(SCHEMA_VERSION));
     }
 
     #[test]
@@ -209,7 +210,7 @@ mod tests {
         let version: u32 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, SCHEMA_VERSION);
         let exists: i64 = db
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE name='simulation_runs'",

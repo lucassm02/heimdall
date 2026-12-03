@@ -1,9 +1,11 @@
 pub mod api;
 pub mod config;
 pub mod console;
+pub mod control;
 pub mod db;
 pub mod execution;
 pub mod mcp;
+pub mod metrics;
 pub mod operations;
 pub mod paging;
 pub mod policy;
@@ -37,10 +39,10 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health/live", get(live))
         .route("/health/ready", get(ready))
-        .merge(api::routes())
+        .merge(api::routes().layer(ConcurrencyLimitLayer::new(128)))
+        .merge(api::control_routes().layer(ConcurrencyLimitLayer::new(64)))
         .merge(console::routes())
         .nest_service("/console", ServeDir::new(console_dir))
-        .layer(ConcurrencyLimitLayer::new(128))
         .with_state(state)
 }
 

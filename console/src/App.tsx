@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
-import { api, followProgress, post, requestQuery, type Connection, type Operation, type OperatorProfile, type PolicyView, type ProgressEvent, type RequestDetail, type RequestView, type ResultPage, type RevisionView, type SimulationVerdict, type Template } from './api'
+import { api, followProgress, post, requestQuery, type Connection, type DispatchStatus, type MetricsReport, type Operation, type OperatorProfile, type PolicyView, type ProgressEvent, type RequestDetail, type RequestView, type ResultPage, type RevisionView, type SimulationVerdict, type Template } from './api'
 import './App.css'
 
 type View = 'overview' | 'approvals' | 'executions' | 'connections' | 'operations' | 'history'
@@ -56,6 +56,8 @@ function App() {
   const [token, setToken] = useState(() => sessionStorage.getItem('sentry_operator_token') ?? '')
   const [tokenInput, setTokenInput] = useState('')
   const [profile, setProfile] = useState<OperatorProfile | null>(null)
+  const [dispatch, setDispatch] = useState<DispatchStatus | null>(null)
+  const [controlMetrics, setControlMetrics] = useState<MetricsReport | null>(null)
   const [view, setView] = useState<View>('overview')
   const [connections, setConnections] = useState<Connection[]>([])
   const [requests, setRequests] = useState<RequestView[]>([])
@@ -116,6 +118,19 @@ function App() {
       .catch(() => { if (live) { setProfile(null); setNotice('Token inválido ou gateway indisponível.') } })
     return () => { live = false }
   }, [token])
+  useEffect(() => {
+    if (!token || !admin) return
+    let live = true
+    const load = async () => {
+      try {
+        const [status, metrics] = await Promise.all([api<DispatchStatus>(token, '/v1/control/dispatch'), api<MetricsReport>(token, '/v1/control/metrics')])
+        if (live) { setDispatch(status); setControlMetrics(metrics) }
+      } catch { if (live) setDispatch(null) }
+    }
+    void load()
+    const timer = window.setInterval(() => void load(), 5000)
+    return () => { live = false; window.clearInterval(timer) }
+  }, [token, admin])
   useEffect(() => {
     if (!profile || !token) return
     const first = window.setTimeout(() => void refresh().catch(() => setNotice('Falha ao atualizar pedidos.')), 0)
@@ -178,6 +193,17 @@ function App() {
     setBusy(true)
     try { await post(token, `/v1/requests/${selected}/cancel`); setNotice('Cancelamento solicitado. Aguarde a confirmação do destino.') }
     catch { setNotice('Não foi possível solicitar cancelamento.') }
+    finally { setBusy(false) }
+  }
+  const toggleDispatch = async () => {
+    if (!dispatch) return
+    setBusy(true)
+    try {
+      const next = await post<DispatchStatus>(token, `/v1/control/dispatch/${dispatch.suspended ? 'resume' : 'suspend'}`)
+      setDispatch(next)
+      setNotice(next.suspended ? `Despacho suspenso. ${next.cancelled_before_dispatch} pedidos retirados da fila; cancelamento solicitado para ${next.cancel_requested} ativos.` : 'Despacho retomado e auditado. Pedidos cancelados não serão repetidos automaticamente.')
+      void refresh()
+    } catch { setNotice('Não foi possível alterar o despacho. Atualize o estado antes de tentar novamente.') }
     finally { setBusy(false) }
   }
   const addConnection = async (event: FormEvent) => {
@@ -340,6 +366,7 @@ function App() {
       {notice && <div className="notice" role="status">{notice}<button onClick={() => setNotice('')} aria-label="Fechar aviso">×</button></div>}
       <main className="content">
         {view === 'overview' && <><Heading eyebrow="PAINEL DE CONTROLE" title="Seu gateway, sob supervisão." subtitle="Decisões, trabalhos e resultados em um só lugar." refresh={() => void refresh()} /><div className="metrics"><Metric title="Aguardando decisão" value={pending.length} note="Revisão humana pendente" tone="cyan" /><Metric title="Em andamento" value={running.length} note="Fila e execução" tone="blue" /><Metric title="Concluídos" value={complete.length} note="Últimos 100 pedidos" tone="green" /><Metric title="Falhas e bloqueios" value={attention.length} note="Requerem atenção" tone="amber" /></div><div className="section-heading"><div><p className="eyebrow">ATIVIDADE RECENTE</p><h3>Pedidos mais recentes</h3></div><button className="text-button" onClick={() => setView('history')}>Ver histórico →</button></div><RequestTable rows={requests.slice(0, 12)} select={openRequest} /></>}
+        {view === 'overview' && admin && <section className="panel form-panel"><p className="eyebrow">PROTEÇÃO CONTRA SOBRECARGA</p><h3>Despacho {dispatch?.suspended ? 'suspenso' : 'ativo'}</h3><p className="muted">Suspender retira pedidos da fila e solicita cancelamento dos ativos. A retomada é auditada e não repete pedidos cancelados.</p><button className="button primary" disabled={busy || !dispatch} onClick={() => void toggleDispatch()}>{dispatch?.suspended ? 'Retomar despacho' : 'Suspender despacho'}</button>{controlMetrics && <p className="muted">SQLite: p95 de commit {controlMetrics.samples.find(sample => sample.name === 'sqlite_commit')?.p95_ms ?? 0} ms · p95 de espera por escrita {controlMetrics.samples.find(sample => sample.name === 'sqlite_write_wait')?.p95_ms ?? 0} ms · WAL {(controlMetrics.wal_bytes / 1024).toFixed(0)} KiB</p>}</section>}
         {['approvals', 'executions', 'history'].includes(view) && <><Heading eyebrow={view === 'approvals' ? 'CENTRO DE DECISÃO' : view === 'executions' ? 'MONITOR EM TEMPO REAL' : 'TRILHA AUDITÁVEL'} title={view === 'approvals' ? 'Pedidos que precisam de você.' : view === 'executions' ? 'Trabalhos em movimento.' : 'Cada decisão, reconstruída.'} subtitle="Selecione um pedido para ver destino, regra, progresso e resultado permitido." refresh={() => void refresh()} />
           {view === 'history' && <div className="filters"><select aria-label="Estado" value={filter.state} onChange={event => setFilter({ ...filter, state: event.target.value })}><option value="">Todos os estados</option>{['awaiting_approval', 'queued', 'executing', 'completed', 'denied', 'failed', 'cancelled_confirmed', 'outcome_unknown'].map(state => <option key={state} value={state}>{label(state)}</option>)}</select><select aria-label="Conexão" value={filter.connection_id} onChange={event => setFilter({ ...filter, connection_id: event.target.value })}><option value="">Todas as conexões</option>{connections.map(connection => <option key={connection.id} value={connection.id}>{connection.name}</option>)}</select><input aria-label="ID do agente" placeholder="ID do agente" value={filter.agent_id} onChange={event => setFilter({ ...filter, agent_id: event.target.value })} /><input aria-label="ID da sessão" placeholder="ID da sessão" value={filter.session_id} onChange={event => setFilter({ ...filter, session_id: event.target.value })} /></div>}
           <RequestTable rows={currentRows} select={openRequest} /></>}

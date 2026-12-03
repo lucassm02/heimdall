@@ -656,6 +656,27 @@ if [[ -n "${SENTRY_TEST_MSSQL_PORT:-}" ]]; then
   sql_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$sql_revoked_body" http://127.0.0.1:18080/v1/requests)
   [[ "$sql_revoked_status" == 403 || "$sql_revoked_status" == 404 ]]
 fi
+if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
+  curl --silent --max-time 3 --limit-rate 16 -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/results/$listing_request_id/stream >/dev/null &
+  slow_consumer_pid=$!
+  sleep 0.2
+fi
+control_started_ms=$(date +%s%3N)
+control_metrics=$(curl --fail --silent -H "Authorization: Bearer $admin_token" http://127.0.0.1:18080/v1/control/metrics)
+[[ "$control_metrics" == *'"name":"sqlite_commit"'* && "$control_metrics" == *'"wal_bytes":'* ]]
+[[ $(( $(date +%s%3N) - control_started_ms )) -lt 3000 ]]
+if [[ -n "${slow_consumer_pid:-}" ]]; then wait "$slow_consumer_pid" || true; fi
+control_suspended=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/control/dispatch/suspend)
+[[ "$control_suspended" == *'"suspended":true'* ]]
+if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
+  control_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$reader_id\",\"operation_id\":\"$read_id\",\"revision\":1,\"parameters\":{\"customer_id\":99},\"purpose\":\"suspension check\",\"idempotency_key\":\"spec11-suspended\",\"deadline_epoch\":$(( $(date +%s) + 3600 ))}"
+  control_blocked=$(curl --silent -w '%{http_code}' -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$control_body" http://127.0.0.1:18080/v1/requests)
+  [[ "$control_blocked" == *'"code":"dispatch_suspended"'* && "$control_blocked" == *503 ]]
+  breaker_status=$(curl --fail --silent -H "Authorization: Bearer $admin_token" http://127.0.0.1:18080/v1/connections/$reader_id/breaker)
+  [[ "$breaker_status" == *'"consecutive_failures":'* ]]
+fi
+control_resumed=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/control/dispatch/resume)
+[[ "$control_resumed" == *'"suspended":false'* ]]
 kill "$smoke_pid"
 wait "$smoke_pid" 2>/dev/null || true
 smoke_pid=''

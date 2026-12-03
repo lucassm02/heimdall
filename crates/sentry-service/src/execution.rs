@@ -20,7 +20,7 @@ use std::{
     collections::BTreeMap,
     path::PathBuf,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::time::{sleep, Duration};
 use uuid::Uuid;
@@ -161,11 +161,26 @@ impl Store {
     /// Claim and validate inside one short SQLite transaction. No PostgreSQL I/O occurs here.
     pub fn reserve_job(&self, worker_id: &str) -> Result<Option<ReservedJob>, StoreError> {
         let mut db = self.db.connect().map_err(internal)?;
+        let write_wait = Instant::now();
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(crate::metrics::sqlite_error)?;
+        crate::metrics::observe(
+            crate::metrics::Metric::SqliteWriteWait,
+            write_wait.elapsed(),
+        );
+        let suspended: bool = tx
+            .query_row(
+                "SELECT suspended FROM dispatch_control WHERE id=1",
+                [],
+                |row| row.get(0),
+            )
             .map_err(internal)?;
-        let candidate: Option<(String, String)> = tx.query_row("SELECT id,request_id FROM jobs WHERE state='ready' AND available_at<=CURRENT_TIMESTAMP ORDER BY available_at,id LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(internal)?;
-        let Some((job_id, request_id)) = candidate else {
+        if suspended {
+            return Ok(None);
+        }
+        let candidate: Option<(String, String, String, i64)> = tx.query_row("SELECT j.id,j.request_id,r.connection_id,CAST((julianday('now')-julianday(r.created_at))*86400000 AS INTEGER) FROM jobs j JOIN requests r ON r.id=j.request_id JOIN sessions s ON s.id=r.session_id WHERE j.state='ready' AND j.available_at<=CURRENT_TIMESTAMP AND NOT EXISTS(SELECT 1 FROM connection_breakers b WHERE b.connection_id=r.connection_id AND (b.open_until_epoch>CAST(strftime('%s','now') AS INTEGER) OR b.probe_inflight=1)) AND (SELECT count(*) FROM jobs active JOIN requests other ON other.id=active.request_id WHERE active.state='leased' AND other.connection_id=r.connection_id)<1 AND (SELECT count(*) FROM jobs active JOIN requests other ON other.id=active.request_id WHERE active.state='leased' AND other.session_id=r.session_id)<1 AND (SELECT count(*) FROM jobs active JOIN requests other ON other.id=active.request_id JOIN sessions owner ON owner.id=other.session_id WHERE active.state='leased' AND owner.agent_id=s.agent_id)<2 ORDER BY j.available_at,j.id LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(internal)?;
+        let Some((job_id, request_id, connection_id, queue_wait_ms)) = candidate else {
             return Ok(None);
         };
         if !snapshot_valid(&tx, &self.vault, &request_id)? {
@@ -289,8 +304,18 @@ impl Store {
             [&request_id],
         )
         .map_err(internal)?;
+        tx.execute("UPDATE connection_breakers SET probe_inflight=1 WHERE connection_id=?1 AND consecutive_failures>=3 AND open_until_epoch<=CAST(strftime('%s','now') AS INTEGER)",[&connection_id]).map_err(internal)?;
         audit(&tx, &request_id, "job_reserved", "reserved")?;
-        tx.commit().map_err(internal)?;
+        let commit_started = Instant::now();
+        tx.commit().map_err(crate::metrics::sqlite_error)?;
+        crate::metrics::observe(
+            crate::metrics::Metric::SqliteCommit,
+            commit_started.elapsed(),
+        );
+        crate::metrics::observe(
+            crate::metrics::Metric::QueueWait,
+            Duration::from_millis(queue_wait_ms.max(0) as u64),
+        );
         Ok(Some(ReservedJob {
             request_id,
             correlation_id: Uuid::parse_str(&correlation).map_err(internal)?,
@@ -306,22 +331,40 @@ impl Store {
 
     pub fn mark_dispatched(&self, id: &str, attempt: Uuid) -> Result<bool, StoreError> {
         let mut db = self.db.connect().map_err(internal)?;
+        let write_wait = Instant::now();
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(internal)?;
-        let changed = tx.execute("UPDATE attempts SET dispatched_at=CURRENT_TIMESTAMP WHERE id=?1 AND finished_at IS NULL AND dispatched_at IS NULL AND EXISTS(SELECT 1 FROM jobs WHERE attempt_id=?1 AND state='leased' AND request_id=?2)",params![attempt.to_string(),id]).map_err(internal)?;
+            .map_err(crate::metrics::sqlite_error)?;
+        crate::metrics::observe(
+            crate::metrics::Metric::SqliteWriteWait,
+            write_wait.elapsed(),
+        );
+        if !snapshot_valid(&tx, &self.vault, id)? {
+            return Ok(false);
+        }
+        let changed = tx.execute("UPDATE attempts SET dispatched_at=CURRENT_TIMESTAMP WHERE id=?1 AND finished_at IS NULL AND dispatched_at IS NULL AND EXISTS(SELECT 1 FROM jobs WHERE attempt_id=?1 AND state='leased' AND request_id=?2 AND cancel_requested_at IS NULL) AND EXISTS(SELECT 1 FROM dispatch_control WHERE id=1 AND suspended=0)",params![attempt.to_string(),id]).map_err(internal)?;
         if changed == 1 {
             audit(&tx, id, "job_dispatched", "dispatched")?;
         }
-        tx.commit().map_err(internal)?;
+        let commit_started = Instant::now();
+        tx.commit().map_err(crate::metrics::sqlite_error)?;
+        crate::metrics::observe(
+            crate::metrics::Metric::SqliteCommit,
+            commit_started.elapsed(),
+        );
         Ok(changed == 1)
     }
 
     pub fn renew_lease(&self, id: &str, attempt: Uuid) -> Result<bool, StoreError> {
         let mut db = self.db.connect().map_err(internal)?;
+        let write_wait = Instant::now();
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(internal)?;
+            .map_err(crate::metrics::sqlite_error)?;
+        crate::metrics::observe(
+            crate::metrics::Metric::SqliteWriteWait,
+            write_wait.elapsed(),
+        );
         let changed = tx.execute("UPDATE jobs SET lease_until=datetime('now','+30 seconds') WHERE request_id=?1 AND attempt_id=?2 AND state='leased' AND lease_until>CURRENT_TIMESTAMP",params![id,attempt.to_string()]).map_err(internal)?;
         if changed == 1 {
             tx.execute(
@@ -330,7 +373,12 @@ impl Store {
             )
             .map_err(internal)?;
         }
-        tx.commit().map_err(internal)?;
+        let commit_started = Instant::now();
+        tx.commit().map_err(crate::metrics::sqlite_error)?;
+        crate::metrics::observe(
+            crate::metrics::Metric::SqliteCommit,
+            commit_started.elapsed(),
+        );
         Ok(changed == 1)
     }
 
@@ -342,9 +390,14 @@ impl Store {
 
     pub fn cancel_request(&self, actor: &Principal, id: &str) -> Result<(), StoreError> {
         let mut db = self.db.connect().map_err(internal)?;
+        let write_wait = Instant::now();
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(internal)?;
+            .map_err(crate::metrics::sqlite_error)?;
+        crate::metrics::observe(
+            crate::metrics::Metric::SqliteWriteWait,
+            write_wait.elapsed(),
+        );
         let owner: Option<(String,String,String)> = tx.query_row("SELECT s.agent_id,r.connection_id,r.state FROM requests r JOIN sessions s ON s.id=r.session_id WHERE r.id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(internal)?;
         let Some((agent, connection, state)) = owner else {
             return Err(StoreError::NotFound);
@@ -376,7 +429,12 @@ impl Store {
             .map_err(internal)?;
             audit(&tx, id, "cancelled_confirmed", "not_dispatched")?;
         }
-        tx.commit().map_err(internal)?;
+        let commit_started = Instant::now();
+        tx.commit().map_err(crate::metrics::sqlite_error)?;
+        crate::metrics::observe(
+            crate::metrics::Metric::SqliteCommit,
+            commit_started.elapsed(),
+        );
         Ok(())
     }
 
@@ -393,9 +451,14 @@ impl Store {
             return Err(StoreError::Invalid);
         }
         let mut db = self.db.connect().map_err(internal)?;
+        let write_wait = Instant::now();
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(internal)?;
+            .map_err(crate::metrics::sqlite_error)?;
+        crate::metrics::observe(
+            crate::metrics::Metric::SqliteWriteWait,
+            write_wait.elapsed(),
+        );
         let current: Option<(String,String,String)> = tx.query_row(
             "SELECT rev.definition_json,p.rules_json,c.kind FROM jobs j JOIN requests r ON r.id=j.request_id JOIN connections c ON c.id=r.connection_id JOIN operation_revisions rev ON rev.operation_id=r.operation_id AND rev.revision=r.revision JOIN decisions d ON d.request_id=r.id JOIN policies p ON p.id=d.policy_id AND p.version=d.policy_version WHERE j.request_id=?1 AND j.attempt_id=?2 AND j.state='leased' AND j.lease_until>CURRENT_TIMESTAMP",
             params![id,attempt.to_string()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
@@ -437,6 +500,7 @@ impl Store {
         };
         let policy: crate::policy::PolicySet =
             serde_json::from_str(&policy_json).map_err(internal)?;
+        let inspect_started = Instant::now();
         if !policy.valid()
             || rows
                 .iter()
@@ -444,7 +508,16 @@ impl Store {
         {
             return Err(StoreError::Invalid);
         }
+        crate::metrics::observe(
+            crate::metrics::Metric::Inspection,
+            inspect_started.elapsed(),
+        );
+        let serialization_started = Instant::now();
         let payload = serde_json::to_vec(&rows).map_err(internal)?;
+        crate::metrics::observe(
+            crate::metrics::Metric::Serialization,
+            serialization_started.elapsed(),
+        );
         if payload.len() > MAX_BATCH_BYTES || rows.len() > limit {
             return Err(StoreError::Invalid);
         }
@@ -474,7 +547,12 @@ impl Store {
             ],
         )
         .map_err(internal)?;
-        tx.commit().map_err(internal)?;
+        let commit_started = Instant::now();
+        tx.commit().map_err(crate::metrics::sqlite_error)?;
+        crate::metrics::observe(
+            crate::metrics::Metric::SqliteCommit,
+            commit_started.elapsed(),
+        );
         Ok(true)
     }
 
@@ -486,9 +564,14 @@ impl Store {
         reported_rows: u64,
     ) -> Result<bool, StoreError> {
         let mut db = self.db.connect().map_err(internal)?;
+        let write_wait = Instant::now();
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(internal)?;
+            .map_err(crate::metrics::sqlite_error)?;
+        crate::metrics::observe(
+            crate::metrics::Metric::SqliteWriteWait,
+            write_wait.elapsed(),
+        );
         let current: Option<(String,String,String)> = tx.query_row("SELECT j.id,r.connection_id,c.kind FROM jobs j JOIN requests r ON r.id=j.request_id JOIN connections c ON c.id=r.connection_id WHERE j.request_id=?1 AND j.attempt_id=?2 AND j.state='leased' AND j.lease_until>CURRENT_TIMESTAMP",params![id,attempt.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(internal)?;
         let Some((job_id, connection_id, connector_kind)) = current else {
             return Ok(false);
@@ -639,8 +722,22 @@ impl Store {
             params![state, id],
         )
         .map_err(internal)?;
+        crate::control::record_breaker_outcome(
+            &tx,
+            &connection_id,
+            match outcome {
+                ReadOutcome::Completed => Some(true),
+                ReadOutcome::Failed | ReadOutcome::OutcomeUnknown => Some(false),
+                _ => None,
+            },
+        )?;
         audit_execution(&tx, attempt, kind, kind, byte_count)?;
-        tx.commit().map_err(internal)?;
+        let commit_started = Instant::now();
+        tx.commit().map_err(crate::metrics::sqlite_error)?;
+        crate::metrics::observe(
+            crate::metrics::Metric::SqliteCommit,
+            commit_started.elapsed(),
+        );
         Ok(true)
     }
 
@@ -660,6 +757,20 @@ impl Store {
             .map_err(internal)?;
         let changed = tx.execute("UPDATE jobs SET state='outcome_unknown',final_reason='worker_lost',lease_until=NULL WHERE request_id=?1 AND attempt_id=?2 AND state='leased' AND (?3=0 OR lease_until<=CURRENT_TIMESTAMP)",params![id,attempt.to_string(),expired_only as i64]).map_err(internal)?;
         if changed == 1 {
+            let (connection_id, dispatched, cancellation_requested): (String,bool,bool) = tx.query_row("SELECT r.connection_id,a.dispatched_at IS NOT NULL,j.cancel_requested_at IS NOT NULL FROM requests r JOIN jobs j ON j.request_id=r.id JOIN attempts a ON a.id=?2 WHERE r.id=?1",params![id,attempt.to_string()],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).map_err(internal)?;
+            if !dispatched && cancellation_requested {
+                tx.execute("UPDATE jobs SET state='cancelled',final_reason='cancelled_before_dispatch' WHERE request_id=?1 AND attempt_id=?2",params![id,attempt.to_string()]).map_err(internal)?;
+                tx.execute(
+                    "UPDATE requests SET state='cancelled_confirmed' WHERE id=?1",
+                    [id],
+                )
+                .map_err(internal)?;
+                tx.execute("UPDATE attempts SET finished_at=CURRENT_TIMESTAMP,outcome='cancelled_confirmed' WHERE id=?1",[attempt.to_string()]).map_err(internal)?;
+                crate::control::record_breaker_outcome(&tx, &connection_id, None)?;
+                audit(&tx, id, "cancelled_confirmed", "not_dispatched")?;
+                tx.commit().map_err(internal)?;
+                return Ok(true);
+            }
             let (last_batch, safe_rows, safe_bytes): (i64, i64, i64) = tx
                 .query_row(
                     "SELECT safe_batches,safe_rows,safe_bytes FROM attempts WHERE id=?1",
@@ -687,6 +798,11 @@ impl Store {
             )
             .map_err(internal)?;
             tx.execute("UPDATE attempts SET finished_at=CURRENT_TIMESTAMP,outcome='outcome_unknown' WHERE id=?1",[attempt.to_string()]).map_err(internal)?;
+            crate::control::record_breaker_outcome(
+                &tx,
+                &connection_id,
+                if dispatched { Some(false) } else { None },
+            )?;
             audit(&tx, id, "outcome_unknown", "worker_lost")?;
         }
         tx.commit().map_err(internal)?;

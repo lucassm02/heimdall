@@ -34,6 +34,12 @@ fn tool_error(error: StoreError) -> Value {
         StoreError::Forbidden => "forbidden",
         StoreError::NotFound => "not_found",
         StoreError::Conflict => "conflict",
+        StoreError::RepeatedOperation => {
+            "repeated_operation_poll_existing_or_retry_after_60_seconds"
+        }
+        StoreError::QueueBudgetExceeded => "queue_budget_exceeded_wait_for_existing_requests",
+        StoreError::DispatchSuspended => "dispatch_suspended_wait_for_administrator_resume",
+        StoreError::StorageBusy => "storage_busy_retry_later_no_dispatch_recorded",
         StoreError::Unavailable => "unavailable",
         StoreError::TooLarge => "too_large",
         StoreError::Internal => "internal",
