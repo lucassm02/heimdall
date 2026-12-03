@@ -386,9 +386,11 @@ mod tests {
     async fn cancellation_wait_ignores_sender_close() {
         let (sender, receiver) = watch::channel(false);
         drop(sender);
-        assert!(timeout(Duration::from_millis(10), wait_for_cancel(receiver))
-            .await
-            .is_err());
+        assert!(
+            timeout(Duration::from_millis(10), wait_for_cancel(receiver))
+                .await
+                .is_err()
+        );
 
         let (sender, receiver) = watch::channel(false);
         let waiting = tokio::spawn(wait_for_cancel(receiver));
