@@ -1,12 +1,13 @@
 use rusqlite::{Connection, OpenFlags};
 use std::{fs, io, path::PathBuf, time::Duration};
 
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_foundation.sql"),
     include_str!("../migrations/0002_identity_vault.sql"),
     include_str!("../migrations/0003_policy_audit.sql"),
     include_str!("../migrations/0004_worker_execution.sql"),
+    include_str!("../migrations/0005_result_inspection.sql"),
 ];
 
 #[derive(Debug, Clone)]
@@ -145,7 +146,7 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(count, 4);
+        assert_eq!(count, 5);
     }
 
     #[test]

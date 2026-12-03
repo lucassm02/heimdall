@@ -11,4 +11,4 @@ sentry-domain = { path = "../sentry-domain" }
 futures-util = "0.3"
 zeroize = "1"
 tokio.workspace = true
-tokio-postgres = "0.7"
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }

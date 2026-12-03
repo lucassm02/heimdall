@@ -10,7 +10,7 @@ use zeroize::{Zeroize, Zeroizing};
 async fn main() -> io::Result<()> {
     let mut lines = BufReader::new(io::stdin()).lines();
     let mut stdout = io::stdout();
-    let (events_tx, mut events_rx) = mpsc::channel::<WorkerEvent>(8);
+    let (events_tx, mut events_rx) = mpsc::channel::<WorkerEvent>(2);
     let mut active: Option<(uuid::Uuid, watch::Sender<bool>)> = None;
     loop {
         tokio::select! {
@@ -67,22 +67,32 @@ async fn main() -> io::Result<()> {
                     ok,
                 })
             }
-            Ok(WorkerCommand::ExecuteRead { contract_version, correlation_id, attempt_id, host, port, database, username, password, template, parameters, deadline_epoch }) => {
+            Ok(WorkerCommand::ExecuteRead { contract_version, correlation_id, attempt_id, host, port, database, username, password, template, parameters, deadline_epoch, result_policy }) => {
                 if contract_version != CONTRACT_VERSION || active.is_some() {
                     Some(WorkerEvent::Rejected { contract_version: CONTRACT_VERSION, correlation_id, code: ErrorCode::InvalidRequest })
                 } else {
                     let (cancel_tx, cancel_rx) = watch::channel(false);
                     active = Some((attempt_id, cancel_tx));
                     let tx = events_tx.clone();
-                    let job = ReadJob { host, port, database, username, password: Zeroizing::new(password), template, parameters, deadline_epoch };
+                    let finish_tx = events_tx.clone();
+                    let job = ReadJob { host, port, database, username, password: Zeroizing::new(password), template, parameters, result_policy, deadline_epoch };
                     tokio::spawn(async move {
                         let _ = tx.send(WorkerEvent::ReadStarted { contract_version: CONTRACT_VERSION, correlation_id, attempt_id }).await;
-                        let (outcome, rows) = match PostgresConnector.execute_read(job, cancel_rx).await {
-                            Ok(rows) => (ReadOutcome::Completed, rows),
-                            Err(ReadOutcome::CancelledConfirmed) => (ReadOutcome::CancelledConfirmed, Vec::new()),
-                            Err(_) => (ReadOutcome::Failed, Vec::new()),
+                        let (batch_tx, mut batch_rx) = mpsc::channel::<Vec<serde_json::Value>>(1);
+                        let forward = tokio::spawn(async move {
+                            let mut sequence = 0u32;
+                            while let Some(rows) = batch_rx.recv().await {
+                                sequence += 1;
+                                if tx.send(WorkerEvent::ReadBatch { contract_version: CONTRACT_VERSION, correlation_id, attempt_id, sequence, rows }).await.is_err() { break; }
+                            }
+                        });
+                        let (outcome,row_count) = match PostgresConnector.execute_read(job, cancel_rx, batch_tx).await {
+                            Ok(count) => (ReadOutcome::Completed, count as u64),
+                            Err(ReadOutcome::CancelledConfirmed) => (ReadOutcome::CancelledConfirmed, 0),
+                            Err(_) => (ReadOutcome::Failed, 0),
                         };
-                        let _ = tx.send(WorkerEvent::ReadFinished { contract_version: CONTRACT_VERSION, correlation_id, attempt_id, outcome, rows }).await;
+                        let _ = forward.await;
+                        let _ = finish_tx.send(WorkerEvent::ReadFinished { contract_version: CONTRACT_VERSION, correlation_id, attempt_id, outcome, row_count }).await;
                     });
                     None
                 }

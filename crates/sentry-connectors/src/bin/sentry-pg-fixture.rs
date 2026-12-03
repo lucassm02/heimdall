@@ -20,12 +20,28 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 CREATE TABLE IF NOT EXISTS sentry_test_orders(id bigint PRIMARY KEY, status text NOT NULL, customer_id bigint NOT NULL); \
                 TRUNCATE sentry_test_orders; \
                 INSERT INTO sentry_test_orders VALUES (1,'open',7),(2,'closed',8); \
+                CREATE TABLE IF NOT EXISTS sentry_sensitive_rows(id bigint PRIMARY KEY, public_name text, secret text, payload jsonb, huge_text text); \
+                TRUNCATE sentry_sensitive_rows; \
+                INSERT INTO sentry_sensitive_rows VALUES (1,'visible','SENTINEL_TOP', '{\"safe\":\"allowed\",\"secret\":\"SENTINEL_NESTED\",\"unexpected\":\"SENTINEL_UNEXPECTED\"}', repeat('SENTINEL_LARGE', 6000)); \
+                CREATE TABLE IF NOT EXISTS sentry_bulk_rows(id bigint PRIMARY KEY, status text NOT NULL); \
+                TRUNCATE sentry_bulk_rows; \
                 CREATE OR REPLACE FUNCTION sentry_slow_id(value bigint) RETURNS bigint LANGUAGE plpgsql AS $$ \
                     BEGIN PERFORM pg_sleep(15); RETURN value; END $$; \
                 CREATE OR REPLACE VIEW sentry_slow_orders AS SELECT sentry_slow_id(id) AS id,status,customer_id FROM sentry_test_orders; \
+                CREATE OR REPLACE FUNCTION sentry_error_secret() RETURNS text LANGUAGE plpgsql AS $$ \
+                    BEGIN RAISE EXCEPTION 'SENTINEL_ERROR'; END $$; \
+                CREATE OR REPLACE VIEW sentry_error_rows AS SELECT sentry_error_secret() AS secret; \
                 GRANT USAGE ON SCHEMA public TO sentry_reader; \
-                GRANT SELECT ON sentry_test_orders,sentry_slow_orders TO sentry_reader; \
-                GRANT EXECUTE ON FUNCTION sentry_slow_id(bigint) TO sentry_reader;") .await?;
+                GRANT SELECT ON sentry_test_orders,sentry_slow_orders,sentry_sensitive_rows,sentry_bulk_rows,sentry_error_rows TO sentry_reader; \
+                GRANT EXECUTE ON FUNCTION sentry_slow_id(bigint),sentry_error_secret() TO sentry_reader;") .await?;
+            let bulk_rows: i64 = std::env::var("SENTRY_TEST_BULK_ROWS")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(10_000);
+            if !(1..=10_000_000).contains(&bulk_rows) {
+                return Err("invalid SENTRY_TEST_BULK_ROWS".into());
+            }
+            client.execute("INSERT INTO sentry_bulk_rows SELECT value,'ok' FROM generate_series(1::bigint,$1) AS value", &[&bulk_rows]).await?;
             let mut reader: tokio_postgres::Config = url.parse()?;
             reader.user("sentry_reader").password("sentry_reader_test");
             let (reader, reader_connection) = reader.connect(NoTls).await?;

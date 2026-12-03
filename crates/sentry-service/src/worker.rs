@@ -1,8 +1,9 @@
 use sentry_domain::{WorkerCommand, WorkerEvent, CONTRACT_VERSION};
 use std::{io, path::Path};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
+    sync::mpsc,
     time::{timeout, Duration},
 };
 use uuid::Uuid;
@@ -15,12 +16,26 @@ use std::sync::Arc;
 pub struct WorkerProcess {
     child: Child,
     _stdin: ChildStdin,
-    _stdout: BufReader<ChildStdout>,
+    _stdout: Option<BufReader<ChildStdout>>,
 }
 
 /// One isolated worker process owns one PostgreSQL connection at a time.
 pub async fn run_read(binary: &Path, store: Arc<Store>, job: ReservedJob) -> io::Result<()> {
     let mut worker = WorkerProcess::start(binary).await?;
+    let mut stdout = worker
+        ._stdout
+        .take()
+        .ok_or_else(|| io::Error::other("worker stdout unavailable"))?;
+    let (line_tx, mut line_rx) = mpsc::channel::<io::Result<String>>(2);
+    tokio::spawn(async move {
+        loop {
+            let line = read_limited_line(&mut stdout).await;
+            let done = line.as_ref().map_or(true, String::is_empty);
+            if line_tx.send(line).await.is_err() || done {
+                break;
+            }
+        }
+    });
     let mut command = WorkerCommand::ExecuteRead {
         contract_version: CONTRACT_VERSION,
         correlation_id: job.correlation_id,
@@ -32,6 +47,7 @@ pub async fn run_read(binary: &Path, store: Arc<Store>, job: ReservedJob) -> io:
         password: job.password.to_string(),
         template: serde_json::to_value(job.template).map_err(io::Error::other)?,
         parameters: job.parameters,
+        result_policy: job.result_policy,
         deadline_epoch: job.deadline_epoch,
     };
     let wire = Zeroizing::new(serde_json::to_vec(&command).map_err(io::Error::other)?);
@@ -45,10 +61,10 @@ pub async fn run_read(binary: &Path, store: Arc<Store>, job: ReservedJob) -> io:
     let mut ticks = 0_u32;
     let mut cancel_sent = false;
     loop {
-        let mut line = String::new();
         tokio::select! {
-            read = worker._stdout.read_line(&mut line) => {
-                if read? == 0 { return Err(io::Error::other("worker closed before outcome")); }
+            read = line_rx.recv() => {
+                let line = read.ok_or_else(|| io::Error::other("worker output closed"))??;
+                if line.is_empty() { return Err(io::Error::other("worker closed before outcome")); }
                 let event: WorkerEvent = serde_json::from_str(&line).map_err(io::Error::other)?;
                 match event {
                     WorkerEvent::ReadStarted { contract_version, correlation_id, attempt_id }
@@ -57,9 +73,15 @@ pub async fn run_read(binary: &Path, store: Arc<Store>, job: ReservedJob) -> io:
                             return Err(io::Error::other("attempt no longer active"));
                         }
                     }
-                    WorkerEvent::ReadFinished { contract_version, correlation_id, attempt_id, outcome, rows }
+                    WorkerEvent::ReadBatch { contract_version, correlation_id, attempt_id, sequence, rows }
                         if contract_version == CONTRACT_VERSION && correlation_id == job.correlation_id && attempt_id == job.attempt_id => {
-                        if !store.finish_attempt(&job.request_id,job.attempt_id,outcome,rows).map_err(io::Error::other)? {
+                        if !store.append_safe_batch(&job.request_id, job.attempt_id, sequence, rows).map_err(io::Error::other)? {
+                            return Err(io::Error::other("attempt batch rejected"));
+                        }
+                    }
+                    WorkerEvent::ReadFinished { contract_version, correlation_id, attempt_id, outcome, row_count }
+                        if contract_version == CONTRACT_VERSION && correlation_id == job.correlation_id && attempt_id == job.attempt_id => {
+                        if !store.finish_attempt(&job.request_id,job.attempt_id,outcome,row_count).map_err(io::Error::other)? {
                             return Err(io::Error::other("attempt completion rejected"));
                         }
                         return Ok(());
@@ -110,8 +132,7 @@ impl WorkerProcess {
         stdin.write_all(&ping).await?;
         stdin.write_all(b"\n").await?;
         stdin.flush().await?;
-        let mut line = String::new();
-        timeout(Duration::from_secs(5), stdout.read_line(&mut line))
+        let line = timeout(Duration::from_secs(5), read_limited_line(&mut stdout))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "worker handshake timed out"))??;
         match serde_json::from_str::<WorkerEvent>(&line) {
@@ -124,7 +145,7 @@ impl WorkerProcess {
         Ok(Self {
             child,
             _stdin: stdin,
-            _stdout: stdout,
+            _stdout: Some(stdout),
         })
     }
 
@@ -154,10 +175,16 @@ impl WorkerProcess {
         self._stdin.write_all(&wire).await?;
         self._stdin.write_all(b"\n").await?;
         self._stdin.flush().await?;
-        let mut line = String::new();
-        timeout(Duration::from_secs(15), self._stdout.read_line(&mut line))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "worker test timed out"))??;
+        let line = timeout(
+            Duration::from_secs(15),
+            read_limited_line(
+                self._stdout
+                    .as_mut()
+                    .ok_or_else(|| io::Error::other("worker stdout unavailable"))?,
+            ),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "worker test timed out"))??;
         match serde_json::from_str::<WorkerEvent>(&line) {
             Ok(WorkerEvent::ConnectionTested {
                 contract_version,
@@ -167,4 +194,29 @@ impl WorkerProcess {
             _ => Err(io::Error::other("worker test response invalid")),
         }
     }
+}
+
+async fn read_limited_line(reader: &mut (impl AsyncBufRead + Unpin)) -> io::Result<String> {
+    const MAX_WIRE_LINE: usize = 128 * 1024;
+    let mut line = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            break;
+        }
+        let take = available
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(available.len(), |index| index + 1);
+        if line.len() + take > MAX_WIRE_LINE {
+            return Err(io::Error::other("worker frame too large"));
+        }
+        let done = available[take - 1] == b'\n';
+        line.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if done {
+            break;
+        }
+    }
+    String::from_utf8(line).map_err(io::Error::other)
 }

@@ -7,7 +7,10 @@ use sentry_domain::{IdentityKind, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,6 +35,8 @@ pub struct ParameterSpec {
 pub struct ReadTemplate {
     pub table: String,
     pub columns: Vec<String>,
+    #[serde(default)]
+    pub aliases: BTreeMap<String, String>,
     pub parameters: Vec<ParameterSpec>,
     pub limit: u32,
 }
@@ -42,12 +47,23 @@ impl ReadTemplate {
             && !self.columns.is_empty()
             && self.columns.len() <= 20
             && self.columns.iter().all(|value| valid_identifier(value))
+            && self
+                .aliases
+                .iter()
+                .all(|(source, alias)| self.columns.contains(source) && valid_identifier(alias))
+            && self
+                .columns
+                .iter()
+                .map(|source| self.aliases.get(source).unwrap_or(source))
+                .collect::<BTreeSet<_>>()
+                .len()
+                == self.columns.len()
             && self.columns.iter().enumerate().all(|(index, column)| {
                 self.columns[..index]
                     .iter()
                     .all(|earlier| earlier != column)
             })
-            && (1..=1000).contains(&self.limit)
+            && (1..=10_000_000).contains(&self.limit)
             && self.parameters.len() <= 16
             && self.parameters.iter().all(|param| {
                 valid_identifier(&param.name)
@@ -771,6 +787,7 @@ mod tests {
         ReadTemplate {
             table: "orders".into(),
             columns: vec!["id".into(), "status".into()],
+            aliases: BTreeMap::new(),
             parameters: vec![ParameterSpec {
                 name: "customer_id".into(),
                 column: "customer_id".into(),
@@ -873,6 +890,7 @@ mod tests {
                         conditions: vec![],
                         valid_until_epoch: None,
                     }],
+                    result: Default::default(),
                 },
             )
             .unwrap();

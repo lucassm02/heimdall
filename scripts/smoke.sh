@@ -125,7 +125,7 @@ if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   read_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$read_operation")
   wait_state() {
     local id=$1 desired=$2 body
-    for _ in {1..100}; do
+    for ((i=0; i<${SENTRY_TEST_WAIT_LOOPS:-100}; i++)); do
       body=$(curl --fail --silent -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/requests/$id)
       if [[ "$body" == *"\"state\":\"$desired\""* ]]; then return 0; fi
       sleep 0.1
@@ -161,9 +161,88 @@ if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   auto_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$auto_request")
   wait_state "$auto_id" completed
 
+  sensitive_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Inspected row","template":{"table":"sentry_sensitive_rows","columns":["id","public_name","secret","payload"],"aliases":{"public_name":"display_name"},"parameters":[],"limit":10}}' http://127.0.0.1:18080/v1/connections/$reader_id/operations)
+  sensitive_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$sensitive_operation")
+  huge_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Oversized cell","template":{"table":"sentry_sensitive_rows","columns":["huge_text"],"parameters":[],"limit":10}}' http://127.0.0.1:18080/v1/connections/$reader_id/operations)
+  huge_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$huge_operation")
+  error_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Synthetic database error","template":{"table":"sentry_error_rows","columns":["secret"],"parameters":[],"limit":10}}' http://127.0.0.1:18080/v1/connections/$reader_id/operations)
+  error_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$error_operation")
+  bulk_rows=${SENTRY_TEST_BULK_ROWS:-10000}
+  bulk_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"name\":\"Bulk stream\",\"template\":{\"table\":\"sentry_bulk_rows\",\"columns\":[\"id\",\"status\"],\"parameters\":[],\"limit\":$bulk_rows}}" http://127.0.0.1:18080/v1/connections/$reader_id/operations)
+  bulk_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$bulk_operation")
+  [[ -n "$sensitive_id" && -n "$huge_id" && -n "$bulk_id" && -n "$error_id" ]]
+  inspection_policy="{\"rules\":[{\"operation_id\":\"$read_id\",\"revision\":1,\"class\":\"preapproved\"},{\"operation_id\":\"$sensitive_id\",\"revision\":1,\"class\":\"preapproved\"},{\"operation_id\":\"$huge_id\",\"revision\":1,\"class\":\"preapproved\"},{\"operation_id\":\"$bulk_id\",\"revision\":1,\"class\":\"preapproved\"},{\"operation_id\":\"$error_id\",\"revision\":1,\"class\":\"preapproved\"}],\"result\":{\"fields\":[{\"path\":[\"id\"],\"action\":\"allow\"},{\"path\":[\"status\"],\"action\":\"allow\"},{\"path\":[\"public_name\"],\"action\":\"allow\"},{\"path\":[\"secret\"],\"action\":\"mask\"},{\"path\":[\"payload\",\"safe\"],\"action\":\"allow\"},{\"path\":[\"payload\",\"secret\"],\"action\":\"remove\"},{\"path\":[\"huge_text\"],\"action\":\"allow\"}]}}"
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "$inspection_policy" http://127.0.0.1:18080/v1/connections/$reader_id/policy >/dev/null
+  inspected_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$reader_id\",\"operation_id\":\"$sensitive_id\",\"revision\":1,\"parameters\":{},\"purpose\":\"inspection\",\"idempotency_key\":\"spec04-inspected\",\"deadline_epoch\":$deadline_epoch}"
+  inspected_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$inspected_body" http://127.0.0.1:18080/v1/requests)
+  inspected_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$inspected_request")
+  wait_state "$inspected_request_id" completed
+  inspected_rows=$(curl --fail --silent -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/results/$inspected_request_id/rows)
+  [[ "$inspected_rows" == *'"display_name":"visible"'* && "$inspected_rows" == *'"secret":"***"'* && "$inspected_rows" == *'"safe":"allowed"'* ]]
+  [[ "$inspected_rows" != *SENTINEL* && "$inspected_rows" != *unexpected* && "$inspected_rows" != *public_name* ]]
+  inspected_metadata=$(curl --fail --silent -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/results/$inspected_request_id)
+  inspected_events=$(curl --fail --silent -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/requests/$inspected_request_id/events)
+  [[ "$inspected_metadata" != *SENTINEL* && "$inspected_events" != *SENTINEL* ]]
+  if grep -q 'SENTINEL_TOP\|SENTINEL_NESTED\|SENTINEL_UNEXPECTED' "$SENTRY_DATA_DIR/sentry.db" "$smoke_dir/service.log"; then
+    echo 'inspected sentinel leaked into persistence or logs' >&2
+    exit 1
+  fi
+  huge_body=${inspected_body/$sensitive_id/$huge_id}
+  huge_body=${huge_body/spec04-inspected/spec04-oversized}
+  huge_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$huge_body" http://127.0.0.1:18080/v1/requests)
+  huge_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$huge_request")
+  wait_state "$huge_request_id" failed
+  huge_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/results/$huge_request_id/rows)
+  [[ "$huge_status" == 404 ]]
+  error_body=${inspected_body/$sensitive_id/$error_id}
+  error_body=${error_body/spec04-inspected/spec04-error}
+  error_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$error_body" http://127.0.0.1:18080/v1/requests)
+  error_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$error_request")
+  wait_state "$error_request_id" failed
+  error_events=$(curl --fail --silent -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/requests/$error_request_id/events)
+  [[ "$error_events" != *SENTINEL_ERROR* ]]
+  if grep -q 'SENTINEL_ERROR' "$smoke_dir/service.log" "$SENTRY_DATA_DIR/sentry.db"; then
+    echo 'database error text leaked into logs or persistence' >&2
+    exit 1
+  fi
+  bulk_body=${inspected_body/$sensitive_id/$bulk_id}
+  bulk_body=${bulk_body/spec04-inspected/spec04-bulk}
+  (
+    while kill -0 "$smoke_pid" 2>/dev/null; do
+      service_rss=$(awk '/VmRSS:/ {print $2}' "/proc/$smoke_pid/status" 2>/dev/null || true)
+      worker_rss=0
+      for worker_to_sample in $(pgrep -P "$smoke_pid" -f sentry-worker || true); do
+        candidate_rss=$(awk '/VmRSS:/ {print $2}' "/proc/$worker_to_sample/status" 2>/dev/null || true)
+        if [[ "${candidate_rss:-0}" -gt "$worker_rss" ]]; then worker_rss=$candidate_rss; fi
+      done
+      printf '%s %s\n' "${service_rss:-0}" "${worker_rss:-0}"
+      sleep 0.02
+    done
+  ) >"$smoke_dir/rss.samples" &
+  rss_sampler_pid=$!
+  bulk_start_ns=$(date +%s%N)
+  bulk_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$bulk_body" http://127.0.0.1:18080/v1/requests)
+  bulk_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$bulk_request")
+  wait_state "$bulk_request_id" completed
+  bulk_end_ns=$(date +%s%N)
+  bulk_rows_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/results/$bulk_request_id/rows)
+  [[ "$bulk_rows_status" == 413 ]]
+  curl --fail --silent -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/results/$bulk_request_id/stream >"$smoke_dir/bulk.ndjson"
+  grep -q "\"complete\":true,\"row_count\":$bulk_rows" "$smoke_dir/bulk.ndjson"
+  [[ $(grep -c '"sequence":' "$smoke_dir/bulk.ndjson") -gt 1 ]]
+  curl --silent --limit-rate 1k --max-time 1 -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/results/$bulk_request_id/stream >/dev/null || true
+  kill "$rss_sampler_pid" 2>/dev/null || true
+  wait "$rss_sampler_pid" 2>/dev/null || true
+  read -r max_service_rss max_worker_rss < <(awk '{if($1>s)s=$1;if($2>w)w=$2} END {print s+0,w+0}' "$smoke_dir/rss.samples")
+  echo "inspection benchmark: rows=$bulk_rows execution_ms=$(( (bulk_end_ns-bulk_start_ns)/1000000 )) peak_service_rss_kib=$max_service_rss peak_worker_rss_kib=$max_worker_rss"
+  [[ "$max_service_rss" -lt 262144 && "$max_worker_rss" -lt 262144 ]]
+  curl --fail --silent http://127.0.0.1:18080/health/ready | grep -q '"status":"ready"'
+
   slow_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Slow test read","template":{"table":"sentry_slow_orders","columns":["id","status"],"parameters":[],"limit":10}}' http://127.0.0.1:18080/v1/connections/$reader_id/operations)
   slow_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$slow_operation")
   curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$read_id\",\"revision\":1,\"class\":\"preapproved\"},{\"operation_id\":\"$slow_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$reader_id/policy >/dev/null
+  revoked_result_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/results/$bulk_request_id/stream)
+  [[ "$revoked_result_status" == 404 ]]
   slow_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$reader_id\",\"operation_id\":\"$slow_id\",\"revision\":1,\"parameters\":{},\"purpose\":\"smoke\",\"idempotency_key\":\"spec03-cancel\",\"deadline_epoch\":$deadline_epoch}"
   slow_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$slow_body" http://127.0.0.1:18080/v1/requests)
   cancel_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$slow_request")

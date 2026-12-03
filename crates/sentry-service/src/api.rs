@@ -2,14 +2,17 @@ use crate::{
     operations::{OperationRecord, PolicyRecord, ReadTemplate, RequestRecord, SubmitInput},
     policy::PolicySet,
     store::{
-        ConnectionRecord, HistoryRecord, IdentityRecord, PgEndpoint, Principal, ResultMetadata,
-        Store, StoreError,
+        ConnectionRecord, HistoryRecord, IdentityRecord, PgEndpoint, Principal, Store, StoreError,
     },
     AppState,
 };
 use axum::{
+    body::{Body, Bytes},
     extract::{rejection::JsonRejection, Path, State},
-    http::{header::AUTHORIZATION, HeaderMap, StatusCode},
+    http::{
+        header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE},
+        HeaderMap, StatusCode,
+    },
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
@@ -20,6 +23,7 @@ use axum::{
 use futures_util::stream;
 use sentry_domain::{ErrorCode, ErrorResponse, IdentityKind, Role, CONTRACT_VERSION};
 use serde::{Deserialize, Serialize};
+use std::convert::Infallible;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -41,6 +45,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/connections/{id}/history", get(connection_history))
         .route("/v1/results/{id}", get(get_result_metadata))
         .route("/v1/results/{id}/rows", get(get_result_rows))
+        .route("/v1/results/{id}/stream", get(stream_result_rows))
         .route("/v1/connections/{id}/operations", post(create_operation))
         .route("/v1/operations/{id}/revisions", post(revise_operation))
         .route("/v1/connections/{id}/policy", post(set_policy))
@@ -103,6 +108,10 @@ impl From<StoreError> for ApiError {
             StoreError::Unavailable => Self {
                 status: StatusCode::SERVICE_UNAVAILABLE,
                 code: ErrorCode::Unavailable,
+            },
+            StoreError::TooLarge => Self {
+                status: StatusCode::PAYLOAD_TOO_LARGE,
+                code: ErrorCode::InvalidRequest,
             },
             StoreError::Internal => Self::internal(),
         }
@@ -400,20 +409,96 @@ async fn get_result_metadata(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<Json<ResultMetadata>, ApiError> {
+) -> Result<impl IntoResponse, ApiError> {
     let actor = principal(&state, &headers).await?;
     let result = run(state.store, move |store| store.result_metadata(&actor, &id)).await?;
-    Ok(Json(result))
+    Ok(([(CACHE_CONTROL, "no-store")], Json(result)))
 }
 
 async fn get_result_rows(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<Json<crate::execution::ResultData>, ApiError> {
+) -> Result<impl IntoResponse, ApiError> {
     let actor = principal(&state, &headers).await?;
     let result = run(state.store, move |store| store.result_data(&actor, &id)).await?;
-    Ok(Json(result))
+    Ok(([(CACHE_CONTROL, "no-store")], Json(result)))
+}
+
+async fn stream_result_rows(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let actor = principal(&state, &headers).await?;
+    let info_actor = actor.clone();
+    let info_id = id.clone();
+    let info = run(state.store.clone(), move |store| {
+        store.result_stream_info(&info_actor, &info_id)
+    })
+    .await?;
+    let output = stream::unfold(
+        (state.store, actor, id, 1_i64, 0_i64, info),
+        |(store, actor, id, next, emitted, info)| async move {
+            if next == 0 {
+                return None;
+            }
+            if next > info.batch_count {
+                let check_store = store.clone();
+                let check_actor = actor.clone();
+                let check_id = id.clone();
+                let authorized = matches!(
+                    tokio::task::spawn_blocking(
+                        move || check_store.result_stream_info(&check_actor, &check_id)
+                    )
+                    .await,
+                    Ok(Ok(_))
+                );
+                let end = serde_json::json!({"complete":authorized && emitted == info.row_count,"row_count":emitted});
+                let frame = Bytes::from(format!("{end}\n"));
+                return Some((
+                    Ok::<_, Infallible>(frame),
+                    (store, actor, id, 0, emitted, info),
+                ));
+            }
+            let query_store = store.clone();
+            let query_actor = actor.clone();
+            let query_id = id.clone();
+            match tokio::task::spawn_blocking(move || {
+                query_store.result_batch(&query_actor, &query_id, next)
+            })
+            .await
+            {
+                Ok(Ok(batch)) => {
+                    let count = batch.rows.len() as i64;
+                    match serde_json::to_vec(&batch) {
+                        Ok(mut frame) => {
+                            frame.push(b'\n');
+                            Some((
+                                Ok(Bytes::from(frame)),
+                                (store, actor, id, next + 1, emitted + count, info),
+                            ))
+                        }
+                        Err(_) => Some((
+                            Ok(Bytes::from_static(b"{\"complete\":false}\n")),
+                            (store, actor, id, 0, emitted, info),
+                        )),
+                    }
+                }
+                _ => Some((
+                    Ok(Bytes::from_static(b"{\"complete\":false}\n")),
+                    (store, actor, id, 0, emitted, info),
+                )),
+            }
+        },
+    );
+    Ok((
+        [
+            (CONTENT_TYPE, "application/x-ndjson"),
+            (CACHE_CONTROL, "no-store"),
+        ],
+        Body::from_stream(output),
+    ))
 }
 
 async fn get_request_events(

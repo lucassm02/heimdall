@@ -3,6 +3,7 @@ use crate::{
     store::{PgEndpoint, Principal, Store, StoreError},
 };
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use sentry_domain::inspector::{ResultPolicy, MAX_BATCH_BYTES, MAX_RESULT_BYTES};
 use sentry_domain::{ReadOutcome, Role};
 use serde::Serialize;
 use serde_json::Value;
@@ -32,6 +33,7 @@ pub struct ReservedJob {
     pub endpoint: PgEndpoint,
     pub password: Zeroizing<String>,
     pub template: ReadTemplate,
+    pub result_policy: ResultPolicy,
     pub parameters: Value,
     pub deadline_epoch: i64,
 }
@@ -41,6 +43,17 @@ pub struct ResultData {
     pub id: String,
     pub rows: Vec<Value>,
     pub row_count: usize,
+}
+
+#[derive(Serialize)]
+pub struct ResultBatch {
+    pub sequence: i64,
+    pub rows: Vec<Value>,
+}
+
+pub struct ResultStreamInfo {
+    pub batch_count: i64,
+    pub row_count: i64,
 }
 
 #[derive(Serialize)]
@@ -74,6 +87,19 @@ fn audit_execution(
 }
 
 impl Store {
+    pub(crate) fn result_access(
+        &self,
+        actor: &Principal,
+        id: &str,
+    ) -> Result<crate::operations::RequestRecord, StoreError> {
+        let request = self.request(actor, id)?;
+        let db = self.db.connect().map_err(internal)?;
+        let current: i64 = db.query_row("SELECT count(*) FROM decisions d JOIN policies p ON p.id=d.policy_id AND p.version=d.policy_version WHERE d.request_id=?1 AND d.policy_version=(SELECT max(version) FROM policies WHERE id=d.policy_id)",[id],|r|r.get(0)).map_err(internal)?;
+        if current != 1 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(request)
+    }
     /// Claim and validate inside one short SQLite transaction. No PostgreSQL I/O occurs here.
     pub fn reserve_job(&self, worker_id: &str) -> Result<Option<ReservedJob>, StoreError> {
         let mut db = self.db.connect().map_err(internal)?;
@@ -95,8 +121,8 @@ impl Store {
             tx.commit().map_err(internal)?;
             return Ok(None);
         }
-        let (correlation, endpoint_json, secret_id, encrypted_secret, key_version, definition, encrypted_payload, deadline): (String,String,String,Vec<u8>,i64,String,Vec<u8>,i64) = tx.query_row(
-            "SELECT r.correlation_id,c.endpoint,s.id,s.encrypted_value,s.key_version,rev.definition_json,r.protected_payload,r.deadline_epoch FROM requests r JOIN connections c ON c.id=r.connection_id JOIN secret_refs s ON s.id=c.secret_ref_id AND s.revoked_at IS NULL JOIN operation_revisions rev ON rev.operation_id=r.operation_id AND rev.revision=r.revision WHERE r.id=?1",[&request_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?))).map_err(internal)?;
+        let (correlation, endpoint_json, secret_id, encrypted_secret, key_version, definition, encrypted_payload, deadline, policy_json): (String,String,String,Vec<u8>,i64,String,Vec<u8>,i64,String) = tx.query_row(
+            "SELECT r.correlation_id,c.endpoint,s.id,s.encrypted_value,s.key_version,rev.definition_json,r.protected_payload,r.deadline_epoch,p.rules_json FROM requests r JOIN connections c ON c.id=r.connection_id JOIN secret_refs s ON s.id=c.secret_ref_id AND s.revoked_at IS NULL JOIN operation_revisions rev ON rev.operation_id=r.operation_id AND rev.revision=r.revision JOIN decisions d ON d.request_id=r.id JOIN policies p ON p.id=d.policy_id AND p.version=d.policy_version WHERE r.id=?1",[&request_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?))).map_err(internal)?;
         if key_version != crate::vault::KEY_VERSION {
             return Err(StoreError::Unavailable);
         }
@@ -129,6 +155,11 @@ impl Store {
             .map_err(|_| StoreError::Unavailable)?;
         let parameters = serde_json::from_slice(&parameters).map_err(internal)?;
         let template = serde_json::from_str(&definition).map_err(internal)?;
+        let policy: crate::policy::PolicySet =
+            serde_json::from_str(&policy_json).map_err(internal)?;
+        if !policy.valid() {
+            return Err(StoreError::Unavailable);
+        }
         let attempt_id = Uuid::new_v4();
         let until = epoch() + 30;
         let changed = tx.execute("UPDATE jobs SET state='leased',attempt_id=?1,lease_until=datetime('now','+30 seconds') WHERE id=?2 AND state='ready'",params![attempt_id.to_string(),job_id]).map_err(internal)?;
@@ -154,6 +185,7 @@ impl Store {
             endpoint,
             password,
             template,
+            result_policy: policy.result,
             parameters,
             deadline_epoch: deadline,
         }))
@@ -235,12 +267,81 @@ impl Store {
         Ok(())
     }
 
+    /// Persist only inspected rows. Each transaction is short, so a slow SQLite writer
+    /// naturally backs up the worker pipe and then the PostgreSQL row stream.
+    pub fn append_safe_batch(
+        &self,
+        id: &str,
+        attempt: Uuid,
+        sequence: u32,
+        rows: Vec<Value>,
+    ) -> Result<bool, StoreError> {
+        if rows.is_empty() || sequence == 0 {
+            return Err(StoreError::Invalid);
+        }
+        let mut db = self.db.connect().map_err(internal)?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(internal)?;
+        let current: Option<(String,String,String)> = tx.query_row(
+            "SELECT rev.definition_json,p.rules_json,j.id FROM jobs j JOIN requests r ON r.id=j.request_id JOIN operation_revisions rev ON rev.operation_id=r.operation_id AND rev.revision=r.revision JOIN decisions d ON d.request_id=r.id JOIN policies p ON p.id=d.policy_id AND p.version=d.policy_version WHERE j.request_id=?1 AND j.attempt_id=?2 AND j.state='leased' AND j.lease_until>CURRENT_TIMESTAMP",
+            params![id,attempt.to_string()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+        ).optional().map_err(internal)?;
+        let Some((definition, policy_json, _job_id)) = current else {
+            return Ok(false);
+        };
+        let template: ReadTemplate = serde_json::from_str(&definition).map_err(internal)?;
+        let policy: crate::policy::PolicySet =
+            serde_json::from_str(&policy_json).map_err(internal)?;
+        if !policy.valid()
+            || rows.iter().any(|row| {
+                !policy
+                    .result
+                    .validate_safe(row, &template.columns, &template.aliases)
+            })
+        {
+            return Err(StoreError::Invalid);
+        }
+        let payload = serde_json::to_vec(&rows).map_err(internal)?;
+        if payload.len() > MAX_BATCH_BYTES || rows.len() > template.limit as usize {
+            return Err(StoreError::Invalid);
+        }
+        let (last, count, bytes): (i64,i64,i64) = tx.query_row(
+            "SELECT safe_batches,safe_rows,safe_bytes FROM attempts WHERE id=?1 AND finished_at IS NULL",
+            [attempt.to_string()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+        ).map_err(internal)?;
+        if sequence as i64 != last + 1
+            || count + rows.len() as i64 > template.limit as i64
+            || bytes + payload.len() as i64 > MAX_RESULT_BYTES as i64
+        {
+            return Err(StoreError::Invalid);
+        }
+        let encrypted = self
+            .vault
+            .encrypt(&format!("{id}:{attempt}:{sequence}"), &payload)
+            .map_err(|_| StoreError::Unavailable)?;
+        tx.execute("INSERT INTO result_batches(result_id,attempt_id,sequence,encrypted_rows,row_count,byte_count) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![id,attempt.to_string(),sequence,encrypted,rows.len() as i64,payload.len() as i64]).map_err(internal)?;
+        tx.execute(
+            "UPDATE attempts SET safe_batches=?1,safe_rows=?2,safe_bytes=?3 WHERE id=?4",
+            params![
+                sequence as i64,
+                count + rows.len() as i64,
+                bytes + payload.len() as i64,
+                attempt.to_string()
+            ],
+        )
+        .map_err(internal)?;
+        tx.commit().map_err(internal)?;
+        Ok(true)
+    }
+
     pub fn finish_attempt(
         &self,
         id: &str,
         attempt: Uuid,
         outcome: ReadOutcome,
-        rows: Vec<Value>,
+        reported_rows: u64,
     ) -> Result<bool, StoreError> {
         let mut db = self.db.connect().map_err(internal)?;
         let tx = db
@@ -250,42 +351,43 @@ impl Store {
         let Some((job_id, connection_id)) = current else {
             return Ok(false);
         };
+        let (last_batch, safe_rows, safe_bytes): (i64, i64, i64) = tx
+            .query_row(
+                "SELECT safe_batches,safe_rows,safe_bytes FROM attempts WHERE id=?1",
+                [attempt.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(internal)?;
+        let outcome = if outcome == ReadOutcome::Completed && reported_rows != safe_rows as u64 {
+            ReadOutcome::Failed
+        } else {
+            outcome
+        };
         let (state, kind) = match outcome {
             ReadOutcome::Completed => ("completed", "completed"),
             ReadOutcome::CancelledConfirmed => ("cancelled_confirmed", "cancelled_confirmed"),
             ReadOutcome::Failed => ("failed", "failed"),
         };
-        let mut byte_count = 0_i64;
+        let byte_count = if outcome == ReadOutcome::Completed {
+            safe_bytes
+        } else {
+            0
+        };
         if outcome == ReadOutcome::Completed {
-            let definition: String = tx.query_row("SELECT rev.definition_json FROM requests r JOIN operation_revisions rev ON rev.operation_id=r.operation_id AND rev.revision=r.revision WHERE r.id=?1",[id],|r|r.get(0)).map_err(internal)?;
-            let template: ReadTemplate = serde_json::from_str(&definition).map_err(internal)?;
-            if rows.len() > template.limit as usize
-                || rows.iter().any(|row| {
-                    row.as_object().is_none_or(|object| {
-                        object.len() != template.columns.len()
-                            || object.iter().any(|(key, value)| {
-                                !template.columns.contains(key)
-                                    || !(value.is_null()
-                                        || value.is_boolean()
-                                        || value.is_string()
-                                        || value.is_number())
-                            })
-                    })
-                })
-            {
-                return Err(StoreError::Invalid);
-            }
-            let payload = serde_json::to_vec(&rows).map_err(internal)?;
-            if payload.len() > 1_048_576 || rows.len() > 1000 {
-                return Err(StoreError::Invalid);
-            }
-            let encrypted = self
-                .vault
-                .encrypt(id, &payload)
-                .map_err(|_| StoreError::Unavailable)?;
-            byte_count = payload.len() as i64;
-            tx.execute("INSERT INTO result_metadata(id,connection_id,request_id,summary_json) VALUES (?1,?2,?1,?3)",params![id,connection_id,serde_json::json!({"row_count":rows.len(),"byte_count":payload.len()}).to_string()]).map_err(internal)?;
-            tx.execute("INSERT INTO result_payloads(result_id,encrypted_rows,row_count,byte_count) VALUES (?1,?2,?3,?4)",params![id,encrypted,rows.len() as i64,payload.len() as i64]).map_err(internal)?;
+            tx.execute("INSERT INTO result_metadata(id,connection_id,request_id,summary_json) VALUES (?1,?2,?1,?3)",params![id,connection_id,serde_json::json!({"row_count":safe_rows,"byte_count":safe_bytes,"batch_count":last_batch,"complete":true}).to_string()]).map_err(internal)?;
+        } else if last_batch > 0 {
+            audit(
+                &tx,
+                id,
+                "result_incomplete",
+                &format!("last_safe_batch:{last_batch}"),
+            )?;
+            tx.execute(
+                "DELETE FROM result_batches WHERE result_id=?1 AND attempt_id=?2",
+                params![id, attempt.to_string()],
+            )
+            .map_err(internal)?;
+            tx.execute("INSERT INTO result_metadata(id,connection_id,request_id,summary_json) VALUES (?1,?2,?1,?3)",params![id,connection_id,serde_json::json!({"row_count":safe_rows,"byte_count":safe_bytes,"batch_count":last_batch,"complete":false,"last_safe_batch":last_batch}).to_string()]).map_err(internal)?;
         }
         tx.execute(
             "UPDATE jobs SET state=?1,lease_until=NULL,final_reason=?1 WHERE id=?2",
@@ -323,6 +425,27 @@ impl Store {
             .map_err(internal)?;
         let changed = tx.execute("UPDATE jobs SET state='outcome_unknown',final_reason='worker_lost',lease_until=NULL WHERE request_id=?1 AND attempt_id=?2 AND state='leased' AND (?3=0 OR lease_until<=CURRENT_TIMESTAMP)",params![id,attempt.to_string(),expired_only as i64]).map_err(internal)?;
         if changed == 1 {
+            let (last_batch, safe_rows, safe_bytes): (i64, i64, i64) = tx
+                .query_row(
+                    "SELECT safe_batches,safe_rows,safe_bytes FROM attempts WHERE id=?1",
+                    [attempt.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(internal)?;
+            if last_batch > 0 {
+                audit(
+                    &tx,
+                    id,
+                    "result_incomplete",
+                    &format!("last_safe_batch:{last_batch}"),
+                )?;
+                tx.execute(
+                    "DELETE FROM result_batches WHERE result_id=?1 AND attempt_id=?2",
+                    params![id, attempt.to_string()],
+                )
+                .map_err(internal)?;
+                tx.execute("INSERT INTO result_metadata(id,connection_id,request_id,summary_json) SELECT r.id,r.connection_id,r.id,?2 FROM requests r WHERE r.id=?1",params![id,serde_json::json!({"row_count":safe_rows,"byte_count":safe_bytes,"batch_count":last_batch,"complete":false,"last_safe_batch":last_batch}).to_string()]).map_err(internal)?;
+            }
             tx.execute(
                 "UPDATE requests SET state='outcome_unknown' WHERE id=?1",
                 [id],
@@ -377,6 +500,7 @@ impl Store {
             .ok_or(StoreError::Conflict)?;
         require_scope(&tx, actor, &connection, Role::Administer)?;
         if retry {
+            tx.execute("DELETE FROM result_metadata WHERE request_id=?1 AND json_extract(summary_json,'$.complete')=0",[id]).map_err(internal)?;
             tx.execute("UPDATE jobs SET state='ready',available_at=CURRENT_TIMESTAMP,attempt_id=NULL,lease_until=NULL,cancel_requested_at=NULL,final_reason=NULL WHERE request_id=?1 AND state='outcome_unknown'",[id]).map_err(internal)?;
             tx.execute("UPDATE requests SET state='queued' WHERE id=?1", [id])
                 .map_err(internal)?;
@@ -392,27 +516,139 @@ impl Store {
     }
 
     pub fn result_data(&self, actor: &Principal, id: &str) -> Result<ResultData, StoreError> {
-        self.request(actor, id)?;
+        let request = self.result_access(actor, id)?;
+        if request.state != "completed" {
+            return Err(StoreError::NotFound);
+        }
         let db = self.db.connect().map_err(internal)?;
-        let encrypted: Vec<u8> = db
+        let (safe_rows,safe_bytes): (i64,i64) = db.query_row("SELECT a.safe_rows,a.safe_bytes FROM jobs j JOIN attempts a ON a.id=j.attempt_id WHERE j.request_id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?))).map_err(internal)?;
+        if safe_rows > 1000 || safe_bytes > 1_048_576 {
+            return Err(StoreError::TooLarge);
+        }
+        let attempt_id: String = db
+            .query_row(
+                "SELECT attempt_id FROM jobs WHERE request_id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        let mut statement = db.prepare("SELECT sequence,encrypted_rows FROM result_batches WHERE result_id=?1 AND attempt_id=?2 ORDER BY sequence").map_err(internal)?;
+        let batches: Vec<(i64, Vec<u8>)> = statement
+            .query_map(params![id, attempt_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(internal)?
+            .collect::<Result<_, _>>()
+            .map_err(internal)?;
+        let mut rows: Vec<Value> = Vec::new();
+        for (sequence, encrypted) in batches {
+            let clear = self
+                .vault
+                .decrypt(&format!("{id}:{attempt_id}:{sequence}"), &encrypted)
+                .map_err(|_| StoreError::Unavailable)?;
+            let mut batch: Vec<Value> = serde_json::from_slice(&clear).map_err(internal)?;
+            rows.append(&mut batch);
+        }
+        let encrypted: Option<Vec<u8>> = db
             .query_row(
                 "SELECT encrypted_rows FROM result_payloads WHERE result_id=?1",
                 [id],
                 |r| r.get(0),
             )
             .optional()
-            .map_err(internal)?
-            .ok_or(StoreError::NotFound)?;
-        let clear = self
-            .vault
-            .decrypt(id, &encrypted)
-            .map_err(|_| StoreError::Unavailable)?;
-        let rows: Vec<Value> = serde_json::from_slice(&clear).map_err(internal)?;
+            .map_err(internal)?;
+        if let Some(encrypted) = encrypted {
+            let clear = self
+                .vault
+                .decrypt(id, &encrypted)
+                .map_err(|_| StoreError::Unavailable)?;
+            let mut legacy: Vec<Value> = serde_json::from_slice(&clear).map_err(internal)?;
+            rows.append(&mut legacy);
+        }
         Ok(ResultData {
             id: id.into(),
             row_count: rows.len(),
             rows,
         })
+    }
+
+    pub fn result_stream_info(
+        &self,
+        actor: &Principal,
+        id: &str,
+    ) -> Result<ResultStreamInfo, StoreError> {
+        let request = self.result_access(actor, id)?;
+        if request.state != "completed" {
+            return Err(StoreError::NotFound);
+        }
+        let db = self.db.connect().map_err(internal)?;
+        let mut info: ResultStreamInfo = db.query_row("SELECT a.safe_batches,a.safe_rows FROM jobs j JOIN attempts a ON a.id=j.attempt_id WHERE j.request_id=?1",[id],|r|Ok(ResultStreamInfo{batch_count:r.get(0)?,row_count:r.get(1)?})).map_err(internal)?;
+        if info.batch_count == 0 {
+            let legacy: Option<i64> = db
+                .query_row(
+                    "SELECT row_count FROM result_payloads WHERE result_id=?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(internal)?;
+            if let Some(count) = legacy {
+                info.batch_count = 1;
+                info.row_count = count;
+            }
+        }
+        Ok(info)
+    }
+
+    pub fn result_batch(
+        &self,
+        actor: &Principal,
+        id: &str,
+        sequence: i64,
+    ) -> Result<ResultBatch, StoreError> {
+        if sequence < 1 {
+            return Err(StoreError::Invalid);
+        }
+        let info = self.result_stream_info(actor, id)?;
+        if sequence > info.batch_count {
+            return Err(StoreError::NotFound);
+        }
+        let db = self.db.connect().map_err(internal)?;
+        let batch: Option<(String,Vec<u8>,i64)> = db.query_row(
+            "SELECT b.attempt_id,b.encrypted_rows,b.row_count FROM result_batches b JOIN jobs j ON j.attempt_id=b.attempt_id WHERE b.result_id=?1 AND b.sequence=?2 AND j.request_id=?1 AND j.state='completed'",
+            params![id,sequence], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+        ).optional().map_err(internal)?;
+        let (clear, expected_rows) = if let Some((attempt_id, encrypted, expected_rows)) = batch {
+            (
+                self.vault
+                    .decrypt(&format!("{id}:{attempt_id}:{sequence}"), &encrypted)
+                    .map_err(|_| StoreError::Unavailable)?,
+                expected_rows,
+            )
+        } else if sequence == 1 {
+            let legacy: Option<(Vec<u8>, i64)> = db
+                .query_row(
+                    "SELECT encrypted_rows,row_count FROM result_payloads WHERE result_id=?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(internal)?;
+            let Some((encrypted, expected_rows)) = legacy else {
+                return Err(StoreError::NotFound);
+            };
+            (
+                self.vault
+                    .decrypt(id, &encrypted)
+                    .map_err(|_| StoreError::Unavailable)?,
+                expected_rows,
+            )
+        } else {
+            return Err(StoreError::NotFound);
+        };
+        let rows: Vec<Value> = serde_json::from_slice(&clear).map_err(internal)?;
+        if rows.len() as i64 != expected_rows {
+            return Err(StoreError::Unavailable);
+        }
+        Ok(ResultBatch { sequence, rows })
     }
 
     pub fn progress(&self, actor: &Principal, id: &str) -> Result<Vec<ProgressEvent>, StoreError> {
@@ -466,7 +702,8 @@ pub fn start_dispatchers(store: Arc<Store>, worker_bin: PathBuf) {
                         let request_id = job.request_id.clone();
                         let attempt = job.attempt_id;
                         let result = crate::worker::run_read(&binary, store.clone(), job).await;
-                        if result.is_err() {
+                        if let Err(error) = result {
+                            tracing::warn!(request_id = %request_id, error = %error, "worker read did not finish");
                             let failed = store.clone();
                             let _ = tokio::task::spawn_blocking(move || {
                                 failed.mark_unknown(&request_id, attempt)
@@ -534,6 +771,7 @@ mod tests {
                 ReadTemplate {
                     table: "orders".into(),
                     columns: vec!["id".into()],
+                    aliases: Default::default(),
                     parameters: vec![],
                     limit: 10,
                 },
@@ -551,6 +789,7 @@ mod tests {
                         conditions: vec![],
                         valid_until_epoch: None,
                     }],
+                    result: Default::default(),
                 },
             )
             .unwrap();
@@ -591,22 +830,65 @@ mod tests {
         let second = store.reserve_job("worker-3").unwrap().unwrap();
         assert_ne!(first.attempt_id, second.attempt_id);
         assert!(!store
-            .finish_attempt(
-                &request.id,
-                first.attempt_id,
-                ReadOutcome::Completed,
-                vec![serde_json::json!({"id":99})]
-            )
+            .finish_attempt(&request.id, first.attempt_id, ReadOutcome::Completed, 1)
             .unwrap());
         assert!(store
-            .finish_attempt(
+            .append_safe_batch(
                 &request.id,
                 second.attempt_id,
-                ReadOutcome::Completed,
+                1,
                 vec![serde_json::json!({"id":1})]
             )
             .unwrap());
+        assert!(store
+            .finish_attempt(&request.id, second.attempt_id, ReadOutcome::Completed, 1)
+            .unwrap());
         assert_eq!(store.result_data(&agent, &request.id).unwrap().row_count, 1);
+        let late = store
+            .submit_request(
+                &agent,
+                SubmitInput {
+                    session_id: session.clone(),
+                    connection_id: connection.id.clone(),
+                    operation_id: operation.id.clone(),
+                    revision: 1,
+                    parameters: serde_json::json!({}),
+                    purpose: "test".into(),
+                    idempotency_key: "late-failure".into(),
+                    deadline_epoch: epoch() + 3600,
+                },
+            )
+            .unwrap();
+        let late_attempt = store.reserve_job("late-worker").unwrap().unwrap();
+        assert!(store
+            .append_safe_batch(
+                &late.id,
+                late_attempt.attempt_id,
+                1,
+                vec![serde_json::json!({"id": 1})]
+            )
+            .unwrap());
+        assert!(store
+            .append_safe_batch(
+                &late.id,
+                late_attempt.attempt_id,
+                3,
+                vec![serde_json::json!({"id": 2})]
+            )
+            .is_err());
+        assert!(store
+            .finish_attempt(&late.id, late_attempt.attempt_id, ReadOutcome::Failed, 0)
+            .unwrap());
+        assert!(matches!(
+            store.result_data(&agent, &late.id),
+            Err(StoreError::NotFound)
+        ));
+        assert!(store
+            .progress(&agent, &late.id)
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "result_incomplete"
+                && event.outcome.as_deref() == Some("last_safe_batch:1")));
         let pending = store
             .submit_request(
                 &agent,

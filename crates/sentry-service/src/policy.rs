@@ -1,3 +1,4 @@
+use sentry_domain::inspector::ResultPolicy;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -17,6 +18,8 @@ pub enum PolicyClass {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolicySet {
     pub rules: Vec<PolicyRule>,
+    #[serde(default)]
+    pub result: ResultPolicy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,7 +158,8 @@ pub fn evaluate(
 
 impl PolicySet {
     pub fn valid(&self) -> bool {
-        self.rules.len() <= 100
+        self.result.valid()
+            && self.rules.len() <= 100
             && self.rules.iter().all(|rule| {
                 !rule.operation_id.is_empty()
                     && UuidLike::valid(&rule.operation_id)
@@ -239,7 +243,17 @@ mod tests {
                 },
             };
             assert_eq!(
-                evaluate(&PolicySet { rules: vec![rule] }, &id, 1, &params, 50).decision,
+                evaluate(
+                    &PolicySet {
+                        rules: vec![rule],
+                        result: ResultPolicy::default()
+                    },
+                    &id,
+                    1,
+                    &params,
+                    50
+                )
+                .decision,
                 expected
             );
         }
@@ -255,7 +269,8 @@ mod tests {
         assert_eq!(
             evaluate(
                 &PolicySet {
-                    rules: vec![allow.clone(), blocked]
+                    rules: vec![allow.clone(), blocked],
+                    result: ResultPolicy::default(),
                 },
                 &id,
                 1,
@@ -270,7 +285,8 @@ mod tests {
         assert_eq!(
             evaluate(
                 &PolicySet {
-                    rules: vec![allow.clone(), approval]
+                    rules: vec![allow.clone(), approval],
+                    result: ResultPolicy::default(),
                 },
                 &id,
                 1,
@@ -289,7 +305,8 @@ mod tests {
         assert_eq!(
             evaluate(
                 &PolicySet {
-                    rules: vec![conditional]
+                    rules: vec![conditional],
+                    result: ResultPolicy::default(),
                 },
                 &id,
                 1,
@@ -302,7 +319,8 @@ mod tests {
         assert_eq!(
             evaluate(
                 &PolicySet {
-                    rules: vec![allow.clone(), allow]
+                    rules: vec![allow.clone(), allow],
+                    result: ResultPolicy::default(),
                 },
                 &id,
                 1,
@@ -313,7 +331,17 @@ mod tests {
             Decision::Denied
         );
         assert_eq!(
-            evaluate(&PolicySet { rules: vec![] }, &id, 1, &params, 50).decision,
+            evaluate(
+                &PolicySet {
+                    rules: vec![],
+                    result: ResultPolicy::default()
+                },
+                &id,
+                1,
+                &params,
+                50
+            )
+            .decision,
             Decision::AwaitingApproval
         );
         let expired = PolicyRule {
@@ -326,7 +354,8 @@ mod tests {
         assert_eq!(
             evaluate(
                 &PolicySet {
-                    rules: vec![expired]
+                    rules: vec![expired],
+                    result: ResultPolicy::default(),
                 },
                 &id,
                 1,
@@ -343,7 +372,8 @@ mod tests {
                 class: PolicyClass::Preapproved,
                 conditions: vec![],
                 valid_until_epoch: None
-            }]
+            }],
+            result: ResultPolicy::default(),
         }
         .valid());
     }

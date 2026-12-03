@@ -1,9 +1,11 @@
 use futures_util::StreamExt;
+use sentry_domain::inspector::{ResultPolicy, MAX_BATCH_BYTES, MAX_CELL_BYTES, MAX_RESULT_BYTES};
 use sentry_domain::ReadOutcome;
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use tokio::{
-    sync::watch,
+    sync::{mpsc, watch},
     time::{timeout, Duration},
 };
 use tokio_postgres::{
@@ -16,6 +18,8 @@ use zeroize::Zeroizing;
 struct Template {
     table: String,
     columns: Vec<String>,
+    #[serde(default)]
+    aliases: BTreeMap<String, String>,
     parameters: Vec<Filter>,
     limit: u32,
 }
@@ -34,6 +38,7 @@ pub struct ReadJob {
     pub password: Zeroizing<String>,
     pub template: Value,
     pub parameters: Value,
+    pub result_policy: ResultPolicy,
     pub deadline_epoch: i64,
 }
 
@@ -53,11 +58,20 @@ fn plan(
         || t.columns.is_empty()
         || t.columns.len() > 20
         || t.columns.iter().any(|c| !identifier(c))
+        || t.aliases
+            .iter()
+            .any(|(source, alias)| !t.columns.contains(source) || !identifier(alias))
+        || t.columns
+            .iter()
+            .map(|source| t.aliases.get(source).unwrap_or(source))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            != t.columns.len()
         || t.columns
             .iter()
             .enumerate()
             .any(|(i, c)| t.columns[..i].contains(c))
-        || !(1..=1000).contains(&t.limit)
+        || !(1..=10_000_000).contains(&t.limit)
         || t.parameters.len() > 16
         || input
             .as_object()
@@ -69,7 +83,10 @@ fn plan(
         "SELECT {} FROM \"{}\"",
         t.columns
             .iter()
-            .map(|c| format!("\"{c}\""))
+            .map(|c| match t.aliases.get(c) {
+                Some(alias) => format!("\"{c}\" AS \"{alias}\""),
+                None => format!("\"{c}\""),
+            })
             .collect::<Vec<_>>()
             .join(","),
         t.table
@@ -98,12 +115,16 @@ fn plan(
 pub async fn execute(
     job: ReadJob,
     mut cancel: watch::Receiver<bool>,
-) -> Result<Vec<Value>, ReadOutcome> {
+    batches: mpsc::Sender<Vec<Value>>,
+) -> Result<usize, ReadOutcome> {
     if !matches!(job.host.as_str(), "localhost" | "127.0.0.1" | "::1") {
         return Err(ReadOutcome::Failed);
     }
     let t: Template = serde_json::from_value(job.template).map_err(|_| ReadOutcome::Failed)?;
     let (sql, values) = plan(&t, &job.parameters)?;
+    if !job.result_policy.valid() {
+        return Err(ReadOutcome::Failed);
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| ReadOutcome::Failed)?
@@ -130,7 +151,7 @@ pub async fn execute(
         let _ = connection.await;
     });
     client
-        .batch_execute("BEGIN READ ONLY")
+        .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await
         .map_err(|_| ReadOutcome::Failed)?;
     client
@@ -148,6 +169,46 @@ pub async fn execute(
         return Err(ReadOutcome::CancelledConfirmed);
     }
     let token = client.cancel_token();
+    // The driver materializes each cell before `try_get`. Check on the server in the
+    // same repeatable-read snapshot, so oversized cells never cross the connection.
+    let oversized = t
+        .columns
+        .iter()
+        .map(|source| {
+            let output = t.aliases.get(source).unwrap_or(source);
+            format!("octet_length(_s.\"{output}\"::text) > {MAX_CELL_BYTES}")
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let preflight_sql = format!("SELECT EXISTS(SELECT 1 FROM ({sql}) AS _s WHERE {oversized})");
+    let preflight_refs: Vec<&(dyn ToSql + Sync)> = values
+        .iter()
+        .map(|v| v.as_ref() as &(dyn ToSql + Sync))
+        .collect();
+    let preflight = client.query_one(&preflight_sql, &preflight_refs);
+    tokio::pin!(preflight);
+    let preflight_row = tokio::select! {
+        result = &mut preflight => result.map_err(|_| ReadOutcome::Failed)?,
+        changed = cancel.changed() => {
+            if changed.is_err() || !*cancel.borrow() { return Err(ReadOutcome::Failed); }
+            token.cancel_query(NoTls).await.map_err(|_| ReadOutcome::Failed)?;
+            match timeout(Duration::from_secs(5), &mut preflight).await {
+                Ok(Err(error)) if error.code() == Some(&tokio_postgres::error::SqlState::QUERY_CANCELED) => {
+                    client.batch_execute("ROLLBACK").await.map_err(|_| ReadOutcome::Failed)?;
+                    client.simple_query("SELECT 1").await.map_err(|_| ReadOutcome::Failed)?;
+                    return Err(ReadOutcome::CancelledConfirmed);
+                }
+                _ => return Err(ReadOutcome::Failed),
+            }
+        }
+        _ = tokio::time::sleep_until(cutoff) => {
+            let _ = token.cancel_query(NoTls).await;
+            return Err(ReadOutcome::Failed);
+        }
+    };
+    if preflight_row.get::<_, bool>(0) {
+        return Err(ReadOutcome::Failed);
+    }
     let refs = values.iter().map(|v| v.as_ref() as &(dyn ToSql + Sync));
     let query = client.query_raw(&sql, refs);
     tokio::pin!(query);
@@ -176,7 +237,9 @@ pub async fn execute(
     };
     tokio::pin!(stream);
     let mut rows = Vec::new();
-    let mut bytes = 2usize;
+    let mut batch_bytes = 2usize;
+    let mut total_bytes = 2usize;
+    let mut total_rows = 0usize;
     loop {
         tokio::select! {
             _ = cancel.changed(), if !cancel_sent => {
@@ -195,14 +258,34 @@ pub async fn execute(
                             Type::INT8 => row.try_get::<_, Option<i64>>(i).ok().and_then(|v| serde_json::to_value(v).ok()),
                             Type::BOOL => row.try_get::<_, Option<bool>>(i).ok().and_then(|v| serde_json::to_value(v).ok()),
                             Type::TEXT | Type::VARCHAR | Type::BPCHAR => row.try_get::<_, Option<String>>(i).ok().and_then(|v| serde_json::to_value(v).ok()),
+                            Type::JSON | Type::JSONB => row.try_get::<_, Option<Value>>(i).ok().and_then(|v| serde_json::to_value(v).ok()),
                             _ => None,
                         }.ok_or(ReadOutcome::Failed)?;
                         object.insert(column.name().to_owned(), value);
                     }
                     let value = Value::Object(object);
-                    bytes += serde_json::to_vec(&value).map_err(|_| ReadOutcome::Failed)?.len() + usize::from(!rows.is_empty());
-                    if bytes > 1_048_576 || rows.len() >= t.limit as usize { return Err(ReadOutcome::Failed); }
-                    rows.push(value);
+                    let safe = job.result_policy.inspect(&value, &t.columns, &t.aliases).map_err(|_| ReadOutcome::Failed)?;
+                    let row_bytes = serde_json::to_vec(&safe).map_err(|_| ReadOutcome::Failed)?.len();
+                    if row_bytes > MAX_CELL_BYTES * t.columns.len() || total_bytes + row_bytes + 1 > MAX_RESULT_BYTES || total_rows >= t.limit as usize { return Err(ReadOutcome::Failed); }
+                    if !rows.is_empty() && batch_bytes + row_bytes + 1 > MAX_BATCH_BYTES {
+                        tokio::select! {
+                            sent = batches.send(std::mem::take(&mut rows)) => sent.map_err(|_| ReadOutcome::Failed)?,
+                            changed = cancel.changed() => {
+                                if changed.is_ok() && *cancel.borrow() { let _ = token.cancel_query(NoTls).await; }
+                                return Err(ReadOutcome::Failed);
+                            }
+                            _ = tokio::time::sleep_until(cutoff) => {
+                                let _ = token.cancel_query(NoTls).await;
+                                return Err(ReadOutcome::Failed);
+                            }
+                        }
+                        batch_bytes = 2;
+                    }
+                    if row_bytes + 2 > MAX_BATCH_BYTES { return Err(ReadOutcome::Failed); }
+                    total_rows += 1;
+                    total_bytes += row_bytes + 1;
+                    batch_bytes += row_bytes + 1;
+                    rows.push(safe);
                 }
                 Some(Err(error)) if cancel_sent && error.code() == Some(&tokio_postgres::error::SqlState::QUERY_CANCELED) => {
                     client.batch_execute("ROLLBACK").await.map_err(|_| ReadOutcome::Failed)?;
@@ -222,7 +305,17 @@ pub async fn execute(
         .batch_execute("ROLLBACK")
         .await
         .map_err(|_| ReadOutcome::Failed)?;
-    Ok(rows)
+    if !rows.is_empty() {
+        tokio::select! {
+            sent = batches.send(rows) => sent.map_err(|_| ReadOutcome::Failed)?,
+            changed = cancel.changed() => {
+                let _ = changed;
+                return Err(ReadOutcome::Failed);
+            }
+            _ = tokio::time::sleep_until(cutoff) => return Err(ReadOutcome::Failed),
+        }
+    }
+    Ok(total_rows)
 }
 
 #[cfg(test)]
@@ -234,6 +327,7 @@ mod tests {
         let mut template = Template {
             table: "orders".into(),
             columns: vec!["id".into(), "status".into()],
+            aliases: BTreeMap::new(),
             parameters: vec![Filter {
                 name: "customer_id".into(),
                 column: "customer_id".into(),

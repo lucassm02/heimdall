@@ -3,7 +3,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-pub const CONTRACT_VERSION: u16 = 1;
+pub const CONTRACT_VERSION: u16 = 2;
+
+pub mod inspector;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -110,6 +112,7 @@ pub enum WorkerCommand {
         password: String,
         template: Value,
         parameters: Value,
+        result_policy: inspector::ResultPolicy,
         deadline_epoch: i64,
     },
     Cancel {
@@ -141,12 +144,19 @@ pub enum WorkerEvent {
         correlation_id: Uuid,
         attempt_id: Uuid,
     },
+    ReadBatch {
+        contract_version: u16,
+        correlation_id: Uuid,
+        attempt_id: Uuid,
+        sequence: u32,
+        rows: Vec<Value>,
+    },
     ReadFinished {
         contract_version: u16,
         correlation_id: Uuid,
         attempt_id: Uuid,
         outcome: ReadOutcome,
-        rows: Vec<Value>,
+        row_count: u64,
     },
 }
 

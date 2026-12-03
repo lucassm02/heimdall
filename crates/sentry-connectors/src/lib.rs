@@ -3,7 +3,7 @@ pub mod postgres;
 use sentry_domain::ReadOutcome;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectorCapabilities {
@@ -20,7 +20,8 @@ pub trait Connector {
         &self,
         job: postgres::ReadJob,
         cancel: watch::Receiver<bool>,
-    ) -> impl std::future::Future<Output = Result<Vec<Value>, ReadOutcome>> + Send;
+        batches: mpsc::Sender<Vec<Value>>,
+    ) -> impl std::future::Future<Output = Result<usize, ReadOutcome>> + Send;
 }
 
 pub struct PostgresConnector;
@@ -40,8 +41,9 @@ impl Connector for PostgresConnector {
         &self,
         job: postgres::ReadJob,
         cancel: watch::Receiver<bool>,
-    ) -> impl std::future::Future<Output = Result<Vec<Value>, ReadOutcome>> + Send {
-        postgres::execute(job, cancel)
+        batches: mpsc::Sender<Vec<Value>>,
+    ) -> impl std::future::Future<Output = Result<usize, ReadOutcome>> + Send {
+        postgres::execute(job, cancel, batches)
     }
 }
 

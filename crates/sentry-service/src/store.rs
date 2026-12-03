@@ -17,6 +17,7 @@ pub enum StoreError {
     NotFound,
     Conflict,
     Unavailable,
+    TooLarge,
     Internal,
 }
 
@@ -544,18 +545,22 @@ impl Store {
         id: &str,
     ) -> Result<ResultMetadata, StoreError> {
         let connection = self.db.connect().map_err(internal)?;
-        let row: Option<(String, String)> = connection
+        let row: Option<(String, String, Option<String>)> = connection
             .query_row(
-                "SELECT connection_id, summary_json FROM result_metadata WHERE id = ?1",
+                "SELECT connection_id, summary_json, request_id FROM result_metadata WHERE id = ?1",
                 [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(internal)?;
-        let Some((connection_id, summary_json)) = row else {
+        let Some((connection_id, summary_json, request_id)) = row else {
             return Err(StoreError::NotFound);
         };
-        self.connection(actor, &connection_id)?;
+        if let Some(request_id) = request_id {
+            self.result_access(actor, &request_id)?;
+        } else {
+            self.connection(actor, &connection_id)?;
+        }
         Ok(ResultMetadata {
             id: id.to_owned(),
             connection_id,
