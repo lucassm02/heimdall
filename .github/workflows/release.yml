@@ -1,0 +1,139 @@
+name: Release candidate and publication
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "tag and manifest version differ" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.15.0'
+          cache: npm
+          cache-dependency-path: console/package-lock.json
+      - run: npm ci && npm run build && npm run lint
+        working-directory: console
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  service:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.15.0'
+          cache: npm
+          cache-dependency-path: console/package-lock.json
+      - run: npm ci && npm run build
+        working-directory: console
+      - run: cargo build --release --workspace --locked
+      - run: bash scripts/package_service.sh '${{ needs.verify.outputs.version }}' dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: service-${{ needs.verify.outputs.version }}
+          path: dist/*
+          if-no-files-found: error
+
+  desktop_linux:
+    needs: verify
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.15.0'
+          cache: npm
+          cache-dependency-path: console/package-lock.json
+      - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - run: npm ci && npm run build
+        working-directory: console
+      - run: cargo install tauri-cli --version '^2.0.0' --locked
+      - run: cargo tauri build --bundles deb
+        working-directory: console
+      - run: sha256sum console/src-tauri/target/release/bundle/deb/*.deb > console/src-tauri/target/release/bundle/deb/SHA256SUMS-desktop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-linux-${{ needs.verify.outputs.version }}
+          path: console/src-tauri/target/release/bundle/deb/*
+          if-no-files-found: error
+
+  image:
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-rc.')
+    needs: [verify, service, desktop_linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require release decision
+        run: grep -Fqx 'Publication decision: approved' docs/implementation/13.md
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
+          tags: ghcr.io/${{ github.repository }}:${{ needs.verify.outputs.version }}
+          build-args: SENTRY_VERSION=${{ needs.verify.outputs.version }}
+          provenance: true
+          sbom: true
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-rc.')
+    needs: [verify, service, desktop_linux, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '*-${{ needs.verify.outputs.version }}'
+          path: dist
+          merge-multiple: true
+      - run: |
+          find dist -maxdepth 1 -type f ! -name '*.sha256' ! -name 'SHA256SUMS*' -print0 | sort -z | xargs -0 sha256sum > dist/SHA256SUMS
+          cp docs/release-notes-1.0.md /tmp/sentry-release-notes.md
+          echo >> /tmp/sentry-release-notes.md
+          echo "Container: ghcr.io/${GITHUB_REPOSITORY}@${{ needs.image.outputs.digest }}" >> /tmp/sentry-release-notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "Sentry ${{ needs.verify.outputs.version }}" --notes-file /tmp/sentry-release-notes.md
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

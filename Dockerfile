@@ -1,17 +1,21 @@
-FROM node:24-bookworm-slim AS console-builder
+FROM node:24.15.0-bookworm-slim AS console-builder
 WORKDIR /ui
 COPY console/package.json console/package-lock.json ./
 RUN npm ci
 COPY console ./
 RUN npm run build
 
-FROM rust:1-bookworm AS builder
+FROM rust:1.100.1-bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
 RUN cargo build --release --workspace --locked
 
 FROM debian:bookworm-slim
+ARG SENTRY_VERSION=0.1.0
+LABEL org.opencontainers.image.title="Sentry" \
+      org.opencontainers.image.source="https://github.com/lucassm02/sentry" \
+      org.opencontainers.image.version="$SENTRY_VERSION"
 RUN useradd --system --uid 10001 --home-dir /var/lib/sentry --create-home sentry \
     && chmod 0700 /var/lib/sentry
 COPY --from=builder /src/target/release/sentry-service /usr/local/bin/sentry-service

@@ -1,4 +1,5 @@
 //! Real PostgreSQL fixture used only by the smoke suite.
+use futures_util::TryStreamExt;
 use std::error::Error;
 use tokio_postgres::NoTls;
 
@@ -98,6 +99,60 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 .query_one("SELECT count(*) FROM sentry_test_orders", &[])
                 .await?;
             println!("{}", row.get::<_, i64>(0));
+        }
+        "bench" => {
+            let limit: i64 = args.next().ok_or("expected row limit")?.parse()?;
+            if !(1..=10_000_000).contains(&limit) {
+                return Err("invalid benchmark row limit".into());
+            }
+            let mut reader: tokio_postgres::Config = url.parse()?;
+            reader.user("sentry_reader").password("sentry_reader_test");
+            let (reader, reader_connection) = reader.connect(NoTls).await?;
+            tokio::spawn(async move {
+                let _ = reader_connection.await;
+            });
+            let started = std::time::Instant::now();
+            let stream = reader
+                .query_raw(
+                    "SELECT id,status FROM sentry_bulk_rows ORDER BY id LIMIT $1",
+                    [&limit],
+                )
+                .await?;
+            tokio::pin!(stream);
+            let mut rows = 0u64;
+            let mut bytes = 0u64;
+            let mut first_ms = None;
+            while let Some(row) = stream.try_next().await? {
+                if first_ms.is_none() {
+                    first_ms = Some(started.elapsed().as_millis());
+                }
+                let id: i64 = row.get(0);
+                let status: &str = row.get(1);
+                bytes += id.to_string().len() as u64 + status.len() as u64;
+                rows += 1;
+            }
+            println!(
+                "{}",
+                serde_json::json!({"rows": rows,"bytes":bytes,"first_ms":first_ms,"total_ms":started.elapsed().as_millis()})
+            );
+        }
+        "profile" => {
+            let version: String = client.query_one("SHOW server_version", &[]).await?.get(0);
+            let dataset_rows: i64 = client
+                .query_one("SELECT count(*) FROM sentry_bulk_rows", &[])
+                .await?
+                .get(0);
+            let plan = client
+                .query(
+                    "EXPLAIN SELECT id,status FROM sentry_bulk_rows ORDER BY id LIMIT 100000",
+                    &[],
+                )
+                .await?;
+            let plan: Vec<String> = plan.into_iter().map(|row| row.get(0)).collect();
+            println!(
+                "{}",
+                serde_json::json!({"postgres_version":version,"dataset_rows":dataset_rows,"query_plan":plan,"distribution":{"status_ok":dataset_rows},"reader_pool_connections":1})
+            );
         }
         _ => return Err("unsupported action".into()),
     }

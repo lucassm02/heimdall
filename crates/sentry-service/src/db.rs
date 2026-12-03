@@ -1,5 +1,9 @@
-use rusqlite::{Connection, OpenFlags};
-use std::{fs, io, path::PathBuf, time::Duration};
+use rusqlite::{backup::Backup, Connection, OpenFlags};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 pub const SCHEMA_VERSION: u32 = 7;
 const MIGRATIONS: &[&str] = &[
@@ -58,6 +62,88 @@ impl Database {
 
     pub fn path(&self) -> &std::path::Path {
         &self.path
+    }
+
+    /// Write a consistent snapshot while the service may still be reading and writing.
+    /// The caller supplies a new destination; partial snapshots are removed on failure.
+    pub fn online_backup(
+        &self,
+        destination: &Path,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(destination)?;
+        let result = (|| -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            let source = self.connect()?;
+            let mut target =
+                Connection::open_with_flags(destination, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            let backup = Backup::new(&source, &mut target)?;
+            backup.run_to_completion(100, Duration::from_millis(10), None)?;
+            drop(backup);
+            let check: String = target.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+            if check != "ok" {
+                return Err("backup integrity check failed".into());
+            }
+            let version: u32 = target.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            if version != SCHEMA_VERSION {
+                return Err("backup schema version mismatch".into());
+            }
+            drop(target);
+            fs::File::open(destination)?.sync_all()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(destination);
+        }
+        result
+    }
+
+    /// Copy a verified snapshot to a fresh private directory. Never overwrite live data.
+    pub fn restore_backup(
+        source: &Path,
+        data_dir: &Path,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let snapshot = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let check: String = snapshot.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+        if check != "ok" {
+            return Err("backup integrity check failed".into());
+        }
+        let version: u32 = snapshot.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version > SCHEMA_VERSION || version == 0 {
+            return Err("unsupported backup schema version".into());
+        }
+        drop(snapshot);
+        secure_directory(data_dir)?;
+        let destination = data_dir.join("sentry.db");
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&destination)?;
+        let result = (|| -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+            let mut input = fs::File::open(source)?;
+            io::copy(&mut input, &mut file)?;
+            file.sync_all()?;
+            drop(file);
+            let database = Self::initialize(data_dir.to_path_buf())?;
+            database.check_ready()?;
+            // No old worker may resume dispatch from a restored snapshot.
+            let connection = database.connect()?;
+            connection.execute("UPDATE dispatch_control SET suspended=1,generation=generation+1,changed_at=CURRENT_TIMESTAMP,actor_id=NULL WHERE id=1", [])?;
+            Ok(database)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&destination);
+        }
+        result
     }
 
     pub fn connect(&self) -> rusqlite::Result<Connection> {
@@ -132,6 +218,7 @@ fn secure_file(_path: &std::path::Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn clean_install_and_restart_keep_schema() {
@@ -149,6 +236,78 @@ mod tests {
             })
             .unwrap();
         assert_eq!(count, i64::from(SCHEMA_VERSION));
+    }
+
+    #[test]
+    fn online_snapshot_restores_policy_history_and_suspends_dispatch() {
+        use crate::{
+            store::{PgEndpoint, Store},
+            vault::Vault,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let original = Arc::new(Database::initialize(root.path().join("original")).unwrap());
+        let vault = Arc::new(Vault::from_key([42; 32]));
+        vault.verify_or_initialize(&original).unwrap();
+        let store = Store::new(original.clone(), vault.clone());
+        let issued = store.bootstrap_admin().unwrap();
+        let admin = store.authenticate(&issued.value).unwrap().unwrap();
+        let connection = store
+            .create_connection(
+                &admin,
+                "Backup fixture".into(),
+                PgEndpoint {
+                    host: "127.0.0.1".into(),
+                    port: 5432,
+                    database: "fixture".into(),
+                    username: "reader".into(),
+                },
+                "synthetic-secret".into(),
+            )
+            .unwrap();
+        let before = original.connect().unwrap();
+        let policy_count: i64 = before
+            .query_row(
+                "SELECT count(*) FROM policies WHERE connection_id=?1",
+                [&connection.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let audit_count: i64 = before
+            .query_row("SELECT count(*) FROM audit_events", [], |r| r.get(0))
+            .unwrap();
+        assert!(policy_count > 0 && audit_count > 0);
+        drop(before);
+        let snapshot = root.path().join("snapshot.db");
+        original.online_backup(&snapshot).unwrap();
+        assert!(original.online_backup(&snapshot).is_err());
+        let restored = Database::restore_backup(&snapshot, &root.path().join("restored")).unwrap();
+        restored.check_ready().unwrap();
+        assert!(Vault::from_key([43; 32])
+            .verify_or_initialize(&restored)
+            .is_err());
+        vault.verify_or_initialize(&restored).unwrap();
+        let copy = restored.connect().unwrap();
+        let restored_policy_count: i64 = copy
+            .query_row(
+                "SELECT count(*) FROM policies WHERE connection_id=?1",
+                [&connection.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let restored_audit_count: i64 = copy
+            .query_row("SELECT count(*) FROM audit_events", [], |r| r.get(0))
+            .unwrap();
+        let suspended: bool = copy
+            .query_row(
+                "SELECT suspended FROM dispatch_control WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(restored_policy_count, policy_count);
+        assert_eq!(restored_audit_count, audit_count);
+        assert!(suspended);
+        assert!(Database::restore_backup(&snapshot, &root.path().join("restored")).is_err());
     }
 
     #[test]

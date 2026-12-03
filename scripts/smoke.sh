@@ -8,7 +8,12 @@ http_pid=''
 http_test_pid=''
 echo_pid=''
 advisor_pid=''
+restored_pid=''
 cleanup() {
+  if [[ -n "$restored_pid" ]]; then
+    kill "$restored_pid" 2>/dev/null || true
+    wait "$restored_pid" 2>/dev/null || true
+  fi
   if [[ -n "$advisor_pid" ]]; then
     kill "$advisor_pid" 2>/dev/null || true
     wait "$advisor_pid" 2>/dev/null || true
@@ -133,7 +138,7 @@ approver_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$approver_response")
 approver_token_response=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/identities/$approver_id/tokens)
 approver_token=$(sed -n 's/.*"token":"\([[:xdigit:]]*\)".*/\1/p' <<<"$approver_token_response")
 [[ ${#approver_token} -eq 64 ]]
-policy_connection_response=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Policy test","endpoint":{"host":"127.0.0.1","port":5432,"database":"test","username":"test"},"password":"sentry-synthetic-secret-02"}' http://127.0.0.1:18080/v1/connections)
+policy_connection_response=$(curl --fail --silent --show-error --retry 3 --retry-all-errors --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Policy test","endpoint":{"host":"127.0.0.1","port":5432,"database":"test","username":"test"},"password":"sentry-synthetic-secret-02"}' http://127.0.0.1:18080/v1/connections)
 policy_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$policy_connection_response")
 [[ "$policy_connection_response" != *sentry-synthetic-secret-02* ]]
 curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$policy_connection_id/grants >/dev/null
@@ -228,7 +233,9 @@ if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"password\":\"$pg_password\"}" http://127.0.0.1:18080/v1/connections/$connection_id/rotate >/dev/null
   passed_test=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$connection_id/test)
   [[ "$passed_test" == '{"ok":true}' ]]
-  "$build_dir/sentry-pg-fixture" seed "$SENTRY_TEST_PG_URL"
+  if [[ "${SENTRY_SKIP_PG_SEED:-0}" != 1 ]]; then
+    "$build_dir/sentry-pg-fixture" seed "$SENTRY_TEST_PG_URL"
+  fi
   reader_response=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"name\":\"Read only PostgreSQL\",\"endpoint\":{\"host\":\"$pg_host\",\"port\":$pg_port,\"database\":\"$pg_database\",\"username\":\"sentry_reader\"},\"password\":\"sentry_reader_test\"}" http://127.0.0.1:18080/v1/connections)
   reader_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$reader_response")
   curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$reader_id/grants >/dev/null
@@ -314,11 +321,15 @@ if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   huge_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$huge_operation")
   error_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Synthetic database error","template":{"table":"sentry_error_rows","columns":["secret"],"parameters":[],"limit":10}}' http://127.0.0.1:18080/v1/connections/$reader_id/operations)
   error_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$error_operation")
-  bulk_rows=${SENTRY_TEST_BULK_ROWS:-10000}
+  bulk_dataset_rows=${SENTRY_TEST_BULK_ROWS:-10000}
+  bulk_rows=${SENTRY_TEST_BULK_OUTPUT_ROWS:-$bulk_dataset_rows}
+  [[ "$bulk_rows" -ge 1 && "$bulk_rows" -le "$bulk_dataset_rows" ]]
   bulk_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"name\":\"Bulk stream\",\"template\":{\"table\":\"sentry_bulk_rows\",\"columns\":[\"id\",\"status\"],\"parameters\":[],\"limit\":$bulk_rows}}" http://127.0.0.1:18080/v1/connections/$reader_id/operations)
   bulk_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$bulk_operation")
   [[ -n "$sensitive_id" && -n "$huge_id" && -n "$bulk_id" && -n "$error_id" ]]
-  inspection_policy="{\"rules\":[{\"operation_id\":\"$read_id\",\"revision\":1,\"class\":\"preapproved\"},{\"operation_id\":\"$sensitive_id\",\"revision\":1,\"class\":\"preapproved\"},{\"operation_id\":\"$huge_id\",\"revision\":1,\"class\":\"preapproved\"},{\"operation_id\":\"$bulk_id\",\"revision\":1,\"class\":\"preapproved\"},{\"operation_id\":\"$error_id\",\"revision\":1,\"class\":\"preapproved\"}],\"result\":{\"fields\":[{\"path\":[\"id\"],\"action\":\"allow\"},{\"path\":[\"status\"],\"action\":\"allow\"},{\"path\":[\"public_name\"],\"action\":\"allow\"},{\"path\":[\"secret\"],\"action\":\"mask\"},{\"path\":[\"payload\",\"safe\"],\"action\":\"allow\"},{\"path\":[\"payload\",\"secret\"],\"action\":\"remove\"},{\"path\":[\"huge_text\"],\"action\":\"allow\"}]}}"
+  bulk_status_action=${SENTRY_BENCH_STATUS_ACTION:-allow}
+  [[ "$bulk_status_action" == allow || "$bulk_status_action" == mask ]]
+  inspection_policy="{\"rules\":[{\"operation_id\":\"$read_id\",\"revision\":1,\"class\":\"preapproved\"},{\"operation_id\":\"$sensitive_id\",\"revision\":1,\"class\":\"preapproved\"},{\"operation_id\":\"$huge_id\",\"revision\":1,\"class\":\"preapproved\"},{\"operation_id\":\"$bulk_id\",\"revision\":1,\"class\":\"preapproved\"},{\"operation_id\":\"$error_id\",\"revision\":1,\"class\":\"preapproved\"}],\"result\":{\"fields\":[{\"path\":[\"id\"],\"action\":\"allow\"},{\"path\":[\"status\"],\"action\":\"$bulk_status_action\"},{\"path\":[\"public_name\"],\"action\":\"allow\"},{\"path\":[\"secret\"],\"action\":\"mask\"},{\"path\":[\"payload\",\"safe\"],\"action\":\"allow\"},{\"path\":[\"payload\",\"secret\"],\"action\":\"remove\"},{\"path\":[\"huge_text\"],\"action\":\"allow\"}]}}"
   curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "$inspection_policy" http://127.0.0.1:18080/v1/connections/$reader_id/policy >/dev/null
   inspected_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$reader_id\",\"operation_id\":\"$sensitive_id\",\"revision\":1,\"parameters\":{},\"purpose\":\"inspection\",\"idempotency_key\":\"spec04-inspected\",\"deadline_epoch\":$deadline_epoch}"
   inspected_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$inspected_body" http://127.0.0.1:18080/v1/requests)
@@ -376,14 +387,17 @@ if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   bulk_end_ns=$(date +%s%N)
   bulk_rows_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/results/$bulk_request_id/rows)
   [[ "$bulk_rows_status" == 413 ]]
-  curl --fail --silent -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/results/$bulk_request_id/stream >"$smoke_dir/bulk.ndjson"
+  bulk_stream_start_ns=$(date +%s%N)
+  bulk_ttfb_s=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -o "$smoke_dir/bulk.ndjson" -w '%{time_starttransfer}' http://127.0.0.1:18080/v1/results/$bulk_request_id/stream)
+  bulk_stream_end_ns=$(date +%s%N)
   grep -q "\"complete\":true,\"row_count\":$bulk_rows" "$smoke_dir/bulk.ndjson"
   [[ $(grep -c '"sequence":' "$smoke_dir/bulk.ndjson") -gt 1 ]]
   curl --silent --limit-rate 1k --max-time 1 -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/results/$bulk_request_id/stream >/dev/null || true
   kill "$rss_sampler_pid" 2>/dev/null || true
   wait "$rss_sampler_pid" 2>/dev/null || true
   read -r max_service_rss max_worker_rss < <(awk '{if($1>s)s=$1;if($2>w)w=$2} END {print s+0,w+0}' "$smoke_dir/rss.samples")
-  echo "inspection benchmark: rows=$bulk_rows execution_ms=$(( (bulk_end_ns-bulk_start_ns)/1000000 )) peak_service_rss_kib=$max_service_rss peak_worker_rss_kib=$max_worker_rss"
+  bulk_ttfb_ms=$(awk -v seconds="$bulk_ttfb_s" 'BEGIN {printf "%.0f",seconds*1000}')
+  echo "inspection benchmark: dataset_rows=$bulk_dataset_rows rows=$bulk_rows result_bytes=$(wc -c <"$smoke_dir/bulk.ndjson") first_safe_ms=$(( (bulk_stream_start_ns-bulk_start_ns)/1000000 + bulk_ttfb_ms )) execution_ms=$(( (bulk_end_ns-bulk_start_ns)/1000000 )) delivery_ms=$(( (bulk_stream_end_ns-bulk_start_ns)/1000000 )) peak_service_rss_kib=$max_service_rss peak_worker_rss_kib=$max_worker_rss"
   [[ "$max_service_rss" -lt 262144 && "$max_worker_rss" -lt 262144 ]]
   curl --fail --silent http://127.0.0.1:18080/health/ready | grep -q '"status":"ready"'
 
@@ -465,6 +479,10 @@ if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   [[ $("$build_dir/sentry-pg-fixture" active "$SENTRY_TEST_PG_URL") -gt 0 ]]
   curl --fail --silent -H "Authorization: Bearer $agent_token" -X POST http://127.0.0.1:18080/v1/requests/$cancel_id/cancel >/dev/null
   wait_state "$cancel_id" cancelled_confirmed
+  for _ in {1..50}; do
+    [[ $("$build_dir/sentry-pg-fixture" active "$SENTRY_TEST_PG_URL") == 0 ]] && break
+    sleep 0.1
+  done
   [[ $("$build_dir/sentry-pg-fixture" active "$SENTRY_TEST_PG_URL") == 0 ]]
   reuse_body=${read_body/spec03-denied/spec03-reuse}
   reuse_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$reuse_body" http://127.0.0.1:18080/v1/requests)
@@ -1160,6 +1178,38 @@ if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
 fi
 control_resumed=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/control/dispatch/resume)
 [[ "$control_resumed" == *'"suspended":false'* ]]
+"$build_dir/sentry-service" backup "$smoke_dir/online-backup.db" >"$smoke_dir/backup.log"
+[[ -s "$smoke_dir/online-backup.db" ]]
+if env -u SENTRY_MASTER_KEY_B64 "$build_dir/sentry-service" restore "$smoke_dir/online-backup.db" "$smoke_dir/no-key-restore" >/dev/null 2>&1; then
+  echo 'restore without the separately held vault key unexpectedly succeeded' >&2
+  exit 1
+fi
+"$build_dir/sentry-service" restore "$smoke_dir/online-backup.db" "$smoke_dir/restored" >"$smoke_dir/restore.log"
+[[ "$(cat "$smoke_dir/restore.log")" == *'dispatch suspended'* ]]
+python3 - "$smoke_dir/online-backup.db" "$smoke_dir/restored/sentry.db" <<'PY'
+import sqlite3, sys
+source, restored = [sqlite3.connect(path) for path in sys.argv[1:]]
+for table in ('policies', 'audit_events', 'requests', 'connections'):
+    source_count = source.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
+    restored_count = restored.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
+    assert source_count == restored_count, (table, source_count, restored_count)
+assert restored.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+assert restored.execute('SELECT suspended FROM dispatch_control WHERE id=1').fetchone()[0] == 1
+source.close(); restored.close()
+PY
+restored_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+SENTRY_DATA_DIR="$smoke_dir/restored" SENTRY_BIND="127.0.0.1:$restored_port" "$build_dir/sentry-service" >"$smoke_dir/restored-service.log" 2>&1 &
+restored_pid=$!
+for _ in {1..50}; do
+  if curl --fail --silent "http://127.0.0.1:$restored_port/health/ready" | grep -q '"status":"ready"'; then break; fi
+  if ! kill -0 "$restored_pid" 2>/dev/null; then cat "$smoke_dir/restored-service.log" >&2; exit 1; fi
+  sleep 0.1
+done
+restored_dispatch=$(curl --fail --silent --show-error --retry 3 --retry-all-errors --retry-delay 1 -H "Authorization: Bearer $admin_token" "http://127.0.0.1:$restored_port/v1/control/dispatch")
+[[ "$restored_dispatch" == *'"suspended":true'* ]]
+kill "$restored_pid"
+wait "$restored_pid" 2>/dev/null || true
+restored_pid=''
 kill "$smoke_pid"
 wait "$smoke_pid" 2>/dev/null || true
 smoke_pid=''

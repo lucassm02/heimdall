@@ -1068,6 +1068,52 @@ impl Store {
         Ok(count)
     }
 
+    /// A restored snapshot has no surviving workers. Mark every old lease
+    /// uncertain before an operator can resume the suspended dispatcher.
+    pub fn reconcile_restored_queue(&self) -> Result<(usize, i64, i64), StoreError> {
+        let db = self.db.connect().map_err(internal)?;
+        let suspended: bool = db
+            .query_row(
+                "SELECT suspended FROM dispatch_control WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        if !suspended {
+            return Err(StoreError::Conflict);
+        }
+        let mut statement = db
+            .prepare("SELECT request_id,attempt_id FROM jobs WHERE state='leased'")
+            .map_err(internal)?;
+        let leases: Vec<(String, String)> = statement
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(internal)?
+            .collect::<Result<_, _>>()
+            .map_err(internal)?;
+        drop(statement);
+        drop(db);
+        let mut unknown = 0;
+        for (request_id, attempt_id) in leases {
+            if self.mark_unknown(&request_id, Uuid::parse_str(&attempt_id).map_err(internal)?)? {
+                unknown += 1;
+            }
+        }
+        let db = self.db.connect().map_err(internal)?;
+        let ready: i64 = db
+            .query_row("SELECT count(*) FROM jobs WHERE state='ready'", [], |r| {
+                r.get(0)
+            })
+            .map_err(internal)?;
+        let pending_unknown: i64 = db
+            .query_row(
+                "SELECT count(*) FROM jobs WHERE state='outcome_unknown'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        Ok((unknown, ready, pending_unknown))
+    }
+
     /// An administrator explicitly resolves an unknown outcome before any new attempt.
     pub fn reconcile_request(
         &self,
@@ -1342,7 +1388,7 @@ mod tests {
         let db = Arc::new(Database::initialize(path.clone()).unwrap());
         let vault = Arc::new(Vault::from_key([47; 32]));
         vault.verify_or_initialize(&db).unwrap();
-        let store = Arc::new(Store::new(db, vault));
+        let store = Arc::new(Store::new(db.clone(), vault));
         let admin_token = store.bootstrap_admin().unwrap();
         let admin = store.authenticate(&admin_token.value).unwrap().unwrap();
         let agent_id = store
@@ -1431,6 +1477,21 @@ mod tests {
         let claims: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
         assert_eq!(claims.iter().filter(|c| c.is_some()).count(), 1);
         let first = claims.into_iter().flatten().next().unwrap();
+        let snapshot = root.path().join("leased-snapshot.db");
+        db.online_backup(&snapshot).unwrap();
+        let restored_db =
+            Arc::new(Database::restore_backup(&snapshot, &root.path().join("restored")).unwrap());
+        let restored_vault = Arc::new(Vault::from_key([47; 32]));
+        restored_vault.verify_or_initialize(&restored_db).unwrap();
+        let restored_store = Store::new(restored_db, restored_vault);
+        let (old_leases, ready, uncertain) = restored_store.reconcile_restored_queue().unwrap();
+        assert_eq!((old_leases, ready, uncertain), (1, 0, 1));
+        assert!(!restored_store
+            .mark_unknown(&request.id, first.attempt_id)
+            .unwrap());
+        assert!(!restored_store
+            .finish_attempt(&request.id, first.attempt_id, ReadOutcome::Completed, 1)
+            .unwrap());
         assert!(store.mark_unknown(&request.id, first.attempt_id).unwrap());
         assert!(store.reserve_job("worker-3").unwrap().is_none());
         store.reconcile_request(&admin, &request.id, true).unwrap();

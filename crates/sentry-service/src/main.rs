@@ -13,13 +13,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "restore") {
+        if args.len() != 3 {
+            return Err("usage: sentry-service restore <snapshot.db> <new-data-dir>".into());
+        }
+        let vault = Arc::new(Vault::from_env()?);
+        let database = Arc::new(Database::restore_backup(
+            std::path::Path::new(&args[1]),
+            std::path::Path::new(&args[2]),
+        )?);
+        vault.verify_or_initialize(&database)?;
+        let store = Store::new(database, vault);
+        let (old_leases, ready, uncertain) = store.reconcile_restored_queue()?;
+        println!("restore ready: dispatch suspended, old_leases={old_leases}, ready_jobs={ready}, uncertain_jobs={uncertain}");
+        return Ok(());
+    }
     let config = Config::from_env()?;
     let vault = Arc::new(Vault::from_env()?);
     let database = Arc::new(Database::initialize(config.data_dir)?);
     vault.verify_or_initialize(&database)?;
     database.check_ready()?;
     let store = Arc::new(Store::new(database.clone(), vault));
-    match std::env::args().nth(1).as_deref() {
+    match args.first().map(String::as_str) {
         Some("bootstrap") => {
             let issued = store
                 .bootstrap_admin()
@@ -28,6 +44,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 "operator_id={} token_id={} token={}",
                 issued.identity_id, issued.id, issued.value
             );
+            return Ok(());
+        }
+        Some("backup") if args.len() == 2 => {
+            database.online_backup(std::path::Path::new(&args[1]))?;
+            println!("backup ready: {}", args[1]);
             return Ok(());
         }
         None => {}
