@@ -137,6 +137,14 @@ fn review_template(
                 .collect(),
             risk::analyze_http(&template),
         )),
+        OperationTemplate::SqlServer(template) => Ok((
+            template
+                .parameters
+                .iter()
+                .map(|item| item.name.clone())
+                .collect(),
+            risk::analyze_sql_server(&template),
+        )),
     }
 }
 

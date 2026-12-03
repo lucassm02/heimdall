@@ -4,6 +4,7 @@ use crate::{
 };
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use sentry_connectors::http::HttpEndpoint;
+use sentry_connectors::sql_server::SqlServerEndpoint;
 use sentry_domain::{IdentityKind, Role};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -348,23 +349,61 @@ impl Store {
         bearer: String,
         test_target: bool,
     ) -> Result<ConnectionRecord, StoreError> {
+        if !endpoint.valid() {
+            return Err(StoreError::Invalid);
+        }
+        self.create_secret_connection(
+            owner,
+            name,
+            "http",
+            serde_json::to_value(endpoint).map_err(internal)?,
+            bearer,
+            test_target,
+        )
+    }
+
+    pub fn create_sql_server_connection(
+        &self,
+        owner: &Principal,
+        name: String,
+        endpoint: SqlServerEndpoint,
+        password: String,
+        test_target: bool,
+    ) -> Result<ConnectionRecord, StoreError> {
+        if !endpoint.valid() {
+            return Err(StoreError::Invalid);
+        }
+        self.create_secret_connection(
+            owner,
+            name,
+            "sql_server",
+            serde_json::to_value(endpoint).map_err(internal)?,
+            password,
+            test_target,
+        )
+    }
+
+    fn create_secret_connection(
+        &self,
+        owner: &Principal,
+        name: String,
+        kind: &'static str,
+        endpoint: serde_json::Value,
+        secret: String,
+        test_target: bool,
+    ) -> Result<ConnectionRecord, StoreError> {
         if !owner.has(Role::Administer) {
             return Err(StoreError::Forbidden);
         }
-        if name.trim().is_empty()
-            || name.len() > 100
-            || !endpoint.valid()
-            || bearer.is_empty()
-            || bearer.len() > 4096
-        {
+        if name.trim().is_empty() || name.len() > 100 || secret.is_empty() || secret.len() > 4096 {
             return Err(StoreError::Invalid);
         }
-        let bearer = Zeroizing::new(bearer);
+        let secret = Zeroizing::new(secret);
         let id = Uuid::new_v4().to_string();
         let secret_id = Uuid::new_v4().to_string();
         let encrypted = self
             .vault
-            .encrypt(&secret_id, bearer.as_bytes())
+            .encrypt(&secret_id, secret.as_bytes())
             .map_err(|_| StoreError::Unavailable)?;
         let endpoint_json = serde_json::to_string(&endpoint).map_err(internal)?;
         let mut db = self.db.connect().map_err(internal)?;
@@ -374,15 +413,15 @@ impl Store {
             params![secret_id, encrypted, KEY_VERSION],
         )
         .map_err(internal)?;
-        tx.execute("INSERT INTO connections(id,owner_identity_id,kind,endpoint,scope_json,secret_ref_id,name,test_target) VALUES (?1,?2,'http',?3,'{}',?4,?5,?6)",params![id,owner.id,endpoint_json,secret_id,name,test_target]).map_err(internal)?;
+        tx.execute("INSERT INTO connections(id,owner_identity_id,kind,endpoint,scope_json,secret_ref_id,name,test_target) VALUES (?1,?2,?3,?4,'{}',?5,?6,?7)",params![id,owner.id,kind,endpoint_json,secret_id,name,test_target]).map_err(internal)?;
         tx.execute("INSERT INTO policies(id,version,connection_id,rules_json) VALUES (?1,1,?2,'{\"rules\":[]}')",params![format!("default:{id}"),id]).map_err(internal)?;
         record_connection_event(&tx, &owner.id, &id, "connection_created")?;
         tx.commit().map_err(internal)?;
         Ok(ConnectionRecord {
             id,
             name,
-            kind: "http",
-            endpoint: serde_json::to_value(endpoint).map_err(internal)?,
+            kind,
+            endpoint,
             revoked: false,
             test_target,
         })
@@ -422,15 +461,24 @@ impl Store {
                 }
                 serde_json::to_value(parsed).map_err(internal)?
             }
+            "sql_server" => {
+                let parsed: SqlServerEndpoint =
+                    serde_json::from_str(&endpoint).map_err(internal)?;
+                if !parsed.valid() {
+                    return Err(StoreError::Unavailable);
+                }
+                serde_json::to_value(parsed).map_err(internal)?
+            }
             _ => return Err(StoreError::Unavailable),
         };
         Ok(ConnectionRecord {
             id: id.to_owned(),
             name,
-            kind: if kind == "postgres" {
-                "postgres"
-            } else {
-                "http"
+            kind: match kind.as_str() {
+                "postgres" => "postgres",
+                "http" => "http",
+                "sql_server" => "sql_server",
+                _ => unreachable!(),
             },
             endpoint,
             revoked: false,
@@ -624,6 +672,31 @@ impl Store {
             .map_err(|_| StoreError::Unavailable)?;
         let bearer = String::from_utf8(cleartext.to_vec()).map_err(|_| StoreError::Unavailable)?;
         Ok((endpoint, Zeroizing::new(bearer)))
+    }
+
+    pub fn sql_server_material(
+        &self,
+        id: &str,
+    ) -> Result<(SqlServerEndpoint, Zeroizing<String>), StoreError> {
+        let connection = self.db.connect().map_err(internal)?;
+        let row: Option<(String, String, Vec<u8>, i64)> = connection.query_row("SELECT c.endpoint,s.id,s.encrypted_value,s.key_version FROM connections c JOIN secret_refs s ON s.id=c.secret_ref_id WHERE c.id=?1 AND c.kind='sql_server' AND c.revoked_at IS NULL AND s.revoked_at IS NULL", [id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional().map_err(internal)?;
+        let Some((endpoint_json, secret_id, encrypted, key_version)) = row else {
+            return Err(StoreError::NotFound);
+        };
+        if key_version != KEY_VERSION {
+            return Err(StoreError::Unavailable);
+        }
+        let endpoint: SqlServerEndpoint = serde_json::from_str(&endpoint_json).map_err(internal)?;
+        if !endpoint.valid() {
+            return Err(StoreError::Unavailable);
+        }
+        let cleartext = self
+            .vault
+            .decrypt(&secret_id, &encrypted)
+            .map_err(|_| StoreError::Unavailable)?;
+        let password =
+            String::from_utf8(cleartext.to_vec()).map_err(|_| StoreError::Unavailable)?;
+        Ok((endpoint, Zeroizing::new(password)))
     }
 
     pub fn history(

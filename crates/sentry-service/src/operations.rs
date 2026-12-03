@@ -4,6 +4,7 @@ use crate::{
 };
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use sentry_connectors::http::HttpTemplate;
+use sentry_connectors::sql_server::SqlServerTemplate;
 use sentry_domain::{
     transform::{default_transform_version, Transform, TRANSFORM_VERSION},
     IdentityKind, Role,
@@ -55,6 +56,7 @@ pub struct ReadTemplate {
 pub enum OperationTemplate {
     Postgres(ReadTemplate),
     Http(HttpTemplate),
+    SqlServer(SqlServerTemplate),
 }
 
 impl OperationTemplate {
@@ -76,6 +78,14 @@ impl OperationTemplate {
                 }
                 Ok(Self::Http(template))
             }
+            "sql_server" => {
+                let template: SqlServerTemplate =
+                    serde_json::from_value(value.clone()).map_err(|_| StoreError::Invalid)?;
+                if !template.valid() {
+                    return Err(StoreError::Invalid);
+                }
+                Ok(Self::SqlServer(template))
+            }
             _ => Err(StoreError::Unavailable),
         }
     }
@@ -84,6 +94,7 @@ impl OperationTemplate {
         match self {
             Self::Postgres(value) => value.accepts(parameters),
             Self::Http(value) => value.accepts(parameters),
+            Self::SqlServer(value) => value.accepts(parameters),
         }
     }
 
@@ -91,6 +102,7 @@ impl OperationTemplate {
         match self {
             Self::Postgres(value) => i64::from(value.max_runtime_seconds),
             Self::Http(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
+            Self::SqlServer(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
         }
     }
 }

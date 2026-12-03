@@ -4,6 +4,7 @@ use crate::{
 };
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use sentry_connectors::http::{HttpEffect, HttpEndpoint, HttpTemplate};
+use sentry_connectors::sql_server::{SqlServerEndpoint, SqlServerTemplate};
 use sentry_domain::inspector::{ResultPolicy, MAX_BATCH_BYTES, MAX_RESULT_BYTES};
 use sentry_domain::transform::{Transform, TRANSFORM_VERSION};
 use sentry_domain::{ReadOutcome, Role};
@@ -49,6 +50,10 @@ pub enum JobTarget {
     Http {
         endpoint: HttpEndpoint,
         template: HttpTemplate,
+    },
+    SqlServer {
+        endpoint: SqlServerEndpoint,
+        template: SqlServerTemplate,
     },
 }
 
@@ -165,10 +170,15 @@ impl Store {
                 endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
                 template,
             },
+            OperationTemplate::SqlServer(template) => JobTarget::SqlServer {
+                endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
+                template,
+            },
         };
         let allowed_target = match &target {
             JobTarget::Postgres { endpoint, .. } => endpoint.is_loopback(),
             JobTarget::Http { endpoint, .. } => endpoint.valid(),
+            JobTarget::SqlServer { endpoint, .. } => endpoint.valid(),
         };
         if !allowed_target {
             tx.execute(
@@ -338,6 +348,11 @@ impl Store {
                 (template.columns, template.aliases, template.limit as usize)
             }
             OperationTemplate::Http(template) => (template.response_fields, BTreeMap::new(), 1),
+            OperationTemplate::SqlServer(template) => (
+                template.column_names(),
+                BTreeMap::new(),
+                template.limit as usize,
+            ),
         };
         let policy: crate::policy::PolicySet =
             serde_json::from_str(&policy_json).map_err(internal)?;
@@ -465,6 +480,16 @@ impl Store {
                     )
                 }
                 OperationTemplate::Http(_) => ("complete", false, "http_response", 1),
+                OperationTemplate::SqlServer(template) => (
+                    if safe_rows < template.limit as i64 {
+                        "complete"
+                    } else {
+                        "limited"
+                    },
+                    safe_rows >= template.limit as i64,
+                    "rows",
+                    1,
+                ),
             };
             tx.execute("INSERT INTO result_metadata(id,connection_id,request_id,summary_json) VALUES (?1,?2,?1,?3)",params![id,connection_id,serde_json::json!({"row_count":safe_rows,"byte_count":safe_bytes,"batch_count":last_batch,"complete":true,"transform_version":transform_version,"transform":transform,"coverage":coverage,"partial":partial,"units":"rows"}).to_string()]).map_err(internal)?;
         } else if last_batch > 0 {

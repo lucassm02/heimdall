@@ -27,6 +27,7 @@ use axum::{
 };
 use futures_util::stream;
 use sentry_connectors::http::HttpEndpoint;
+use sentry_connectors::sql_server::SqlServerEndpoint;
 use sentry_domain::{ErrorCode, ErrorResponse, IdentityKind, Role, CONTRACT_VERSION};
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
@@ -336,6 +337,17 @@ async fn create_connection(
                 body.test_target,
             )
         }
+        "sql_server" => {
+            let endpoint: SqlServerEndpoint =
+                serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
+            store.create_sql_server_connection(
+                &actor,
+                body.name,
+                endpoint,
+                body.password,
+                body.test_target,
+            )
+        }
         _ => Err(StoreError::Invalid),
     })
     .await?;
@@ -422,6 +434,23 @@ async fn test_connection(
         move |store| store.connection(&actor, &id).map(|record| record.kind)
     })
     .await?;
+    if kind == "sql_server" {
+        let (endpoint, password) = run(state.store.clone(), move |store| {
+            store.sql_server_material(&id)
+        })
+        .await?;
+        let ok = state
+            .worker
+            .lock()
+            .await
+            .test_sql_server(endpoint, password)
+            .await
+            .map_err(|_| ApiError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: ErrorCode::Unavailable,
+            })?;
+        return Ok(Json(TestResponse { ok }));
+    }
     if kind != "postgres" {
         return Err(ApiError {
             status: StatusCode::NOT_IMPLEMENTED,

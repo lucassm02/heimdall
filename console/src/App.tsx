@@ -27,7 +27,7 @@ const destination = (endpoint: Connection['endpoint']) => 'database' in endpoint
   ? `${endpoint.host}:${endpoint.port}/${endpoint.database}`
   : `${endpoint.scheme}://${endpoint.host}:${endpoint.port}${endpoint.base_path}`
 const templateSummary = (template: Template) => 'table' in template
-  ? `${template.table} · ${template.columns.join(', ')}`
+  ? `${template.table} · ${template.columns.map(column => typeof column === 'string' ? column : column.name).join(', ')}`
   : `${template.method.toUpperCase()} ${template.path} · ${template.effect}`
 const date = (value: string | number) => new Date(typeof value === 'number' ? value * 1000 : `${value.replace(' ', 'T')}Z`).toLocaleString('pt-BR')
 const terminal = new Set(['completed', 'failed', 'denied', 'cancelled_confirmed', 'outcome_unknown'])
@@ -68,8 +68,9 @@ function App() {
   const [simulation, setSimulation] = useState<SimulationVerdict | null>(null)
   const [simulationHistory, setSimulationHistory] = useState<SimulationVerdict[]>([])
   const [templateText, setTemplateText] = useState('')
-  const [newConnection, setNewConnection] = useState({ name: '', host: '127.0.0.1', port: 5432, database: '', username: '', password: '', test_target: false })
+  const [newConnection, setNewConnection] = useState({ kind: 'postgres', name: '', host: '127.0.0.1', port: 5432, database: '', username: '', password: '', test_target: false })
   const [newHttpConnection, setNewHttpConnection] = useState({ name: '', scheme: 'http', host: '127.0.0.1', port: 8081, base_path: '/api', password: '' })
+  const [newSqlConnection, setNewSqlConnection] = useState({ name: '', host: '127.0.0.1', port: 1433, database: '', username: '', password: '', test_target: false })
   const [grant, setGrant] = useState({ connection_id: '', identity_id: '', role: 'execute' })
   const [newOperationName, setNewOperationName] = useState('')
   const [newOperationTemplate, setNewOperationTemplate] = useState(JSON.stringify({ table: 'approved_table', columns: ['id'], parameters: [], limit: 100, transform_version: 1, transform: { kind: 'rows' } }, null, 2))
@@ -171,10 +172,10 @@ function App() {
   const addConnection = async (event: FormEvent) => {
     event.preventDefault(); setBusy(true)
     try {
-      const { name, password, test_target, ...endpoint } = newConnection
-      const record = await post<Connection>(token, '/v1/connections', { name, endpoint, password, test_target })
+      const { kind, name, password, test_target, ...endpoint } = newConnection
+      const record = await post<Connection>(token, '/v1/connections', { kind, name, endpoint, password, test_target })
       setConnections(current => [...current, record]); setConnectionId(record.id)
-      setNewConnection({ name: '', host: '127.0.0.1', port: 5432, database: '', username: '', password: '', test_target: false })
+      setNewConnection({ kind: 'postgres', name: '', host: '127.0.0.1', port: 5432, database: '', username: '', password: '', test_target: false })
       setNotice('Conexão criada. Configure concessões e política antes de executar.')
     } catch { setNotice('Falha ao criar conexão. Confira os campos e permissões.') }
     finally { setBusy(false) }
@@ -188,6 +189,17 @@ function App() {
       setNewHttpConnection({ name: '', scheme: 'http', host: '127.0.0.1', port: 8081, base_path: '/api', password: '' })
       setNotice('Destino HTTP criado. Defina uma operação e sua política antes de executar.')
     } catch { setNotice('Falha ao criar destino HTTP. Use um IP explícito e caminho base seguro.') }
+    finally { setBusy(false) }
+  }
+  const addSqlConnection = async (event: FormEvent) => {
+    event.preventDefault(); setBusy(true)
+    try {
+      const { name, password, test_target, ...endpoint } = newSqlConnection
+      const record = await post<Connection>(token, '/v1/connections', { kind: 'sql_server', name, endpoint, password, test_target })
+      setConnections(current => [...current, record]); setConnectionId(record.id)
+      setNewSqlConnection({ name: '', host: '127.0.0.1', port: 1433, database: '', username: '', password: '', test_target: false })
+      setNotice('Destino SQL Server criado. Defina operações e política antes de executar.')
+    } catch { setNotice('Falha ao criar destino SQL Server. Use um host local e credenciais válidas.') }
     finally { setBusy(false) }
   }
   const testConnection = async (id: string) => {
@@ -291,18 +303,19 @@ function App() {
             <small>{item.risk.capacity} · {item.risk.scope} · {item.risk.effect}</small>
           </div></li>)}</ol>
         </div>}
-        {view === 'operations' && editing && <div className="panel form-panel">
+        {view === 'operations' && editing && connections.find(item => item.id === connectionId)?.kind !== 'sql_server' && <div className="panel form-panel">
           <p className="eyebrow">SIMULAÇÃO SEGREGADA</p><h3>Executar amostra no destino de teste</h3>
           <p className="muted">Usa somente credenciais da conexão de teste. A amostra é limitada a 1.000 linhas e nunca autoriza a operação.</p>
           <label className="field">Destino de teste<select value={simulationTarget} onChange={event => setSimulationTarget(event.target.value)}>
             <option value="">Selecione uma conexão de teste</option>
-            {connections.filter(item => item.test_target && item.id !== connectionId).map(item => <option key={item.id} value={item.id}>{item.name} · {destination(item.endpoint)}</option>)}
+            {connections.filter(item => item.test_target && item.id !== connectionId && item.kind === connections.find(source => source.id === connectionId)?.kind).map(item => <option key={item.id} value={item.id}>{item.name} · {destination(item.endpoint)}</option>)}
           </select></label>
           <textarea aria-label="Parâmetros da simulação em JSON" className="code-editor" rows={4} spellCheck={false} value={simulationParameters} onChange={event => setSimulationParameters(event.target.value)} />
           <button className="button outline" disabled={busy || !simulationTarget} onClick={() => void simulate()}>Simular revisão atual</button>
           {simulation && simulation.operation_id === editing && <p className="muted">Resultado: {label(simulation.outcome)} · {simulation.inspected_rows} linhas inspecionadas · limite {simulation.sampled_limit}. Efeito: {label(simulation.predicted_effect)}. Desconhecido: {simulation.unknowns.map(label).join(', ')}.</p>}
           {simulationHistory.filter(item => item.operation_id === editing).length > 0 && <ol className="timeline">{simulationHistory.filter(item => item.operation_id === editing).map(item => <li key={item.id}><span /><div><strong>Simulação da revisão {item.revision} · {label(item.outcome)}</strong><small>{item.inspected_rows} linhas · política v{item.policy_version} · destino {short(item.test_connection_id)}</small></div></li>)}</ol>}
         </div>}
+        {view === 'operations' && editing && connections.find(item => item.id === connectionId)?.kind === 'sql_server' && <div className="panel form-panel"><p className="eyebrow">CAPACIDADE SQL SERVER</p><p className="muted">Leituras parametrizadas e cancelamento confirmado no servidor estão disponíveis. A simulação segregada deste conector ainda não está disponível.</p></div>}
         {view === 'connections' && admin && <form className="panel form-panel" onSubmit={addHttpConnection}>
           <p className="eyebrow">DESTINO HTTP</p><h3>Adicionar API REST</h3>
           <p className="muted">Use um IP explícito. Caminho e cabeçalhos de cada chamada são fixados na revisão da operação.</p>
@@ -314,6 +327,18 @@ function App() {
             <Field title="Caminho base" value={newHttpConnection.base_path} change={value => setNewHttpConnection({ ...newHttpConnection, base_path: value })} />
             <Field title="Token bearer" value={newHttpConnection.password} change={value => setNewHttpConnection({ ...newHttpConnection, password: value })} type="password" />
           </div><button className="button primary" disabled={busy}>Criar destino HTTP</button>
+        </form>}
+        {view === 'connections' && admin && <form className="panel form-panel" onSubmit={addSqlConnection}>
+          <p className="eyebrow">DESTINO SQL SERVER</p><h3>Adicionar banco SQL Server</h3>
+          <p className="muted">Use um host local e uma conta com permissão apenas de leitura.</p>
+          <div className="form-grid">
+            <Field title="Nome" value={newSqlConnection.name} change={value => setNewSqlConnection({ ...newSqlConnection, name: value })} />
+            <Field title="Host" value={newSqlConnection.host} change={value => setNewSqlConnection({ ...newSqlConnection, host: value })} />
+            <Field title="Porta" value={String(newSqlConnection.port)} change={value => setNewSqlConnection({ ...newSqlConnection, port: Number(value) })} type="number" />
+            <Field title="Banco" value={newSqlConnection.database} change={value => setNewSqlConnection({ ...newSqlConnection, database: value })} />
+            <Field title="Usuário" value={newSqlConnection.username} change={value => setNewSqlConnection({ ...newSqlConnection, username: value })} />
+            <Field title="Senha" value={newSqlConnection.password} change={value => setNewSqlConnection({ ...newSqlConnection, password: value })} type="password" />
+          </div><label className="field"><input type="checkbox" checked={newSqlConnection.test_target} onChange={event => setNewSqlConnection({ ...newSqlConnection, test_target: event.target.checked })} /> Ambiente segregado de teste</label><button className="button primary" disabled={busy}>Criar destino SQL Server</button>
         </form>}
         {view === 'connections' && admin && <form className="panel form-panel" onSubmit={grantRole}>
           <p className="eyebrow">ACESSO POR CONEXÃO</p><h3>Conceder papel a uma identidade</h3>
@@ -329,6 +354,7 @@ function App() {
           <p className="muted">Use uma projeção limitada e parâmetros tipados. A nova operação só executa após sua política ser publicada.</p>
           <Field title="Nome da operação" value={newOperationName} change={setNewOperationName} />
           {connections.find(item => item.id === connectionId)?.kind === 'http' && <button className="button outline" type="button" onClick={() => setNewOperationTemplate(JSON.stringify({ method: 'get', path: '/items', headers: {}, parameters: [], response_fields: ['status'], max_request_bytes: 1024, max_response_bytes: 4096, timeout_ms: 1000, effect: 'read', send_idempotency_key: false }, null, 2))}>Inserir exemplo HTTP</button>}
+          {connections.find(item => item.id === connectionId)?.kind === 'sql_server' && <button className="button outline" type="button" onClick={() => setNewOperationTemplate(JSON.stringify({ table: 'orders', columns: [{ name: 'id', kind: 'integer' }, { name: 'status', kind: 'text' }], parameters: [{ name: 'customer_id', column: 'customer_id', kind: 'integer' }], limit: 100, timeout_ms: 5000 }, null, 2))}>Inserir exemplo SQL Server</button>}
           <textarea aria-label="Novo template JSON" className="code-editor" rows={10} spellCheck={false} value={newOperationTemplate} onChange={event => setNewOperationTemplate(event.target.value)} />
           <button className="button primary" disabled={busy}>Criar operação</button>
         </form>}

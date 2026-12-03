@@ -2,6 +2,7 @@
 use sentry_connectors::{
     http::{self, HttpEndpoint, HttpFailure, HttpJob, HttpTemplate},
     postgres::ReadJob,
+    sql_server::{self, SqlServerEndpoint, SqlServerJob, SqlServerTemplate},
     Connector, PostgresConnector,
 };
 use sentry_domain::{ErrorCode, ReadOutcome, WorkerCommand, WorkerEvent, CONTRACT_VERSION};
@@ -71,6 +72,20 @@ async fn main() -> io::Result<()> {
                     ok,
                 })
             }
+            Ok(WorkerCommand::TestSqlServer { contract_version, correlation_id, endpoint, password }) => {
+                let password = Zeroizing::new(password);
+                let ok = if contract_version == CONTRACT_VERSION {
+                    if let Ok(endpoint) = serde_json::from_value::<SqlServerEndpoint>(endpoint) {
+                        if let Ok(mut client) = sql_server::connect(&endpoint, &password).await {
+                            match client.simple_query("SELECT 1").await {
+                                Ok(stream) => stream.into_row().await.is_ok_and(|row| row.is_some()),
+                                Err(_) => false,
+                            }
+                        } else { false }
+                    } else { false }
+                } else { false };
+                Some(WorkerEvent::ConnectionTested { contract_version: CONTRACT_VERSION, correlation_id, ok })
+            }
             Ok(WorkerCommand::ExecuteRead { contract_version, correlation_id, attempt_id, host, port, database, username, password, template, parameters, deadline_epoch, result_policy }) => {
                 if contract_version != CONTRACT_VERSION || active.is_some() {
                     Some(WorkerEvent::Rejected { contract_version: CONTRACT_VERSION, correlation_id, code: ErrorCode::InvalidRequest })
@@ -96,6 +111,36 @@ async fn main() -> io::Result<()> {
                             Err(_) => (ReadOutcome::Failed, 0),
                         };
                         let _ = forward.await;
+                        let _ = finish_tx.send(WorkerEvent::ReadFinished { contract_version: CONTRACT_VERSION, correlation_id, attempt_id, outcome, row_count }).await;
+                    });
+                    None
+                }
+            }
+            Ok(WorkerCommand::ExecuteSqlServer { contract_version, correlation_id, attempt_id, endpoint, password, template, parameters, result_policy, deadline_epoch }) => {
+                if contract_version != CONTRACT_VERSION || active.is_some() {
+                    Some(WorkerEvent::Rejected { contract_version: CONTRACT_VERSION, correlation_id, code: ErrorCode::InvalidRequest })
+                } else {
+                    let (cancel_tx, cancel_rx) = watch::channel(false);
+                    active = Some((attempt_id, cancel_tx));
+                    let tx = events_tx.clone();
+                    let finish_tx = events_tx.clone();
+                    tokio::spawn(async move {
+                        let _ = tx.send(WorkerEvent::ReadStarted { contract_version: CONTRACT_VERSION, correlation_id, attempt_id }).await;
+                        let parsed = serde_json::from_value::<SqlServerEndpoint>(endpoint).ok().zip(serde_json::from_value::<SqlServerTemplate>(template).ok());
+                        let (outcome, row_count) = if let Some((endpoint, template)) = parsed {
+                            let job = SqlServerJob { endpoint, password: Zeroizing::new(password), template, parameters, result_policy, deadline_epoch };
+                            let (batch_tx, mut batch_rx) = mpsc::channel::<Vec<serde_json::Value>>(1);
+                            let forward = tokio::spawn(async move {
+                                let mut sequence = 0u32;
+                                while let Some(rows) = batch_rx.recv().await {
+                                    sequence += 1;
+                                    if tx.send(WorkerEvent::ReadBatch { contract_version: CONTRACT_VERSION, correlation_id, attempt_id, sequence, rows }).await.is_err() { break; }
+                                }
+                            });
+                            let result = sql_server::execute(job, cancel_rx, batch_tx).await;
+                            let _ = forward.await;
+                            match result { Ok(count) => (ReadOutcome::Completed, count as u64), Err(value) => (value, 0) }
+                        } else { (ReadOutcome::Failed, 0) };
                         let _ = finish_tx.send(WorkerEvent::ReadFinished { contract_version: CONTRACT_VERSION, correlation_id, attempt_id, outcome, row_count }).await;
                     });
                     None

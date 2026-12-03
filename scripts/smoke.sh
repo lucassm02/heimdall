@@ -482,6 +482,36 @@ http_redirect_request=$(curl --fail --silent -H "Authorization: Bearer $agent_to
 http_redirect_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$http_redirect_request")
 wait_http_state "$http_redirect_request_id" failed
 [[ $(curl --fail --silent http://127.0.0.1:18081/metrics) == *'"leak_hits":0'* ]]
+curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$http_connection_id/revoke >/dev/null
+http_revoked_body=${http_get_body/http-get/http-revoked}
+http_revoked_body=${http_revoked_body/$http_deadline/$(( $(date +%s) + 5 ))}
+http_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$http_revoked_body" http://127.0.0.1:18080/v1/requests)
+[[ "$http_revoked_status" == 403 || "$http_revoked_status" == 404 ]]
+if [[ -n "${SENTRY_TEST_MSSQL_PORT:-}" ]]; then
+  sql_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"kind\":\"sql_server\",\"name\":\"Controlled SQL Server\",\"endpoint\":{\"host\":\"127.0.0.1\",\"port\":$SENTRY_TEST_MSSQL_PORT,\"database\":\"sentry_test\",\"username\":\"sentry_reader\"},\"password\":\"SentryReader!2026\"}" http://127.0.0.1:18080/v1/connections)
+  sql_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$sql_connection")
+  [[ -n "$sql_connection_id" && "$sql_connection" == *'"kind":"sql_server"'* && "$sql_connection" != *SentryReader* ]]
+  sql_test=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$sql_connection_id/test)
+  [[ "$sql_test" == '{"ok":true}' ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$sql_connection_id/grants >/dev/null
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$approver_id\",\"role\":\"approve\"}" http://127.0.0.1:18080/v1/connections/$sql_connection_id/grants >/dev/null
+  sql_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"SQL Server orders","template":{"table":"orders","columns":[{"name":"id","kind":"integer"},{"name":"status","kind":"text"},{"name":"paid","kind":"boolean"}],"parameters":[{"name":"customer_id","column":"customer_id","kind":"integer"}],"limit":10,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$sql_connection_id/operations)
+  sql_operation_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$sql_operation")
+  [[ -n "$sql_operation_id" ]]
+  sql_unsafe_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Unsafe SQL","template":{"table":"orders;DROP","columns":[{"name":"id","kind":"integer"}],"parameters":[],"limit":10,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$sql_connection_id/operations)
+  [[ "$sql_unsafe_status" == 400 ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$sql_operation_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$sql_connection_id/policy >/dev/null
+  sql_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$sql_connection_id\",\"operation_id\":\"$sql_operation_id\",\"revision\":1,\"parameters\":{\"customer_id\":7},\"purpose\":\"sql smoke\",\"idempotency_key\":\"sql-get\",\"deadline_epoch\":$(( $(date +%s) + 8 ))}"
+  sql_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$sql_body" http://127.0.0.1:18080/v1/requests)
+  sql_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$sql_request")
+  wait_http_state "$sql_request_id" completed
+  sql_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$sql_request_id/page?limit=10&max_bytes=4096")
+  [[ "$sql_page" == *'"status":"open"'* && "$sql_page" == *'"status":"paid"'* && "$sql_page" == *'"paid":true'* ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$sql_connection_id/revoke >/dev/null
+  sql_revoked_body=${sql_body/sql-get/sql-revoked}
+  sql_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$sql_revoked_body" http://127.0.0.1:18080/v1/requests)
+  [[ "$sql_revoked_status" == 403 || "$sql_revoked_status" == 404 ]]
+fi
 kill "$smoke_pid"
 wait "$smoke_pid" 2>/dev/null || true
 smoke_pid=''

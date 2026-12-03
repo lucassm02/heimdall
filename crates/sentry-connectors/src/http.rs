@@ -456,6 +456,34 @@ mod tests {
         assert!(wire.starts_with("POST "));
     }
 
+    #[tokio::test]
+    async fn unexpected_fields_and_oversized_write_results_are_not_delivered() {
+        let response = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{\"status\":\"ok\",\"secret\":\"x\"}";
+        let (port, request) = server(response, Duration::ZERO).await;
+        let (_sender, cancel) = watch::channel(false);
+        assert!(matches!(
+            execute(job(port, HttpMethod::Get), cancel).await,
+            Err(HttpFailure::Rejected)
+        ));
+        request.await.unwrap();
+        let (port, request) = server(response, Duration::ZERO).await;
+        let (_sender, cancel) = watch::channel(false);
+        assert!(matches!(
+            execute(job(port, HttpMethod::Post), cancel).await,
+            Err(HttpFailure::ConfirmedWithoutResult)
+        ));
+        request.await.unwrap();
+        let body = format!("{{\"status\":\"{}\"}}", "x".repeat(1500));
+        let response = Box::leak(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len()).into_boxed_str());
+        let (port, request) = server(response, Duration::ZERO).await;
+        let (_sender, cancel) = watch::channel(false);
+        assert!(matches!(
+            execute(job(port, HttpMethod::Post), cancel).await,
+            Err(HttpFailure::ConfirmedWithoutResult)
+        ));
+        request.await.unwrap();
+    }
+
     #[test]
     fn rejects_scope_escape_and_unclassified_headers() {
         let endpoint = HttpEndpoint {
