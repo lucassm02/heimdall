@@ -24,6 +24,7 @@ impl Database {
         secure_file(&path)?;
         let mut connection = Connection::open(&path)?;
         configure_connection(&connection)?;
+        connection.pragma_update(None, "journal_mode", "WAL")?;
         let current: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if current > SCHEMA_VERSION {
             return Err("database schema is newer than this binary".into());
@@ -67,8 +68,7 @@ impl Database {
 }
 
 fn configure_connection(connection: &Connection) -> rusqlite::Result<()> {
-    connection.busy_timeout(Duration::from_millis(250))?;
-    connection.pragma_update(None, "journal_mode", "WAL")?;
+    connection.busy_timeout(Duration::from_secs(1))?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
     connection.pragma_update(None, "synchronous", "FULL")?;
     Ok(())
