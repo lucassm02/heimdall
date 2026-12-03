@@ -4,6 +4,7 @@ use crate::{
     operations::{OperationTemplate, RequestRecord},
     policy::PolicySet,
     risk::{self, RiskReport},
+    risk_advisor::{self, AdvisorMetadata},
     store::{ConnectionRecord, Principal, Store, StoreError},
     AppState,
 };
@@ -28,6 +29,10 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/console/operations/{id}/simulations", get(simulations))
         .route("/v1/console/requests", get(requests))
         .route("/v1/console/requests/{id}", get(request_detail))
+        .route(
+            "/v1/console/requests/{id}/risk-advice",
+            get(request_risk_advice),
+        )
 }
 
 #[derive(Serialize)]
@@ -104,6 +109,12 @@ pub struct RequestDetail {
     risk_hint: &'static str,
     risk: RiskReport,
     decision_valid_until_epoch: i64,
+}
+
+#[derive(Serialize)]
+struct AdvisoryView {
+    decision: String,
+    advice: risk_advisor::Advisory,
 }
 
 fn operator(actor: &Principal) -> Result<(), StoreError> {
@@ -644,4 +655,35 @@ async fn request_detail(
     })
     .await?;
     Ok(([(CACHE_CONTROL, "no-store")], Json(record)))
+}
+
+async fn request_risk_advice(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let actor = principal(&state, &headers).await?;
+    let (metadata, decision) = run(state.store, move |store| {
+        let detail = store.console_request_detail(&actor, &id)?;
+        let connection = store.connection(&actor, &detail.request.connection_id)?;
+        let report = detail.risk;
+        Ok((
+            AdvisorMetadata {
+                contract_version: 1,
+                connector_kind: connection.kind.to_owned(),
+                deterministic_level: report.level.to_owned(),
+                capacity: report.capacity.to_owned(),
+                scope: report.scope.to_owned(),
+                effect: report.effect.to_owned(),
+                reason_codes: report.reasons.into_iter().map(str::to_owned).collect(),
+            },
+            detail.request.decision,
+        ))
+    })
+    .await?;
+    let advice = risk_advisor::advise(metadata).await;
+    Ok((
+        [(CACHE_CONTROL, "no-store")],
+        Json(AdvisoryView { decision, advice }),
+    ))
 }
