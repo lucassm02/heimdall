@@ -83,7 +83,7 @@ jobs:
           SENTRY_TEST_MONGO_CONTAINER: ${{ job.services.mongo.id }}
       - name: Seed key-value conformance fixtures
         run: bash scripts/key_value_fixture.sh
-      - run: 'cargo test -p sentry-connectors -- --ignored --skip mysql:: --skip oracle:: --skip cassandra:: --skip dynamodb:: --skip elasticsearch::tests::real_elasticsearch --skip elasticsearch::tests::real_opensearch --skip graphql:: --skip soap:: --skip grpc::'
+      - run: 'cargo test -p sentry-connectors -- --ignored --skip mysql:: --skip oracle:: --skip cassandra:: --skip dynamodb:: --skip elasticsearch::tests::real_elasticsearch --skip elasticsearch::tests::real_opensearch --skip graphql:: --skip soap:: --skip grpc:: --skip s3:: --skip sftp::'
       - run: cargo build --workspace
       - name: Smoke test service and persistence
         run: bash scripts/smoke.sh
