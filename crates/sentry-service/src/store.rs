@@ -554,26 +554,32 @@ impl Store {
         )
     }
 
-    pub fn create_elasticsearch_connection(
+    pub fn create_search_connection(
         &self,
         owner: &Principal,
         name: String,
+        kind: &str,
         endpoint: ElasticsearchEndpoint,
         password: String,
         test_target: bool,
     ) -> Result<ConnectionRecord, StoreError> {
+        let kind = match kind {
+            "elasticsearch" => "elasticsearch",
+            "opensearch" => "opensearch",
+            _ => return Err(StoreError::Invalid),
+        };
         if !endpoint.valid() || (endpoint.username.is_some() && password.is_empty()) {
             return Err(StoreError::Invalid);
         }
         let secret = if endpoint.username.is_some() {
             password
         } else {
-            "elasticsearch-local".into()
+            format!("{kind}-local")
         };
         self.create_secret_connection(
             owner,
             name,
-            "elasticsearch",
+            kind,
             serde_json::to_value(endpoint).map_err(internal)?,
             secret,
             test_target,
@@ -717,7 +723,7 @@ impl Store {
                 }
                 serde_json::to_value(parsed).map_err(internal)?
             }
-            "elasticsearch" => {
+            "elasticsearch" | "opensearch" => {
                 let parsed: ElasticsearchEndpoint =
                     serde_json::from_str(&endpoint).map_err(internal)?;
                 if !parsed.valid() {
@@ -744,6 +750,7 @@ impl Store {
                 "redis" => "redis",
                 "memcached" => "memcached",
                 "elasticsearch" => "elasticsearch",
+                "opensearch" => "opensearch",
                 _ => unreachable!(),
             },
             endpoint,

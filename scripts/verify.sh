@@ -23,6 +23,12 @@ if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   if [[ -z "${SENTRY_TEST_DYNAMODB_PORT:-}" ]]; then
     ignored_args+=(--skip dynamodb::)
   fi
+  if [[ -z "${SENTRY_TEST_ELASTICSEARCH_PORT:-}" ]]; then
+    ignored_args+=(--skip elasticsearch::tests::real_elasticsearch)
+  fi
+  if [[ -z "${SENTRY_TEST_OPENSEARCH_PORT:-}" ]]; then
+    ignored_args+=(--skip elasticsearch::tests::real_opensearch)
+  fi
   cargo test -p sentry-connectors -- "${ignored_args[@]}"
 fi
 cargo build --workspace

@@ -74,6 +74,7 @@ pub enum OperationTemplate {
     Redis(KeyValueTemplate),
     Memcached(KeyValueTemplate),
     Elasticsearch(ElasticsearchTemplate),
+    OpenSearch(ElasticsearchTemplate),
 }
 
 impl OperationTemplate {
@@ -168,13 +169,17 @@ impl OperationTemplate {
                     Self::Memcached(template)
                 })
             }
-            "elasticsearch" => {
+            "elasticsearch" | "opensearch" => {
                 let template: ElasticsearchTemplate =
                     serde_json::from_value(value.clone()).map_err(|_| StoreError::Invalid)?;
                 if !template.valid() {
                     return Err(StoreError::Invalid);
                 }
-                Ok(Self::Elasticsearch(template))
+                Ok(if kind == "opensearch" {
+                    Self::OpenSearch(template)
+                } else {
+                    Self::Elasticsearch(template)
+                })
             }
             _ => Err(StoreError::Unavailable),
         }
@@ -194,6 +199,7 @@ impl OperationTemplate {
             Self::Redis(value) => value.keys(parameters, Protocol::Redis).is_some(),
             Self::Memcached(value) => value.keys(parameters, Protocol::Memcached).is_some(),
             Self::Elasticsearch(value) => value.accepts(parameters),
+            Self::OpenSearch(value) => value.accepts(parameters),
         }
     }
 
@@ -212,6 +218,7 @@ impl OperationTemplate {
                 (value.timeout_ms.div_ceil(1000) + 5) as i64
             }
             Self::Elasticsearch(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
+            Self::OpenSearch(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
         }
     }
 }

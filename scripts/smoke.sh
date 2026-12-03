@@ -120,8 +120,8 @@ approver_token=$(sed -n 's/.*"token":"\([[:xdigit:]]*\)".*/\1/p' <<<"$approver_t
 policy_connection_response=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Policy test","endpoint":{"host":"127.0.0.1","port":5432,"database":"test","username":"test"},"password":"sentry-synthetic-secret-02"}' http://127.0.0.1:18080/v1/connections)
 policy_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$policy_connection_response")
 [[ "$policy_connection_response" != *sentry-synthetic-secret-02* ]]
-curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$policy_connection_id/grants >/dev/null
-curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$approver_id\",\"role\":\"approve\"}" http://127.0.0.1:18080/v1/connections/$policy_connection_id/grants >/dev/null
+curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$policy_connection_id/grants >/dev/null
+curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$approver_id\",\"role\":\"approve\"}" http://127.0.0.1:18080/v1/connections/$policy_connection_id/grants >/dev/null
 operation_response=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Read orders","template":{"table":"orders","columns":["id","status"],"parameters":[{"name":"customer_id","column":"customer_id","kind":"integer","min":1,"max":1000}],"limit":100}}' http://127.0.0.1:18080/v1/connections/$policy_connection_id/operations)
 operation_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$operation_response")
 [[ -n "$operation_id" ]]
@@ -152,7 +152,7 @@ second_operator=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -
 second_operator_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$second_operator")
 second_token_response=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/identities/$second_operator_id/tokens)
 second_token=$(sed -n 's/.*"token":"\([[:xdigit:]]*\)".*/\1/p' <<<"$second_token_response")
-curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$second_operator_id\",\"role\":\"approve\"}" http://127.0.0.1:18080/v1/connections/$policy_connection_id/grants >/dev/null
+curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$second_operator_id\",\"role\":\"approve\"}" http://127.0.0.1:18080/v1/connections/$policy_connection_id/grants >/dev/null
 curl --silent -o "$smoke_dir/decision-1.json" -w '%{http_code}' -H "Authorization: Bearer $approver_token" -X POST http://127.0.0.1:18080/v1/requests/$request_id/approve >"$smoke_dir/decision-1.status" &
 decision_pid_1=$!
 curl --silent -o "$smoke_dir/decision-2.json" -w '%{http_code}' -H "Authorization: Bearer $second_token" -X POST http://127.0.0.1:18080/v1/requests/$request_id/approve >"$smoke_dir/decision-2.status" &
@@ -200,8 +200,8 @@ if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   "$build_dir/sentry-pg-fixture" seed "$SENTRY_TEST_PG_URL"
   reader_response=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"name\":\"Read only PostgreSQL\",\"endpoint\":{\"host\":\"$pg_host\",\"port\":$pg_port,\"database\":\"$pg_database\",\"username\":\"sentry_reader\"},\"password\":\"sentry_reader_test\"}" http://127.0.0.1:18080/v1/connections)
   reader_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$reader_response")
-  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$reader_id/grants >/dev/null
-  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$approver_id\",\"role\":\"approve\"}" http://127.0.0.1:18080/v1/connections/$reader_id/grants >/dev/null
+  curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$reader_id/grants >/dev/null
+  curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$approver_id\",\"role\":\"approve\"}" http://127.0.0.1:18080/v1/connections/$reader_id/grants >/dev/null
   read_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Read test orders","template":{"table":"sentry_test_orders","columns":["id","status"],"parameters":[{"name":"customer_id","column":"customer_id","kind":"integer","min":1,"max":1000}],"limit":10}}' http://127.0.0.1:18080/v1/connections/$reader_id/operations)
   read_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$read_operation")
   test_target_response=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"name\":\"Segregated simulation\",\"endpoint\":{\"host\":\"$pg_host\",\"port\":$pg_port,\"database\":\"sentry_simulation\",\"username\":\"sentry_sim_reader\"},\"password\":\"sentry_sim_reader_test\",\"test_target\":true}" http://127.0.0.1:18080/v1/connections)
@@ -451,8 +451,8 @@ fi
 http_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"kind":"http","name":"Controlled REST API","endpoint":{"scheme":"http","host":"127.0.0.1","port":18081,"base_path":"/api"},"password":"http-smoke-secret"}' http://127.0.0.1:18080/v1/connections)
 http_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$http_connection")
 [[ -n "$http_connection_id" && "$http_connection" == *'"kind":"http"'* && "$http_connection" != *http-smoke-secret* ]]
-curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$http_connection_id/grants >/dev/null
-curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$approver_id\",\"role\":\"approve\"}" http://127.0.0.1:18080/v1/connections/$http_connection_id/grants >/dev/null
+curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$http_connection_id/grants >/dev/null
+curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$approver_id\",\"role\":\"approve\"}" http://127.0.0.1:18080/v1/connections/$http_connection_id/grants >/dev/null
 http_get_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"GET order","template":{"method":"get","path":"/orders","headers":{},"parameters":[{"name":"id","kind":"integer","max_length":null}],"response_fields":["status"],"max_request_bytes":1024,"max_response_bytes":4096,"timeout_ms":1000,"effect":"read"}}' http://127.0.0.1:18080/v1/connections/$http_connection_id/operations)
 http_get_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$http_get_operation")
 [[ -n "$http_get_id" ]]
@@ -529,7 +529,7 @@ echo_wrong_status=$(curl --silent -o /dev/null -w '%{http_code}' -H 'Authorizati
 echo_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"kind":"http","name":"SDK echo example","endpoint":{"scheme":"http","host":"127.0.0.1","port":18083,"base_path":"/"},"password":"sentry-echo-test-secret"}' http://127.0.0.1:18080/v1/connections)
 echo_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$echo_connection")
 [[ -n "$echo_connection_id" ]]
-curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$echo_connection_id/grants >/dev/null
+curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$echo_connection_id/grants >/dev/null
 echo_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"SDK echo read","template":{"method":"get","path":"/echo","headers":{},"parameters":[{"name":"message","kind":"text","max_length":128}],"response_fields":["message"],"max_request_bytes":1024,"max_response_bytes":4096,"timeout_ms":1000,"effect":"read"}}' http://127.0.0.1:18080/v1/connections/$echo_connection_id/operations)
 echo_operation_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$echo_operation")
 [[ -n "$echo_operation_id" ]]
@@ -552,8 +552,8 @@ done
 sqlite_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"kind\":\"sqlite\",\"name\":\"External SQLite\",\"endpoint\":{\"path\":\"$SENTRY_SQLITE_ALLOWED_ROOT/orders.db\"}}" http://127.0.0.1:18080/v1/connections)
 sqlite_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$sqlite_connection")
 [[ -n "$sqlite_connection_id" && "$sqlite_connection" == *'"kind":"sqlite"'* ]]
-curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$sqlite_connection_id/grants >/dev/null
-curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$approver_id\",\"role\":\"approve\"}" http://127.0.0.1:18080/v1/connections/$sqlite_connection_id/grants >/dev/null
+curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$sqlite_connection_id/grants >/dev/null
+curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$approver_id\",\"role\":\"approve\"}" http://127.0.0.1:18080/v1/connections/$sqlite_connection_id/grants >/dev/null
 sqlite_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"SQLite orders","template":{"table":"orders","columns":[{"name":"id","kind":"integer"},{"name":"status","kind":"text"},{"name":"paid","kind":"boolean"}],"parameters":[{"name":"customer_id","column":"customer_id","kind":"integer","max_length":null}],"limit":10,"timeout_ms":1000}}' http://127.0.0.1:18080/v1/connections/$sqlite_connection_id/operations)
 sqlite_operation_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$sqlite_operation")
 [[ -n "$sqlite_operation_id" ]]
@@ -574,7 +574,7 @@ if [[ -n "${SENTRY_TEST_MONGO_PORT:-}" ]]; then
   mongo_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"kind\":\"mongo\",\"name\":\"Controlled MongoDB\",\"endpoint\":{\"host\":\"127.0.0.1\",\"port\":$SENTRY_TEST_MONGO_PORT,\"database\":\"sentry_test\",\"username\":\"sentry_reader\"},\"password\":\"SentryMongoReader2026\"}" http://127.0.0.1:18080/v1/connections)
   mongo_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$mongo_connection")
   [[ -n "$mongo_connection_id" && "$mongo_connection" == *'"kind":"mongo"'* && "$mongo_connection" != *SentryMongoReader2026* ]]
-  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$mongo_connection_id/grants >/dev/null
+  curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$mongo_connection_id/grants >/dev/null
   mongo_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"MongoDB orders","template":{"collection":"orders","columns":[{"name":"status","kind":"text"},{"name":"paid","kind":"boolean"}],"parameters":[{"name":"customer_id","field":"customer_id","kind":"integer"}],"limit":10,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$mongo_connection_id/operations)
   mongo_operation_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$mongo_operation")
   [[ -n "$mongo_operation_id" ]]
@@ -617,7 +617,7 @@ if [[ -n "${SENTRY_TEST_REDIS_PORT:-}" && -n "${SENTRY_TEST_MEMCACHED_PORT:-}" ]
     kv_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"kind\":\"$kv_kind\",\"name\":\"Controlled $kv_kind\",\"endpoint\":{\"host\":\"127.0.0.1\",\"port\":$kv_port}$kv_secret}" http://127.0.0.1:18080/v1/connections)
     kv_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$kv_connection")
     [[ -n "$kv_connection_id" && "$kv_connection" == *"\"kind\":\"$kv_kind\""* && "$kv_connection" != *SentryRedis2026* ]]
-    curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$kv_connection_id/grants >/dev/null
+    curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$kv_connection_id/grants >/dev/null
     kv_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"name\":\"$kv_kind read\",\"template\":{\"command\":\"$kv_command\",\"key_prefix\":\"orders:\",\"max_keys\":2,\"max_value_bytes\":1024,\"timeout_ms\":1000}}" http://127.0.0.1:18080/v1/connections/$kv_connection_id/operations)
     kv_operation_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$kv_operation")
     [[ -n "$kv_operation_id" ]]
@@ -640,7 +640,7 @@ if [[ -n "${SENTRY_TEST_ELASTICSEARCH_PORT:-}" ]]; then
   elastic_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"kind\":\"elasticsearch\",\"name\":\"Controlled Elasticsearch\",\"endpoint\":{\"host\":\"127.0.0.1\",\"port\":$SENTRY_TEST_ELASTICSEARCH_PORT}}" http://127.0.0.1:18080/v1/connections)
   elastic_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$elastic_connection")
   [[ -n "$elastic_connection_id" && "$elastic_connection" == *'"kind":"elasticsearch"'* ]]
-  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$elastic_connection_id/grants >/dev/null
+  curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$elastic_connection_id/grants >/dev/null
   elastic_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Elasticsearch orders","template":{"index":"orders-test","fields":[{"name":"status","kind":"text"},{"name":"paid","kind":"boolean"}],"parameters":[{"name":"customer_id","field":"customer_id","kind":"integer"}],"from":0,"size":10,"timeout_ms":3000}}' http://127.0.0.1:18080/v1/connections/$elastic_connection_id/operations)
   elastic_operation_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$elastic_operation")
   [[ -n "$elastic_operation_id" ]]
@@ -668,14 +668,46 @@ if [[ -n "${SENTRY_TEST_ELASTICSEARCH_PORT:-}" ]]; then
   elastic_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$elastic_revoked_body" http://127.0.0.1:18080/v1/requests)
   [[ "$elastic_revoked_status" == 403 || "$elastic_revoked_status" == 404 ]]
 fi
+if [[ -n "${SENTRY_TEST_OPENSEARCH_PORT:-}" ]]; then
+  open_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"kind\":\"opensearch\",\"name\":\"Controlled OpenSearch\",\"endpoint\":{\"host\":\"127.0.0.1\",\"port\":$SENTRY_TEST_OPENSEARCH_PORT}}" http://127.0.0.1:18080/v1/connections)
+  open_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$open_connection")
+  [[ -n "$open_connection_id" && "$open_connection" == *'"kind":"opensearch"'* ]]
+  curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$open_connection_id/grants >/dev/null
+  open_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"OpenSearch orders","template":{"index":"orders-test","fields":[{"name":"status","kind":"text"},{"name":"paid","kind":"boolean"}],"parameters":[{"name":"customer_id","field":"customer_id","kind":"integer"}],"from":0,"size":10,"timeout_ms":3000}}' http://127.0.0.1:18080/v1/connections/$open_connection_id/operations)
+  open_operation_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$open_operation")
+  [[ -n "$open_operation_id" ]]
+  open_bad_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Wildcard index","template":{"index":"orders-*","fields":[{"name":"status","kind":"text"}],"parameters":[],"from":0,"size":10,"timeout_ms":3000}}' http://127.0.0.1:18080/v1/connections/$open_connection_id/operations)
+  [[ "$open_bad_status" == 400 ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$open_operation_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$open_connection_id/policy >/dev/null
+  open_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$open_connection_id\",\"operation_id\":\"$open_operation_id\",\"revision\":1,\"parameters\":{\"customer_id\":7},\"purpose\":\"search smoke\",\"idempotency_key\":\"open-search\",\"deadline_epoch\":$(( $(date +%s) + 7 ))}"
+  open_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$open_body" http://127.0.0.1:18080/v1/requests)
+  open_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$open_request")
+  wait_http_state "$open_request_id" completed
+  open_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$open_request_id/page?limit=10&max_bytes=4096")
+  [[ "$open_page" == *'"status":"open"'* && "$open_page" == *'"status":"paid"'* && "$open_page" == *'"paid":true'* ]]
+  open_terms=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"OpenSearch terms","template":{"index":"orders-test","fields":[{"name":"status","kind":"text"},{"name":"count","kind":"integer"}],"parameters":[{"name":"customer_id","field":"customer_id","kind":"integer"}],"from":0,"size":10,"timeout_ms":3000,"terms":{"field":"status","key_field":"status","count_field":"count","size":2,"shard_size":2}}}' http://127.0.0.1:18080/v1/connections/$open_connection_id/operations)
+  open_terms_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$open_terms")
+  [[ -n "$open_terms_id" ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$open_terms_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$open_connection_id/policy >/dev/null
+  open_terms_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$open_connection_id\",\"operation_id\":\"$open_terms_id\",\"revision\":1,\"parameters\":{\"customer_id\":7},\"purpose\":\"search terms smoke\",\"idempotency_key\":\"open-terms\",\"deadline_epoch\":$(( $(date +%s) + 7 ))}"
+  open_terms_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$open_terms_body" http://127.0.0.1:18080/v1/requests)
+  open_terms_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$open_terms_request")
+  wait_http_state "$open_terms_request_id" completed
+  open_terms_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$open_terms_request_id/page?limit=10&max_bytes=4096")
+  [[ "$open_terms_page" == *'"count":1'* && "$open_terms_page" == *'"partial":true'* && "$open_terms_page" == *'"kind":"terms_buckets"'* ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$open_connection_id/revoke >/dev/null
+  open_revoked_body=${open_terms_body/open-terms/open-revoked}
+  open_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$open_revoked_body" http://127.0.0.1:18080/v1/requests)
+  [[ "$open_revoked_status" == 403 || "$open_revoked_status" == 404 ]]
+fi
 if [[ -n "${SENTRY_TEST_MSSQL_PORT:-}" ]]; then
   sql_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"kind\":\"sql_server\",\"name\":\"Controlled SQL Server\",\"endpoint\":{\"host\":\"127.0.0.1\",\"port\":$SENTRY_TEST_MSSQL_PORT,\"database\":\"sentry_test\",\"username\":\"sentry_reader\"},\"password\":\"SentryReader!2026\"}" http://127.0.0.1:18080/v1/connections)
   sql_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$sql_connection")
   [[ -n "$sql_connection_id" && "$sql_connection" == *'"kind":"sql_server"'* && "$sql_connection" != *SentryReader* ]]
   sql_test=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$sql_connection_id/test)
   [[ "$sql_test" == '{"ok":true}' ]]
-  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$sql_connection_id/grants >/dev/null
-  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$approver_id\",\"role\":\"approve\"}" http://127.0.0.1:18080/v1/connections/$sql_connection_id/grants >/dev/null
+  curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$sql_connection_id/grants >/dev/null
+  curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$approver_id\",\"role\":\"approve\"}" http://127.0.0.1:18080/v1/connections/$sql_connection_id/grants >/dev/null
   sql_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"SQL Server orders","template":{"table":"orders","columns":[{"name":"id","kind":"integer"},{"name":"status","kind":"text"},{"name":"paid","kind":"boolean"}],"parameters":[{"name":"customer_id","column":"customer_id","kind":"integer"}],"limit":10,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$sql_connection_id/operations)
   sql_operation_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$sql_operation")
   [[ -n "$sql_operation_id" ]]
@@ -701,7 +733,7 @@ for sql_kind in mysql mariadb; do
   [[ -n "$mysql_connection_id" && "$mysql_connection" == *"\"kind\":\"$sql_kind\""* && "$mysql_connection" != *SentryReader* ]]
   mysql_test=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$mysql_connection_id/test)
   [[ "$mysql_test" == '{"ok":true}' ]]
-  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$mysql_connection_id/grants >/dev/null
+  curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$mysql_connection_id/grants >/dev/null
   mysql_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"MySQL family orders","template":{"table":"orders","columns":[{"name":"id","kind":"integer"},{"name":"status","kind":"text"},{"name":"paid","kind":"boolean"}],"parameters":[{"name":"customer_id","column":"customer_id","kind":"integer"}],"limit":10,"offset":0,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$mysql_connection_id/operations)
   mysql_operation_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$mysql_operation")
   [[ -n "$mysql_operation_id" ]]
@@ -724,7 +756,7 @@ if [[ -n "${SENTRY_TEST_ORACLE_PORT:-}" ]]; then
   [[ -n "$oracle_connection_id" && "$oracle_connection" == *'"kind":"oracle"'* && "$oracle_connection" != *SentryOracleSelect2026* ]]
   oracle_test=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$oracle_connection_id/test)
   [[ "$oracle_test" == '{"ok":true}' ]]
-  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$oracle_connection_id/grants >/dev/null
+  curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$oracle_connection_id/grants >/dev/null
   oracle_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Oracle orders","template":{"table":"orders","columns":[{"name":"id","kind":"integer"},{"name":"status","kind":"text"},{"name":"paid","kind":"boolean"}],"parameters":[{"name":"customer_id","column":"customer_id","kind":"integer"}],"limit":10,"offset":0,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$oracle_connection_id/operations)
   oracle_operation_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$oracle_operation")
   [[ -n "$oracle_operation_id" ]]
@@ -747,7 +779,7 @@ if [[ -n "${SENTRY_TEST_CASSANDRA_PORT:-}" ]]; then
   [[ -n "$cassandra_connection_id" && "$cassandra_connection" == *'"kind":"cassandra"'* ]]
   cassandra_test=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$cassandra_connection_id/test)
   [[ "$cassandra_test" == '{"ok":true}' ]]
-  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$cassandra_connection_id/grants >/dev/null
+  curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$cassandra_connection_id/grants >/dev/null
   cassandra_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Cassandra orders","template":{"table":"orders","columns":[{"name":"customer_id","kind":"integer"},{"name":"id","kind":"integer"},{"name":"status","kind":"text"},{"name":"paid","kind":"boolean"}],"partition_key":"customer_id","partition_parameter":"customer_id","partition_kind":"integer","limit":10,"page_size":1,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$cassandra_connection_id/operations)
   cassandra_operation_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$cassandra_operation")
   [[ -n "$cassandra_operation_id" ]]
@@ -770,7 +802,7 @@ if [[ -n "${SENTRY_TEST_DYNAMODB_PORT:-}" ]]; then
   [[ -n "$dynamodb_connection_id" && "$dynamodb_connection" == *'"kind":"dynamodb"'* ]]
   dynamodb_test=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$dynamodb_connection_id/test)
   [[ "$dynamodb_test" == '{"ok":true}' ]]
-  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$dynamodb_connection_id/grants >/dev/null
+  curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$dynamodb_connection_id/grants >/dev/null
   dynamodb_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"DynamoDB orders","template":{"table":"orders","columns":[{"name":"customer_id","kind":"integer"},{"name":"id","kind":"integer"},{"name":"status","kind":"text"},{"name":"paid","kind":"boolean"}],"partition_key":"customer_id","partition_parameter":"customer_id","partition_kind":"integer","limit":10,"page_size":1,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$dynamodb_connection_id/operations)
   dynamodb_operation_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$dynamodb_operation")
   [[ -n "$dynamodb_operation_id" ]]
