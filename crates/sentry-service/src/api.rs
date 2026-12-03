@@ -28,6 +28,7 @@ use axum::{
 };
 use futures_util::stream;
 use sentry_connectors::cassandra::CassandraEndpoint;
+use sentry_connectors::dynamodb::DynamoEndpoint;
 use sentry_connectors::elasticsearch::ElasticsearchEndpoint;
 use sentry_connectors::http::HttpEndpoint;
 use sentry_connectors::key_value::KeyValueEndpoint;
@@ -483,6 +484,17 @@ async fn create_connection(
                 body.test_target,
             )
         }
+        "dynamodb" => {
+            let endpoint: DynamoEndpoint =
+                serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
+            store.create_dynamodb_connection(
+                &actor,
+                body.name,
+                endpoint,
+                body.password,
+                body.test_target,
+            )
+        }
         "sqlite" => {
             let endpoint: SqliteEndpoint =
                 serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
@@ -669,6 +681,23 @@ async fn test_connection(
             .lock()
             .await
             .test_cassandra(endpoint, password)
+            .await
+            .map_err(|_| ApiError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: ErrorCode::Unavailable,
+            })?;
+        return Ok(Json(TestResponse { ok }));
+    }
+    if kind == "dynamodb" {
+        let (endpoint, password) = run(state.store.clone(), move |store| {
+            store.dynamodb_material(&id)
+        })
+        .await?;
+        let ok = state
+            .worker
+            .lock()
+            .await
+            .test_dynamodb(endpoint, password)
             .await
             .map_err(|_| ApiError {
                 status: StatusCode::SERVICE_UNAVAILABLE,

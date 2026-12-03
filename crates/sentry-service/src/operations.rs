@@ -4,6 +4,7 @@ use crate::{
 };
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use sentry_connectors::cassandra::CassandraTemplate;
+use sentry_connectors::dynamodb::DynamoTemplate;
 use sentry_connectors::elasticsearch::ElasticsearchTemplate;
 use sentry_connectors::http::HttpTemplate;
 use sentry_connectors::key_value::{KeyValueTemplate, Protocol};
@@ -67,6 +68,7 @@ pub enum OperationTemplate {
     MySql(MySqlTemplate),
     Oracle(OracleTemplate),
     Cassandra(CassandraTemplate),
+    DynamoDb(DynamoTemplate),
     Sqlite(SqliteTemplate),
     Mongo(MongoTemplate),
     Redis(KeyValueTemplate),
@@ -125,6 +127,14 @@ impl OperationTemplate {
                 }
                 Ok(Self::Cassandra(template))
             }
+            "dynamodb" => {
+                let template: DynamoTemplate =
+                    serde_json::from_value(value.clone()).map_err(|_| StoreError::Invalid)?;
+                if !template.valid() {
+                    return Err(StoreError::Invalid);
+                }
+                Ok(Self::DynamoDb(template))
+            }
             "sqlite" => {
                 let template: SqliteTemplate =
                     serde_json::from_value(value.clone()).map_err(|_| StoreError::Invalid)?;
@@ -178,6 +188,7 @@ impl OperationTemplate {
             Self::MySql(value) => value.accepts(parameters),
             Self::Oracle(value) => value.accepts(parameters),
             Self::Cassandra(value) => value.accepts(parameters),
+            Self::DynamoDb(value) => value.accepts(parameters),
             Self::Sqlite(value) => value.accepts(parameters),
             Self::Mongo(value) => value.accepts(parameters),
             Self::Redis(value) => value.keys(parameters, Protocol::Redis).is_some(),
@@ -194,6 +205,7 @@ impl OperationTemplate {
             Self::MySql(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
             Self::Oracle(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
             Self::Cassandra(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
+            Self::DynamoDb(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
             Self::Sqlite(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
             Self::Mongo(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
             Self::Redis(value) | Self::Memcached(value) => {

@@ -764,6 +764,29 @@ if [[ -n "${SENTRY_TEST_CASSANDRA_PORT:-}" ]]; then
   cassandra_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$cassandra_request_id/page?limit=10&max_bytes=4096")
   [[ "$cassandra_revoked_status" == 404 ]]
 fi
+if [[ -n "${SENTRY_TEST_DYNAMODB_PORT:-}" ]]; then
+  dynamodb_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"kind\":\"dynamodb\",\"name\":\"Controlled DynamoDB\",\"endpoint\":{\"host\":\"127.0.0.1\",\"port\":$SENTRY_TEST_DYNAMODB_PORT,\"region\":\"us-east-1\",\"access_key_id\":\"local\"},\"password\":\"local\"}" http://127.0.0.1:18080/v1/connections)
+  dynamodb_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$dynamodb_connection")
+  [[ -n "$dynamodb_connection_id" && "$dynamodb_connection" == *'"kind":"dynamodb"'* ]]
+  dynamodb_test=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$dynamodb_connection_id/test)
+  [[ "$dynamodb_test" == '{"ok":true}' ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$dynamodb_connection_id/grants >/dev/null
+  dynamodb_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"DynamoDB orders","template":{"table":"orders","columns":[{"name":"customer_id","kind":"integer"},{"name":"id","kind":"integer"},{"name":"status","kind":"text"},{"name":"paid","kind":"boolean"}],"partition_key":"customer_id","partition_parameter":"customer_id","partition_kind":"integer","limit":10,"page_size":1,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$dynamodb_connection_id/operations)
+  dynamodb_operation_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$dynamodb_operation")
+  [[ -n "$dynamodb_operation_id" ]]
+  dynamodb_unsafe_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Unsafe DynamoDB","template":{"table":"orders;DROP","columns":[{"name":"id","kind":"integer"}],"partition_key":"customer_id","partition_parameter":"customer_id","partition_kind":"integer","limit":10,"page_size":1,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$dynamodb_connection_id/operations)
+  [[ "$dynamodb_unsafe_status" == 400 ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$dynamodb_operation_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$dynamodb_connection_id/policy >/dev/null
+  dynamodb_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$dynamodb_connection_id\",\"operation_id\":\"$dynamodb_operation_id\",\"revision\":1,\"parameters\":{\"customer_id\":7},\"purpose\":\"dynamodb smoke\",\"idempotency_key\":\"dynamodb-get\",\"deadline_epoch\":$(( $(date +%s) + 9 ))}"
+  dynamodb_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$dynamodb_body" http://127.0.0.1:18080/v1/requests)
+  dynamodb_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$dynamodb_request")
+  wait_http_state "$dynamodb_request_id" completed
+  dynamodb_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$dynamodb_request_id/page?limit=10&max_bytes=4096")
+  [[ "$dynamodb_page" == *'"status":"paid"'* && "$dynamodb_page" == *'"status":"pending"'* && "$dynamodb_page" == *'"status":"shipped"'* && "$dynamodb_page" == *'"paid":true'* ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$dynamodb_connection_id/revoke >/dev/null
+  dynamodb_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$dynamodb_request_id/page?limit=10&max_bytes=4096")
+  [[ "$dynamodb_revoked_status" == 404 ]]
+fi
 if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   curl --silent --max-time 3 --limit-rate 16 -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/results/$listing_request_id/stream >/dev/null &
   slow_consumer_pid=$!
