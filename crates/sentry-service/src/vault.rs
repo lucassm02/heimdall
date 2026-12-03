@@ -35,6 +35,15 @@ impl Vault {
         })
     }
 
+    /// Generate a new master key into a private file that must not exist yet.
+    pub fn create_key_file(path: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let mut key = Zeroizing::new([0u8; 32]);
+        chacha20poly1305::aead::rand_core::RngCore::fill_bytes(&mut OsRng, key.as_mut());
+        let encoded = Zeroizing::new(STANDARD.encode(key.as_ref()));
+        write_private(path, encoded.as_bytes())?;
+        Ok(())
+    }
+
     pub fn from_key(key: [u8; 32]) -> Self {
         Self {
             key: Zeroizing::new(key),
@@ -115,6 +124,31 @@ impl Vault {
     }
 }
 
+/// Create a new file readable only by the current user (mode 0600, or a
+/// protected owner-only DACL on Windows) and write `contents` to it.
+pub fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    let result = (|| {
+        #[cfg(windows)]
+        crate::winsec::restrict_to_owner(path)?;
+        file.write_all(contents)?;
+        file.sync_all()
+    })();
+    if result.is_err() {
+        drop(file);
+        let _ = fs::remove_file(path);
+    }
+    result
+}
+
 #[cfg(unix)]
 fn check_key_file(path: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
     use std::os::unix::fs::PermissionsExt;
@@ -128,9 +162,13 @@ fn check_key_file(path: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn check_key_file(_path: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
-    Ok(())
+/// Windows enforces the private DACL instead of only checking a Unix mode.
+#[cfg(windows)]
+fn check_key_file(path: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err("master key file must be a regular file".into());
+    }
+    Ok(crate::winsec::restrict_to_owner(path)?)
 }
 
 #[cfg(test)]
@@ -154,5 +192,18 @@ mod tests {
         let db = crate::db::Database::initialize(root.path().join("data")).unwrap();
         Vault::from_key([7; 32]).verify_or_initialize(&db).unwrap();
         assert!(Vault::from_key([8; 32]).verify_or_initialize(&db).is_err());
+    }
+
+    #[test]
+    fn created_key_file_is_private_and_never_overwritten() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("master.key");
+        Vault::create_key_file(&path).unwrap();
+        check_key_file(&path).unwrap();
+        let bytes = STANDARD
+            .decode(fs::read_to_string(&path).unwrap().trim())
+            .unwrap();
+        assert_eq!(bytes.len(), 32);
+        assert!(Vault::create_key_file(&path).is_err());
     }
 }

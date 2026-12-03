@@ -78,6 +78,11 @@ impl Database {
             options.mode(0o600);
         }
         options.open(destination)?;
+        #[cfg(windows)]
+        if let Err(error) = crate::winsec::restrict_to_owner(destination) {
+            let _ = fs::remove_file(destination);
+            return Err(error.into());
+        }
         let result = (|| -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let source = self.connect()?;
             let mut target =
@@ -128,6 +133,12 @@ impl Database {
             options.mode(0o600);
         }
         let mut file = options.open(&destination)?;
+        #[cfg(windows)]
+        if let Err(error) = crate::winsec::restrict_to_owner(&destination) {
+            drop(file);
+            let _ = fs::remove_file(&destination);
+            return Err(error.into());
+        }
         let result = (|| -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
             let mut input = fs::File::open(source)?;
             io::copy(&mut input, &mut file)?;
@@ -178,9 +189,10 @@ fn secure_directory(path: &std::path::Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn secure_directory(path: &std::path::Path) -> io::Result<()> {
-    fs::create_dir_all(path)
+    fs::create_dir_all(path)?;
+    crate::winsec::restrict_to_owner(path)
 }
 
 #[cfg(unix)]
@@ -210,9 +222,18 @@ fn secure_file(path: &std::path::Path) -> io::Result<()> {
     }
 }
 
-#[cfg(not(unix))]
-fn secure_file(_path: &std::path::Path) -> io::Result<()> {
-    Ok(())
+#[cfg(windows)]
+fn secure_file(path: &std::path::Path) -> io::Result<()> {
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    crate::winsec::restrict_to_owner(path)
 }
 
 #[cfg(test)]

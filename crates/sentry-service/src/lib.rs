@@ -14,6 +14,8 @@ pub mod risk_advisor;
 pub mod simulation;
 pub mod store;
 pub mod vault;
+#[cfg(windows)]
+pub mod winsec;
 pub mod worker;
 
 use axum::{extract::State, http::StatusCode, routing::get, Json, Router};

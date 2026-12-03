@@ -29,6 +29,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         println!("restore ready: dispatch suspended, old_leases={old_leases}, ready_jobs={ready}, uncertain_jobs={uncertain}");
         return Ok(());
     }
+    if args.first().is_some_and(|arg| arg == "init-key") {
+        if args.len() != 2 {
+            return Err("usage: sentry-service init-key <new-key-file>".into());
+        }
+        Vault::create_key_file(std::path::Path::new(&args[1]))?;
+        println!("master key created: {}", args[1]);
+        return Ok(());
+    }
     let config = Config::from_env()?;
     let vault = Arc::new(Vault::from_env()?);
     let database = Arc::new(Database::initialize(config.data_dir)?);
@@ -36,14 +44,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     database.check_ready()?;
     let store = Arc::new(Store::new(database.clone(), vault));
     match args.first().map(String::as_str) {
-        Some("bootstrap") => {
+        Some("bootstrap") if args.len() <= 2 => {
             let issued = store
                 .bootstrap_admin()
                 .map_err(|_| "bootstrap failed; an administrator may already exist")?;
-            println!(
-                "operator_id={} token_id={} token={}",
-                issued.identity_id, issued.id, issued.value
-            );
+            // With a path, the token goes only to a new private file (used by the desktop app).
+            if let Some(path) = args.get(1) {
+                sentry_service::vault::write_private(
+                    std::path::Path::new(path),
+                    issued.value.as_bytes(),
+                )?;
+                println!("operator_id={} token_id={}", issued.identity_id, issued.id);
+            } else {
+                println!(
+                    "operator_id={} token_id={} token={}",
+                    issued.identity_id, issued.id, issued.value
+                );
+            }
             return Ok(());
         }
         Some("backup") if args.len() == 2 => {

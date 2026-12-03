@@ -31,5 +31,9 @@ tonic = "=0.14.9"
 tonic-prost = "=0.14.6"
 prost = "0.14"
 
+# librdkafka has no autotools build on Windows.
+[target.'cfg(windows)'.dependencies]
+rdkafka = { version = "=0.38.0", default-features = false, features = ["tokio", "cmake-build"] }
+
 [dev-dependencies]
 tempfile = "3"

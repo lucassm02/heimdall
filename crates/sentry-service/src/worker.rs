@@ -33,6 +33,8 @@ use std::sync::Arc;
 
 pub struct WorkerProcess {
     child: Child,
+    #[cfg(windows)]
+    _job: crate::winsec::WorkerJob,
     _stdin: ChildStdin,
     _stdout: Option<BufReader<ChildStdout>>,
 }
@@ -416,6 +418,14 @@ impl WorkerProcess {
             });
         }
         let mut child = command.spawn()?;
+        // The worker only waits for its first command here, so it is confined before any work.
+        #[cfg(windows)]
+        let job = {
+            let handle = child
+                .raw_handle()
+                .ok_or_else(|| io::Error::other("worker handle unavailable"))?;
+            unsafe { crate::winsec::confine(handle as _, address_space_mib)? }
+        };
         let mut stdin = child
             .stdin
             .take()
@@ -446,6 +456,8 @@ impl WorkerProcess {
         }
         Ok(Self {
             child,
+            #[cfg(windows)]
+            _job: job,
             _stdin: stdin,
             _stdout: Some(stdout),
         })

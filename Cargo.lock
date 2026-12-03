@@ -3613,6 +3613,7 @@ version = "4.11.1+2.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "88df612f0d688c1fe3a7926af3a5efbf53b9dc9f95843bb9acdeda0e9a868616"
 dependencies = [
+ "cmake",
  "libc",
  "num_enum",
  "pkg-config",
@@ -4191,6 +4192,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

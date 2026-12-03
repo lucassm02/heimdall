@@ -39,7 +39,7 @@ impl Config {
             Ok(value) => PathBuf::from(value),
             Err(env::VarError::NotPresent) => env::current_exe()
                 .map_err(|_| "cannot find service executable")?
-                .with_file_name("sentry-worker"),
+                .with_file_name(format!("sentry-worker{}", env::consts::EXE_SUFFIX)),
             Err(_) => return Err("SENTRY_WORKER_BIN must be valid UTF-8".into()),
         };
         Ok(Self {
