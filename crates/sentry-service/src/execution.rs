@@ -4,6 +4,7 @@ use crate::{
 };
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use sentry_connectors::http::{HttpEffect, HttpEndpoint, HttpTemplate};
+use sentry_connectors::mongo::{MongoEndpoint, MongoTemplate};
 use sentry_connectors::sql_server::{SqlServerEndpoint, SqlServerTemplate};
 use sentry_connectors::sqlite::{
     validate_path as validate_sqlite_path, SqliteEndpoint, SqliteTemplate,
@@ -63,6 +64,10 @@ pub enum JobTarget {
         template: SqliteTemplate,
         allowed_root: PathBuf,
         protected_db: PathBuf,
+    },
+    Mongo {
+        endpoint: MongoEndpoint,
+        template: MongoTemplate,
     },
 }
 
@@ -191,6 +196,10 @@ impl Store {
                     .map_err(|_| StoreError::Unavailable)?,
                 protected_db: self.db.path().to_path_buf(),
             },
+            OperationTemplate::Mongo(template) => JobTarget::Mongo {
+                endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
+                template,
+            },
         };
         let allowed_target = match &target {
             JobTarget::Postgres { endpoint, .. } => endpoint.is_loopback(),
@@ -202,6 +211,7 @@ impl Store {
                 protected_db,
                 ..
             } => validate_sqlite_path(endpoint, allowed_root, protected_db).is_ok(),
+            JobTarget::Mongo { endpoint, .. } => endpoint.valid(),
         };
         if !allowed_target {
             tx.execute(
@@ -381,6 +391,11 @@ impl Store {
                 BTreeMap::new(),
                 template.limit as usize,
             ),
+            OperationTemplate::Mongo(template) => (
+                template.column_names(),
+                BTreeMap::new(),
+                template.limit as usize,
+            ),
         };
         let policy: crate::policy::PolicySet =
             serde_json::from_str(&policy_json).map_err(internal)?;
@@ -525,6 +540,18 @@ impl Store {
                         "limited"
                     },
                     safe_rows >= template.limit as i64,
+                    "rows",
+                    1,
+                ),
+                OperationTemplate::Mongo(template) => (
+                    if template.count_by.is_some() {
+                        "bounded_scan"
+                    } else if safe_rows < template.limit as i64 {
+                        "complete"
+                    } else {
+                        "limited"
+                    },
+                    template.count_by.is_some() || safe_rows >= template.limit as i64,
                     "rows",
                     1,
                 ),

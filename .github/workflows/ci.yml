@@ -29,9 +29,20 @@ jobs:
         options: >-
           --health-cmd "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P 'SentryTest!2026' -C -Q 'SELECT 1' || exit 1"
           --health-interval 5s --health-timeout 5s --health-retries 20
+      mongo:
+        image: mongo:8.0
+        env:
+          MONGO_INITDB_ROOT_USERNAME: root
+          MONGO_INITDB_ROOT_PASSWORD: SentryMongoRoot2026
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet --username root --password SentryMongoRoot2026 --authenticationDatabase admin --eval 'db.adminCommand({ping:1})' || exit 1"
+          --health-interval 5s --health-timeout 5s --health-retries 20
     env:
       SENTRY_TEST_PG_URL: postgres://sentry_test:sentry_test@127.0.0.1:5432/sentry_test
       SENTRY_TEST_MSSQL_PORT: 1433
+      SENTRY_TEST_MONGO_PORT: 27017
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -56,6 +67,10 @@ jobs:
         run: bash scripts/sqlserver_fixture.sh
         env:
           SENTRY_TEST_MSSQL_CONTAINER: ${{ job.services.sqlserver.id }}
+      - name: Seed MongoDB conformance fixture
+        run: bash scripts/mongo_fixture.sh
+        env:
+          SENTRY_TEST_MONGO_CONTAINER: ${{ job.services.mongo.id }}
       - run: cargo test -p sentry-connectors -- --ignored
       - run: cargo build --workspace
       - name: Smoke test service and persistence

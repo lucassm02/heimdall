@@ -1,5 +1,6 @@
 //! Connector contract and verified destination implementations.
 pub mod http;
+pub mod mongo;
 pub mod postgres;
 pub mod sql_server;
 pub mod sqlite;

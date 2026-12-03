@@ -36,6 +36,20 @@ services:
       timeout: 5s
       retries: 20
 
+  mongo-test:
+    image: mongo:8.0
+    profiles: ["test-mongo"]
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: root
+      MONGO_INITDB_ROOT_PASSWORD: SentryMongoRoot2026
+    ports:
+      - "127.0.0.1:27018:27017"
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --quiet --username root --password SentryMongoRoot2026 --authenticationDatabase admin --eval 'db.adminCommand({ping:1})' >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
 volumes:
   sentry-data:
   postgres-test-data:

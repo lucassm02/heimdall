@@ -4,6 +4,7 @@ use crate::{
 };
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use sentry_connectors::http::HttpEndpoint;
+use sentry_connectors::mongo::MongoEndpoint;
 use sentry_connectors::sql_server::SqlServerEndpoint;
 use sentry_connectors::sqlite::{validate_path as validate_sqlite_path, SqliteEndpoint};
 use sentry_domain::{IdentityKind, Role};
@@ -405,6 +406,27 @@ impl Store {
         )
     }
 
+    pub fn create_mongo_connection(
+        &self,
+        owner: &Principal,
+        name: String,
+        endpoint: MongoEndpoint,
+        password: String,
+        test_target: bool,
+    ) -> Result<ConnectionRecord, StoreError> {
+        if !endpoint.valid() {
+            return Err(StoreError::Invalid);
+        }
+        self.create_secret_connection(
+            owner,
+            name,
+            "mongo",
+            serde_json::to_value(endpoint).map_err(internal)?,
+            password,
+            test_target,
+        )
+    }
+
     fn create_secret_connection(
         &self,
         owner: &Principal,
@@ -499,6 +521,13 @@ impl Store {
                     .map_err(|_| StoreError::Unavailable)?;
                 serde_json::to_value(parsed).map_err(internal)?
             }
+            "mongo" => {
+                let parsed: MongoEndpoint = serde_json::from_str(&endpoint).map_err(internal)?;
+                if !parsed.valid() {
+                    return Err(StoreError::Unavailable);
+                }
+                serde_json::to_value(parsed).map_err(internal)?
+            }
             _ => return Err(StoreError::Unavailable),
         };
         Ok(ConnectionRecord {
@@ -509,6 +538,7 @@ impl Store {
                 "http" => "http",
                 "sql_server" => "sql_server",
                 "sqlite" => "sqlite",
+                "mongo" => "mongo",
                 _ => unreachable!(),
             },
             endpoint,

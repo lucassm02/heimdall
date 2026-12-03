@@ -27,6 +27,7 @@ use axum::{
 };
 use futures_util::stream;
 use sentry_connectors::http::HttpEndpoint;
+use sentry_connectors::mongo::MongoEndpoint;
 use sentry_connectors::sql_server::SqlServerEndpoint;
 use sentry_connectors::sqlite::SqliteEndpoint;
 use sentry_domain::{ErrorCode, ErrorResponse, IdentityKind, Role, CONTRACT_VERSION};
@@ -354,6 +355,17 @@ async fn create_connection(
             let endpoint: SqliteEndpoint =
                 serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
             store.create_sqlite_connection(&actor, body.name, endpoint, body.test_target)
+        }
+        "mongo" => {
+            let endpoint: MongoEndpoint =
+                serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
+            store.create_mongo_connection(
+                &actor,
+                body.name,
+                endpoint,
+                body.password,
+                body.test_target,
+            )
         }
         _ => Err(StoreError::Invalid),
     })

@@ -1,6 +1,7 @@
 //! Deterministic advisory analysis. Authorization remains in the policy engine.
 use crate::operations::ReadTemplate;
 use sentry_connectors::http::{HttpEffect, HttpTemplate};
+use sentry_connectors::mongo::MongoTemplate;
 use sentry_connectors::sql_server::SqlServerTemplate;
 use sentry_connectors::sqlite::SqliteTemplate;
 use sentry_domain::transform::Transform;
@@ -192,6 +193,48 @@ pub fn analyze_sqlite(template: &SqliteTemplate) -> RiskReport {
         limitations: vec![
             "sqlite_query_cost_and_row_distribution_are_not_predicted",
             "approved_external_file_must_remain_outside_the_private_data_directory",
+        ],
+    }
+}
+
+pub fn analyze_mongo(template: &MongoTemplate) -> RiskReport {
+    if !template.valid() {
+        return RiskReport {
+            version: 1,
+            capacity: "unknown",
+            scope: "unknown",
+            effect: "unknown",
+            level: "unclassified",
+            classified: false,
+            reasons: vec!["unsupported_mongo_template"],
+            limitations: vec!["unclassified_operations_require_explicit_policy_review"],
+        };
+    }
+    let aggregate = template.count_by.is_some();
+    let filtered = !template.parameters.is_empty();
+    RiskReport {
+        version: 1,
+        capacity: "read",
+        scope: if filtered { "filtered" } else { "collection" },
+        effect: "remote_read",
+        level: if aggregate || (template.limit > 1000 && !filtered) {
+            "high"
+        } else if !filtered || template.limit > 1000 {
+            "medium"
+        } else {
+            "low"
+        },
+        classified: true,
+        reasons: if aggregate {
+            vec!["bounded_aggregation"]
+        } else if filtered {
+            vec!["parameterized_collection_read"]
+        } else {
+            vec!["no_parameter_filter"]
+        },
+        limitations: vec![
+            "mongo_index_selectivity_and_collection_cost_are_not_predicted",
+            "aggregate_count_covers_only_the_declared_scan_limit",
         ],
     }
 }

@@ -4,6 +4,7 @@ use crate::{
 };
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use sentry_connectors::http::HttpTemplate;
+use sentry_connectors::mongo::MongoTemplate;
 use sentry_connectors::sql_server::SqlServerTemplate;
 use sentry_connectors::sqlite::SqliteTemplate;
 use sentry_domain::{
@@ -59,6 +60,7 @@ pub enum OperationTemplate {
     Http(HttpTemplate),
     SqlServer(SqlServerTemplate),
     Sqlite(SqliteTemplate),
+    Mongo(MongoTemplate),
 }
 
 impl OperationTemplate {
@@ -96,6 +98,14 @@ impl OperationTemplate {
                 }
                 Ok(Self::Sqlite(template))
             }
+            "mongo" => {
+                let template: MongoTemplate =
+                    serde_json::from_value(value.clone()).map_err(|_| StoreError::Invalid)?;
+                if !template.valid() {
+                    return Err(StoreError::Invalid);
+                }
+                Ok(Self::Mongo(template))
+            }
             _ => Err(StoreError::Unavailable),
         }
     }
@@ -106,6 +116,7 @@ impl OperationTemplate {
             Self::Http(value) => value.accepts(parameters),
             Self::SqlServer(value) => value.accepts(parameters),
             Self::Sqlite(value) => value.accepts(parameters),
+            Self::Mongo(value) => value.accepts(parameters),
         }
     }
 
@@ -115,6 +126,7 @@ impl OperationTemplate {
             Self::Http(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
             Self::SqlServer(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
             Self::Sqlite(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
+            Self::Mongo(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
         }
     }
 }

@@ -528,6 +528,35 @@ sqlite_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$sqlite_request")
 wait_http_state "$sqlite_request_id" completed
 sqlite_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$sqlite_request_id/page?limit=10&max_bytes=4096")
 [[ "$sqlite_page" == *'"status":"open"'* && "$sqlite_page" == *'"status":"paid"'* && "$sqlite_page" == *'"paid":true'* ]]
+if [[ -n "${SENTRY_TEST_MONGO_PORT:-}" ]]; then
+  mongo_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"kind\":\"mongo\",\"name\":\"Controlled MongoDB\",\"endpoint\":{\"host\":\"127.0.0.1\",\"port\":$SENTRY_TEST_MONGO_PORT,\"database\":\"sentry_test\",\"username\":\"sentry_reader\"},\"password\":\"SentryMongoReader2026\"}" http://127.0.0.1:18080/v1/connections)
+  mongo_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$mongo_connection")
+  [[ -n "$mongo_connection_id" && "$mongo_connection" == *'"kind":"mongo"'* && "$mongo_connection" != *SentryMongoReader2026* ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$mongo_connection_id/grants >/dev/null
+  mongo_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"MongoDB orders","template":{"collection":"orders","columns":[{"name":"status","kind":"text"},{"name":"paid","kind":"boolean"}],"parameters":[{"name":"customer_id","field":"customer_id","kind":"integer"}],"limit":10,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$mongo_connection_id/operations)
+  mongo_operation_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$mongo_operation")
+  [[ -n "$mongo_operation_id" ]]
+  mongo_system_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"System collection","template":{"collection":"system.users","columns":[{"name":"user","kind":"text"}],"parameters":[],"limit":10,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$mongo_connection_id/operations)
+  [[ "$mongo_system_status" == 400 ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$mongo_operation_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$mongo_connection_id/policy >/dev/null
+  mongo_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$mongo_connection_id\",\"operation_id\":\"$mongo_operation_id\",\"revision\":1,\"parameters\":{\"customer_id\":7},\"purpose\":\"mongo smoke\",\"idempotency_key\":\"mongo-get\",\"deadline_epoch\":$(( $(date +%s) + 10 ))}"
+  mongo_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$mongo_body" http://127.0.0.1:18080/v1/requests)
+  mongo_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$mongo_request")
+  wait_http_state "$mongo_request_id" completed
+  mongo_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$mongo_request_id/page?limit=10&max_bytes=4096")
+  [[ "$mongo_page" == *'"status":"open"'* && "$mongo_page" == *'"status":"paid"'* && "$mongo_page" == *'"paid":true'* ]]
+  mongo_aggregate=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"MongoDB counts","template":{"collection":"orders","columns":[{"name":"status","kind":"text"},{"name":"total","kind":"integer"}],"parameters":[{"name":"customer_id","field":"customer_id","kind":"integer"}],"limit":10,"timeout_ms":5000,"count_by":{"source_field":"status","count_field":"total","scan_limit":10}}}' http://127.0.0.1:18080/v1/connections/$mongo_connection_id/operations)
+  mongo_aggregate_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$mongo_aggregate")
+  [[ -n "$mongo_aggregate_id" ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$mongo_aggregate_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$mongo_connection_id/policy >/dev/null
+  mongo_aggregate_body=${mongo_body/$mongo_operation_id/$mongo_aggregate_id}
+  mongo_aggregate_body=${mongo_aggregate_body/mongo-get/mongo-aggregate}
+  mongo_aggregate_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$mongo_aggregate_body" http://127.0.0.1:18080/v1/requests)
+  mongo_aggregate_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$mongo_aggregate_request")
+  wait_http_state "$mongo_aggregate_request_id" completed
+  mongo_aggregate_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$mongo_aggregate_request_id/page?limit=10&max_bytes=4096")
+  [[ "$mongo_aggregate_page" == *'"total":1'* && "$mongo_aggregate_page" == *'"partial":true'* && "$mongo_aggregate_page" == *'"kind":"bounded_scan"'* ]]
+fi
 if [[ -n "${SENTRY_TEST_MSSQL_PORT:-}" ]]; then
   sql_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"kind\":\"sql_server\",\"name\":\"Controlled SQL Server\",\"endpoint\":{\"host\":\"127.0.0.1\",\"port\":$SENTRY_TEST_MSSQL_PORT,\"database\":\"sentry_test\",\"username\":\"sentry_reader\"},\"password\":\"SentryReader!2026\"}" http://127.0.0.1:18080/v1/connections)
   sql_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$sql_connection")
