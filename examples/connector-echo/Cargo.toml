@@ -1,0 +1,12 @@
+[package]
+name = "sentry-connector-echo"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+sentry-connector-sdk = { path = "../../crates/sentry-connector-sdk" }
+serde_json.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+zeroize = "1"
