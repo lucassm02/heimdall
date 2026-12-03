@@ -1,0 +1,10 @@
+.git
+target
+data
+.secrets
+console/node_modules
+console/dist
+console/src-tauri/target
+*.db
+*.db-wal
+*.db-shm

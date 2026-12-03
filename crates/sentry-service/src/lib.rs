@@ -1,5 +1,6 @@
 pub mod api;
 pub mod config;
+pub mod console;
 pub mod db;
 pub mod execution;
 pub mod mcp;
@@ -14,6 +15,7 @@ use axum::{extract::State, http::StatusCode, routing::get, Json, Router};
 use serde::Serialize;
 use std::sync::Arc;
 use tower::limit::ConcurrencyLimitLayer;
+use tower_http::services::ServeDir;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -29,10 +31,13 @@ struct Health {
 }
 
 pub fn router(state: AppState) -> Router {
+    let console_dir = std::env::var("SENTRY_CONSOLE_DIR").unwrap_or_else(|_| "console/dist".into());
     Router::new()
         .route("/health/live", get(live))
         .route("/health/ready", get(ready))
         .merge(api::routes())
+        .merge(console::routes())
+        .nest_service("/console", ServeDir::new(console_dir))
         .layer(ConcurrencyLimitLayer::new(128))
         .with_state(state)
 }

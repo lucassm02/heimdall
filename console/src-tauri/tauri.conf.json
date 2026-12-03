@@ -1,0 +1,23 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Sentry Console",
+  "version": "0.1.0",
+  "identifier": "dev.sentry.gateway.console",
+  "build": {
+    "devUrl": "http://127.0.0.1:8080/console/",
+    "frontendDist": "http://127.0.0.1:8080/console/"
+  },
+  "app": {
+    "windows": [{
+      "label": "main",
+      "title": "Sentry · Console de operações",
+      "url": "http://127.0.0.1:8080/console/",
+      "width": 1380,
+      "height": 900,
+      "minWidth": 900,
+      "minHeight": 650
+    }],
+    "security": {"capabilities": []}
+  },
+  "bundle": {"active": true}
+}

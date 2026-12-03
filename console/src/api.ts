@@ -1,0 +1,70 @@
+export type OperatorProfile = { id: string; kind: 'operator'; roles: string[] }
+export type Connection = { id: string; name: string; kind: string; endpoint: { host: string; port: number; database: string; username: string }; revoked: boolean }
+export type Template = { table: string; columns: string[]; aliases?: Record<string, string>; parameters: { name: string; column: string; kind: string; min?: number | null; max?: number | null; max_length?: number | null }[]; limit: number; transform_version?: number; transform?: Record<string, unknown> }
+export type Operation = { id: string; connection_id: string; name: string; current_revision: number; template: Template }
+export type Policy = { rules: unknown[]; result?: Record<string, unknown> }
+export type PolicyView = { version: number; policy: Policy }
+export type RequestView = { id: string; correlation_id: string; connection_id: string; connection_name: string; session_id: string; agent_id: string; agent_name: string; operation_id: string; operation_name: string; revision: number; purpose: string; state: string; decision: string; policy_version: number; created_at: string; deadline_epoch: number }
+export type RequestDetail = RequestView & { endpoint: Connection['endpoint']; protected_parameters: string[]; rule_class: string; risk_hint: string; decision_valid_until_epoch: number }
+export type ProgressEvent = { sequence: number; id: string; kind: string; occurred_at: string; outcome: string | null }
+export type ResultPage = { version: number; rows: Record<string, unknown>[]; schema: { name: string; value_kind: string }[]; coverage: { kind: string; partial: boolean; truncated: boolean; units: string; emitted_rows: number; stored_rows: number }; next_cursor: string | null; budget: { tokenizer: string; tokens: number; estimated: boolean; bytes: number } }
+
+export class ApiFailure extends Error {
+  status: number
+  code: string
+
+  constructor(status: number, code: string) {
+    super(code)
+    this.status = status
+    this.code = code
+  }
+}
+
+export async function api<T>(token: string, path: string, options: RequestInit = {}): Promise<T> {
+  const response = await fetch(path, {
+    ...options,
+    cache: 'no-store',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+      ...options.headers,
+    },
+  })
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({})) as { code?: string }
+    throw new ApiFailure(response.status, error.code ?? 'unavailable')
+  }
+  if (response.status === 204 || response.status === 202) return undefined as T
+  return response.json() as Promise<T>
+}
+
+export const post = <T>(token: string, path: string, body?: unknown) =>
+  api<T>(token, path, { method: 'POST', ...(body === undefined ? {} : { body: JSON.stringify(body) }) })
+
+export function requestQuery(filters: { state?: string; connection_id?: string; agent_id?: string; session_id?: string }) {
+  const params = new URLSearchParams()
+  for (const [key, value] of Object.entries(filters)) if (value) params.set(key, value)
+  return `/v1/console/requests${params.size ? `?${params.toString()}` : ''}`
+}
+
+export async function followProgress(token: string, id: string, after: number, onEvent: (event: ProgressEvent) => void, signal: AbortSignal) {
+  const response = await fetch(`/v1/requests/${encodeURIComponent(id)}/stream?after=${after}`, { headers: { Authorization: `Bearer ${token}` }, cache: 'no-store', signal })
+  if (!response.ok || !response.body) throw new ApiFailure(response.status, 'unavailable')
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  while (!signal.aborted) {
+    const { done, value } = await reader.read()
+    if (done) return
+    buffer += decoder.decode(value, { stream: true })
+    let end: number
+    while ((end = buffer.indexOf('\n\n')) >= 0) {
+      const frame = buffer.slice(0, end)
+      buffer = buffer.slice(end + 2)
+      const data = frame.split('\n').filter(line => line.startsWith('data:')).map(line => line.slice(5).trim()).join('\n')
+      if (data) {
+        try { onEvent(JSON.parse(data) as ProgressEvent) } catch { /* heartbeat or malformed frame */ }
+      }
+    }
+  }
+}

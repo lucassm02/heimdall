@@ -1,0 +1,374 @@
+//! Operator-scoped read models for the web and desktop console.
+use crate::{
+    api::{principal, run, ApiError},
+    operations::{ReadTemplate, RequestRecord},
+    policy::PolicySet,
+    store::{ConnectionRecord, PgEndpoint, Principal, Store, StoreError},
+    AppState,
+};
+use axum::{
+    extract::{rejection::QueryRejection, Path, Query, State},
+    http::{header::CACHE_CONTROL, HeaderMap},
+    response::IntoResponse,
+    routing::get,
+    Json, Router,
+};
+use rusqlite::{params, OptionalExtension};
+use sentry_domain::{IdentityKind, Role};
+use serde::{Deserialize, Serialize};
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/v1/console/me", get(me))
+        .route("/v1/console/connections", get(connections))
+        .route("/v1/console/connections/{id}/operations", get(operations))
+        .route("/v1/console/connections/{id}/policy", get(policy))
+        .route("/v1/console/requests", get(requests))
+        .route("/v1/console/requests/{id}", get(request_detail))
+}
+
+#[derive(Serialize)]
+pub struct OperatorProfile {
+    id: String,
+    kind: IdentityKind,
+    roles: Vec<Role>,
+}
+
+#[derive(Serialize)]
+pub struct OperationView {
+    id: String,
+    connection_id: String,
+    name: String,
+    current_revision: i64,
+    template: ReadTemplate,
+}
+
+#[derive(Serialize)]
+pub struct PolicyView {
+    version: i64,
+    policy: PolicySet,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RequestFilter {
+    state: Option<String>,
+    connection_id: Option<String>,
+    agent_id: Option<String>,
+    session_id: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct RequestView {
+    id: String,
+    correlation_id: String,
+    connection_id: String,
+    connection_name: String,
+    session_id: String,
+    agent_id: String,
+    agent_name: String,
+    operation_id: String,
+    operation_name: String,
+    revision: i64,
+    purpose: String,
+    state: String,
+    decision: String,
+    policy_version: i64,
+    created_at: String,
+    deadline_epoch: i64,
+}
+
+#[derive(Serialize)]
+pub struct RequestDetail {
+    #[serde(flatten)]
+    request: RequestView,
+    endpoint: PgEndpoint,
+    protected_parameters: Vec<String>,
+    rule_class: String,
+    risk_hint: &'static str,
+    decision_valid_until_epoch: i64,
+}
+
+fn operator(actor: &Principal) -> Result<(), StoreError> {
+    if actor.kind == IdentityKind::Operator
+        && (actor.has(Role::Approve) || actor.has(Role::Administer))
+    {
+        Ok(())
+    } else {
+        Err(StoreError::Forbidden)
+    }
+}
+
+impl Store {
+    pub fn console_connections(
+        &self,
+        actor: &Principal,
+    ) -> Result<Vec<ConnectionRecord>, StoreError> {
+        operator(actor)?;
+        let db = self.db.connect().map_err(|_| StoreError::Internal)?;
+        let mut stmt = db.prepare("SELECT c.id FROM connections c WHERE c.revoked_at IS NULL AND (?1=1 OR EXISTS(SELECT 1 FROM connection_grants g WHERE g.connection_id=c.id AND g.identity_id=?2 AND g.role='approve')) ORDER BY c.name,c.id LIMIT 100").map_err(|_| StoreError::Internal)?;
+        let ids = stmt
+            .query_map(params![actor.has(Role::Administer), actor.id], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|_| StoreError::Internal)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StoreError::Internal)?;
+        ids.iter().map(|id| self.connection(actor, id)).collect()
+    }
+
+    pub fn console_operations(
+        &self,
+        actor: &Principal,
+        connection_id: &str,
+    ) -> Result<Vec<OperationView>, StoreError> {
+        operator(actor)?;
+        self.connection(actor, connection_id)?;
+        let db = self.db.connect().map_err(|_| StoreError::Internal)?;
+        let mut stmt = db.prepare("SELECT o.id,o.name,o.current_revision,r.definition_json FROM operations o JOIN operation_revisions r ON r.operation_id=o.id AND r.revision=o.current_revision WHERE o.connection_id=?1 ORDER BY o.name,o.id LIMIT 100").map_err(|_| StoreError::Internal)?;
+        let rows = stmt
+            .query_map([connection_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(|_| StoreError::Internal)?;
+        rows.map(|row| {
+            let (id, name, current_revision, definition) = row.map_err(|_| StoreError::Internal)?;
+            Ok(OperationView {
+                id,
+                connection_id: connection_id.into(),
+                name,
+                current_revision,
+                template: serde_json::from_str(&definition).map_err(|_| StoreError::Internal)?,
+            })
+        })
+        .collect()
+    }
+
+    pub fn console_policy(
+        &self,
+        actor: &Principal,
+        connection_id: &str,
+    ) -> Result<PolicyView, StoreError> {
+        operator(actor)?;
+        self.connection(actor, connection_id)?;
+        let db = self.db.connect().map_err(|_| StoreError::Internal)?;
+        let (version,json): (i64,String)=db.query_row("SELECT version,rules_json FROM policies WHERE connection_id=?1 ORDER BY version DESC LIMIT 1",[connection_id],|row|Ok((row.get(0)?,row.get(1)?))).optional().map_err(|_|StoreError::Internal)?.ok_or(StoreError::NotFound)?;
+        Ok(PolicyView {
+            version,
+            policy: serde_json::from_str(&json).map_err(|_| StoreError::Internal)?,
+        })
+    }
+
+    pub fn console_requests(
+        &self,
+        actor: &Principal,
+        filter: RequestFilter,
+    ) -> Result<Vec<RequestView>, StoreError> {
+        operator(actor)?;
+        let limit = filter.limit.unwrap_or(100);
+        if !(1..=100).contains(&limit) || filter.state.as_ref().is_some_and(|v| v.len() > 64) {
+            return Err(StoreError::Invalid);
+        }
+        let db = self.db.connect().map_err(|_| StoreError::Internal)?;
+        let mut stmt=db.prepare("SELECT r.id,r.correlation_id,r.connection_id,c.name,r.session_id,s.agent_id,i.display_name,r.operation_id,o.name,r.revision,r.purpose,r.state,d.decision,d.policy_version,r.created_at,r.deadline_epoch FROM requests r JOIN sessions s ON s.id=r.session_id JOIN identities i ON i.id=s.agent_id JOIN operations o ON o.id=r.operation_id JOIN connections c ON c.id=r.connection_id JOIN decisions d ON d.request_id=r.id WHERE c.revoked_at IS NULL AND (?1=1 OR EXISTS(SELECT 1 FROM connection_grants g WHERE g.connection_id=r.connection_id AND g.identity_id=?2 AND g.role='approve')) AND (?3 IS NULL OR r.state=?3) AND (?4 IS NULL OR r.connection_id=?4) AND (?5 IS NULL OR s.agent_id=?5) AND (?6 IS NULL OR r.session_id=?6) ORDER BY r.created_at DESC,r.rowid DESC LIMIT ?7").map_err(|_|StoreError::Internal)?;
+        let rows = stmt
+            .query_map(
+                params![
+                    actor.has(Role::Administer),
+                    actor.id,
+                    filter.state,
+                    filter.connection_id,
+                    filter.agent_id,
+                    filter.session_id,
+                    limit as i64
+                ],
+                |row| {
+                    Ok(RequestView {
+                        id: row.get(0)?,
+                        correlation_id: row.get(1)?,
+                        connection_id: row.get(2)?,
+                        connection_name: row.get(3)?,
+                        session_id: row.get(4)?,
+                        agent_id: row.get(5)?,
+                        agent_name: row.get(6)?,
+                        operation_id: row.get(7)?,
+                        operation_name: row.get(8)?,
+                        revision: row.get(9)?,
+                        purpose: row.get(10)?,
+                        state: row.get(11)?,
+                        decision: row.get(12)?,
+                        policy_version: row.get(13)?,
+                        created_at: row.get(14)?,
+                        deadline_epoch: row.get(15)?,
+                    })
+                },
+            )
+            .map_err(|_| StoreError::Internal)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StoreError::Internal)
+    }
+
+    pub fn console_request_detail(
+        &self,
+        actor: &Principal,
+        id: &str,
+    ) -> Result<RequestDetail, StoreError> {
+        operator(actor)?;
+        let _: RequestRecord = self.request(actor, id)?;
+        let db = self.db.connect().map_err(|_| StoreError::Internal)?;
+        let row: (String,String,String,String,String,String,String,String,String,i64,i64)=db.query_row("SELECT r.correlation_id,r.connection_id,c.name,r.session_id,s.agent_id,i.display_name,r.operation_id,o.name,r.purpose,r.revision,r.deadline_epoch FROM requests r JOIN connections c ON c.id=r.connection_id JOIN sessions s ON s.id=r.session_id JOIN identities i ON i.id=s.agent_id JOIN operations o ON o.id=r.operation_id WHERE r.id=?1",[id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?,row.get(8)?,row.get(9)?,row.get(10)?))).map_err(|_|StoreError::Internal)?;
+        let (
+            correlation_id,
+            connection_id,
+            connection_name,
+            session_id,
+            agent_id,
+            agent_name,
+            operation_id,
+            operation_name,
+            purpose,
+            revision,
+            deadline_epoch,
+        ) = row;
+        let (state,created_at,decision,policy_version,valid_until,definition,endpoint_json,policy_json):(String,String,String,i64,i64,String,String,String)=db.query_row("SELECT r.state,r.created_at,d.decision,d.policy_version,d.valid_until_epoch,rev.definition_json,c.endpoint,p.rules_json FROM requests r JOIN decisions d ON d.request_id=r.id JOIN operation_revisions rev ON rev.operation_id=r.operation_id AND rev.revision=r.revision JOIN connections c ON c.id=r.connection_id JOIN policies p ON p.id=d.policy_id AND p.version=d.policy_version WHERE r.id=?1",[id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?))).map_err(|_|StoreError::Internal)?;
+        let template: ReadTemplate =
+            serde_json::from_str(&definition).map_err(|_| StoreError::Internal)?;
+        let policy: PolicySet =
+            serde_json::from_str(&policy_json).map_err(|_| StoreError::Internal)?;
+        let matching: Vec<_> = policy
+            .rules
+            .iter()
+            .filter(|rule| {
+                rule.operation_id == operation_id
+                    && rule.revision.is_none_or(|value| value == revision)
+            })
+            .collect();
+        let rule_class = if matching.len() == 1 {
+            serde_json::to_value(matching[0].class)
+                .map_err(|_| StoreError::Internal)?
+                .as_str()
+                .unwrap_or("unknown")
+                .to_owned()
+        } else if matching.is_empty() {
+            "unknown".into()
+        } else {
+            "ambiguous".into()
+        };
+        let risk_hint = if state == "awaiting_approval" {
+            "review_required"
+        } else if decision == "denied" {
+            "blocked"
+        } else {
+            "authorized"
+        };
+        Ok(RequestDetail {
+            request: RequestView {
+                id: id.into(),
+                correlation_id,
+                connection_id,
+                connection_name,
+                session_id,
+                agent_id,
+                agent_name,
+                operation_id,
+                operation_name,
+                revision,
+                purpose,
+                state,
+                decision,
+                policy_version,
+                created_at,
+                deadline_epoch,
+            },
+            endpoint: serde_json::from_str(&endpoint_json).map_err(|_| StoreError::Internal)?,
+            protected_parameters: template
+                .parameters
+                .iter()
+                .map(|parameter| parameter.name.clone())
+                .collect(),
+            rule_class,
+            risk_hint,
+            decision_valid_until_epoch: valid_until,
+        })
+    }
+}
+
+async fn me(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let actor = principal(&state, &headers).await?;
+    operator(&actor).map_err(ApiError::from)?;
+    Ok((
+        [(CACHE_CONTROL, "no-store")],
+        Json(OperatorProfile {
+            id: actor.id,
+            kind: actor.kind,
+            roles: actor.roles,
+        }),
+    ))
+}
+
+async fn connections(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let actor = principal(&state, &headers).await?;
+    let records = run(state.store, move |store| store.console_connections(&actor)).await?;
+    Ok(([(CACHE_CONTROL, "no-store")], Json(records)))
+}
+
+async fn operations(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let actor = principal(&state, &headers).await?;
+    let records = run(state.store, move |store| {
+        store.console_operations(&actor, &id)
+    })
+    .await?;
+    Ok(([(CACHE_CONTROL, "no-store")], Json(records)))
+}
+
+async fn policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let actor = principal(&state, &headers).await?;
+    let record = run(state.store, move |store| store.console_policy(&actor, &id)).await?;
+    Ok(([(CACHE_CONTROL, "no-store")], Json(record)))
+}
+
+async fn requests(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    query: Result<Query<RequestFilter>, QueryRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    let Query(filter) = query.map_err(|_| ApiError::from(StoreError::Invalid))?;
+    let actor = principal(&state, &headers).await?;
+    let records = run(state.store, move |store| {
+        store.console_requests(&actor, filter)
+    })
+    .await?;
+    Ok(([(CACHE_CONTROL, "no-store")], Json(records)))
+}
+
+async fn request_detail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let actor = principal(&state, &headers).await?;
+    let record = run(state.store, move |store| {
+        store.console_request_detail(&actor, &id)
+    })
+    .await?;
+    Ok(([(CACHE_CONTROL, "no-store")], Json(record)))
+}

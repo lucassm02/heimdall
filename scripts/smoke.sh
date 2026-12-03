@@ -41,6 +41,8 @@ start_service() {
 start_service
 kill -0 "$smoke_pid"
 curl --fail --silent http://127.0.0.1:18080/health/live | grep -q '"status":"alive"'
+curl --fail --silent http://127.0.0.1:18080/console/ | grep -q 'Sentry · Console de operações'
+curl --fail --silent http://127.0.0.1:18080/console/favicon.svg | grep -q '<svg'
 agent_response=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"kind":"agent","display_name":"Smoke agent","roles":["execute"]}' http://127.0.0.1:18080/v1/identities)
 agent_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$agent_response")
 [[ -n "$agent_id" ]]
@@ -77,13 +79,37 @@ request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$request_response")
 retry_response=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$request_body" http://127.0.0.1:18080/v1/requests)
 [[ "$retry_response" == *"$request_id"* ]]
 PYTHONDONTWRITEBYTECODE=1 python3 scripts/spec06_client_smoke.py pending "$agent_token" "$approver_token" "$request_id" "$request_body"
+console_profile=$(curl --fail --silent -H "Authorization: Bearer $approver_token" http://127.0.0.1:18080/v1/console/me)
+[[ "$console_profile" == *'"kind":"operator"'* && "$console_profile" == *'"approve"'* ]]
+console_agent_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/console/requests)
+[[ "$console_agent_status" == 403 ]]
+console_connections=$(curl --fail --silent -H "Authorization: Bearer $approver_token" http://127.0.0.1:18080/v1/console/connections)
+[[ "$console_connections" == *"$policy_connection_id"* && "$console_connections" != *sentry-synthetic-secret-02* ]]
+console_operations=$(curl --fail --silent -H "Authorization: Bearer $approver_token" http://127.0.0.1:18080/v1/console/connections/$policy_connection_id/operations)
+[[ "$console_operations" == *"$operation_id"* ]]
+console_queue=$(curl --fail --silent -H "Authorization: Bearer $approver_token" 'http://127.0.0.1:18080/v1/console/requests?state=awaiting_approval')
+[[ "$console_queue" == *"$request_id"* && "$console_queue" != *'"customer_id":7'* ]]
+console_detail=$(curl --fail --silent -H "Authorization: Bearer $approver_token" http://127.0.0.1:18080/v1/console/requests/$request_id)
+[[ "$console_detail" == *'"protected_parameters":["customer_id"]'* && "$console_detail" == *'"risk_hint":"review_required"'* && "$console_detail" != *'"customer_id":7'* ]]
 conflict_body=${request_body/\"customer_id\":7/\"customer_id\":8}
 conflict_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$conflict_body" http://127.0.0.1:18080/v1/requests)
 [[ "$conflict_status" == 409 ]]
-approval_response=$(curl --fail --silent -H "Authorization: Bearer $approver_token" -X POST http://127.0.0.1:18080/v1/requests/$request_id/approve)
-[[ "$approval_response" == *'"state":"queued"'* ]]
-second_approval=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $approver_token" -X POST http://127.0.0.1:18080/v1/requests/$request_id/approve)
-[[ "$second_approval" == 409 ]]
+second_operator=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"kind":"operator","display_name":"Second approver","roles":["approve"]}' http://127.0.0.1:18080/v1/identities)
+second_operator_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$second_operator")
+second_token_response=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/identities/$second_operator_id/tokens)
+second_token=$(sed -n 's/.*"token":"\([[:xdigit:]]*\)".*/\1/p' <<<"$second_token_response")
+curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$second_operator_id\",\"role\":\"approve\"}" http://127.0.0.1:18080/v1/connections/$policy_connection_id/grants >/dev/null
+curl --silent -o "$smoke_dir/decision-1.json" -w '%{http_code}' -H "Authorization: Bearer $approver_token" -X POST http://127.0.0.1:18080/v1/requests/$request_id/approve >"$smoke_dir/decision-1.status" &
+decision_pid_1=$!
+curl --silent -o "$smoke_dir/decision-2.json" -w '%{http_code}' -H "Authorization: Bearer $second_token" -X POST http://127.0.0.1:18080/v1/requests/$request_id/approve >"$smoke_dir/decision-2.status" &
+decision_pid_2=$!
+wait "$decision_pid_1" "$decision_pid_2"
+decision_status_1=$(cat "$smoke_dir/decision-1.status")
+decision_status_2=$(cat "$smoke_dir/decision-2.status")
+[[ "$decision_status_1 $decision_status_2" == '200 409' || "$decision_status_1 $decision_status_2" == '409 200' ]]
+[[ $(grep -l '"state":"queued"' "$smoke_dir"/decision-*.json | wc -l) == 1 ]]
+console_after_decision=$(curl --fail --silent -H "Authorization: Bearer $second_token" http://127.0.0.1:18080/v1/console/requests/$request_id)
+[[ "$console_after_decision" == *'"decision":"authorized"'* ]]
 policy_response=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$operation_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$policy_connection_id/policy)
 [[ "$policy_response" == *'"version":2'* ]]
 auto_body=${request_body/smoke-unknown/smoke-auto}
@@ -155,6 +181,8 @@ if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   fi
   streamed_events=$(curl --silent --max-time 2 -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/requests/$approved_id/stream || true)
   [[ "$streamed_events" == *'event: progress'* && "$streamed_events" == *'"kind":"completed"'* ]]
+  resumed_events=$(curl --silent --max-time 2 -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/requests/$approved_id/stream?after=1" || true)
+  [[ "$resumed_events" == *'"kind":"completed"'* && "$resumed_events" != *'id: 1'* ]]
 
   curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$read_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$reader_id/policy >/dev/null
   auto_body=${read_body/spec03-denied/spec03-preapproved}
@@ -180,6 +208,8 @@ if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   wait_state "$inspected_request_id" completed
   inspected_rows=$(curl --fail --silent -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/results/$inspected_request_id/rows)
   [[ "$inspected_rows" == *'"display_name":"visible"'* && "$inspected_rows" == *'"secret":"***"'* && "$inspected_rows" == *'"safe":"allowed"'* ]]
+  operator_preview=$(curl --fail --silent -H "Authorization: Bearer $approver_token" "http://127.0.0.1:18080/v1/results/$inspected_request_id/page?limit=10&max_bytes=4096")
+  [[ "$operator_preview" == *'"secret":"***"'* && "$operator_preview" == *'"safe":"allowed"'* && "$operator_preview" != *SENTINEL* ]]
   [[ "$inspected_rows" != *SENTINEL* && "$inspected_rows" != *unexpected* && "$inspected_rows" != *public_name* ]]
   inspected_metadata=$(curl --fail --silent -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/results/$inspected_request_id)
   inspected_events=$(curl --fail --silent -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/requests/$inspected_request_id/events)

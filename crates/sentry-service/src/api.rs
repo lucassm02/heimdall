@@ -141,7 +141,7 @@ fn parse_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
         .map_err(|_| ApiError::invalid())
 }
 
-async fn run<T: Send + 'static>(
+pub(crate) async fn run<T: Send + 'static>(
     store: Arc<Store>,
     action: impl FnOnce(&Store) -> Result<T, StoreError> + Send + 'static,
 ) -> Result<T, ApiError> {
@@ -151,7 +151,10 @@ async fn run<T: Send + 'static>(
         .map_err(Into::into)
 }
 
-async fn principal(state: &AppState, headers: &HeaderMap) -> Result<Principal, ApiError> {
+pub(crate) async fn principal(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Principal, ApiError> {
     let token = headers
         .get(AUTHORIZATION)
         .and_then(|header| header.to_str().ok())
@@ -532,11 +535,22 @@ async fn get_request_events(
     Ok(Json(events))
 }
 
+#[derive(Deserialize)]
+struct EventStreamQuery {
+    after: Option<i64>,
+}
+
 async fn stream_request_events(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    query: Result<Query<EventStreamQuery>, QueryRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let Query(query) = query.map_err(|_| ApiError::invalid())?;
+    let after = query.after.unwrap_or(0);
+    if after < 0 {
+        return Err(ApiError::invalid());
+    }
     let actor = principal(&state, &headers).await?;
     let authorized_actor = actor.clone();
     let authorized_id = id.clone();
@@ -545,7 +559,7 @@ async fn stream_request_events(
     })
     .await?;
     let events = stream::unfold(
-        (state.store, actor, id, 0_i64),
+        (state.store, actor, id, after),
         |(store, actor, id, after)| async move {
             loop {
                 let query_store = store.clone();

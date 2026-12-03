@@ -6,11 +6,13 @@ Agent-facing contracts: [REST OpenAPI v1](docs/contracts/rest-v1.openapi.json), 
 
 ## Current increment
 
-Specs 00–05 establish a headless Rust service, isolated PostgreSQL workers, versioned SQLite storage, authenticated identities, connection grants, an encrypted secret vault, versioned operation and result policies, durable job reservations, inspected read streams, bounded result pages, authorized database aggregation, and cancellation. An agent can submit a typed read request; the service records a deterministic decision and queues authorized work atomically with its audit event. Two dispatcher slots claim work through short SQLite transactions and execute only authorized reads with a PostgreSQL read-only transaction.
+Specs 00–07 establish a Rust gateway, isolated PostgreSQL workers, versioned SQLite storage, authenticated identities, connection grants, an encrypted secret vault, versioned operation and result policies, durable job reservations, inspected read streams, bounded result pages, authorized database aggregation, cancellation, a shared REST/MCP agent contract, and a browser/Tauri operator console. An agent can submit a typed read request; the service records a deterministic decision and queues authorized work atomically with its audit event. Two dispatcher slots claim work through short SQLite transactions and execute only authorized reads with a PostgreSQL read-only transaction.
 
 The version 1 operation template supports `{"kind":"rows"}` (the default), `{"kind":"count","min_count":2}` and `{"kind":"group_count","by":"status","min_group_size":2}`. Count and grouped count execute in PostgreSQL only after the exact operation revision and output fields are authorized. Counts below the threshold are suppressed; grouped results allow at most 1,000 groups and report partial coverage. `GET /v1/results/{id}/page` returns at most 100 rows with a versioned schema, coverage, truncation, units and an encrypted cursor valid for ten minutes. The cursor is bound to the caller, connection, revision and policy; each page is independently authorized. `tokenizer=cl100k_base&max_tokens=4000` enforces the token budget over the complete JSON response. Unknown tokenizers use a hard `max_bytes` limit (512 to 65,536), label tokens as estimates, and return HTTP 413 when a single row cannot fit.
 
 ## Run locally
+
+For the browser console, run `npm ci && npm run build` in `console/` before starting the gateway, then open `http://127.0.0.1:8080/console/` with an operator token. The [console guide](console/README.md) covers browser development, Tauri, scoped views, protected previews and reconnection. Docker Compose builds the console automatically.
 
 ```sh
 cargo build --workspace
