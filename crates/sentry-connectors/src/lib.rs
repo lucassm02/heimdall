@@ -1,4 +1,5 @@
 //! Connector contract and PostgreSQL implementation.
+pub mod http;
 pub mod postgres;
 use sentry_domain::ReadOutcome;
 use serde::{Deserialize, Serialize};
