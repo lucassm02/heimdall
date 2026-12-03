@@ -37,6 +37,7 @@ use sentry_connectors::key_value::KeyValueEndpoint;
 use sentry_connectors::mongo::MongoEndpoint;
 use sentry_connectors::mysql::MySqlEndpoint;
 use sentry_connectors::oracle::OracleEndpoint;
+use sentry_connectors::s3::S3Endpoint;
 use sentry_connectors::soap::SoapEndpoint;
 use sentry_connectors::sql_server::SqlServerEndpoint;
 use sentry_connectors::sqlite::SqliteEndpoint;
@@ -531,6 +532,18 @@ async fn create_connection(
                 body.test_target,
             )
         }
+        "s3" | "minio" => {
+            let endpoint: S3Endpoint =
+                serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
+            store.create_s3_connection(
+                &actor,
+                body.name,
+                &body.kind,
+                endpoint,
+                body.password,
+                body.test_target,
+            )
+        }
         "sqlite" => {
             let endpoint: SqliteEndpoint =
                 serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
@@ -735,6 +748,21 @@ async fn test_connection(
             .lock()
             .await
             .test_dynamodb(endpoint, password)
+            .await
+            .map_err(|_| ApiError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: ErrorCode::Unavailable,
+            })?;
+        return Ok(Json(TestResponse { ok }));
+    }
+    if matches!(kind, "s3" | "minio") {
+        let (endpoint, secret) =
+            run(state.store.clone(), move |store| store.s3_material(&id)).await?;
+        let ok = state
+            .worker
+            .lock()
+            .await
+            .test_s3(endpoint, secret)
             .await
             .map_err(|_| ApiError {
                 status: StatusCode::SERVICE_UNAVAILABLE,

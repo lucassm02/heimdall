@@ -222,6 +222,9 @@ fn review_template(
         OperationTemplate::Grpc(template) => {
             Ok((vec!["customer_id".into()], risk::analyze_grpc(&template)))
         }
+        OperationTemplate::S3(template) | OperationTemplate::Minio(template) => {
+            Ok((vec![], risk::analyze_s3(&template)))
+        }
     }
 }
 

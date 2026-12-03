@@ -150,6 +150,9 @@ impl Store {
             OperationTemplate::GraphQl(_) => return Err(StoreError::Invalid),
             OperationTemplate::Soap(_) => return Err(StoreError::Invalid),
             OperationTemplate::Grpc(_) => return Err(StoreError::Invalid),
+            OperationTemplate::S3(_) | OperationTemplate::Minio(_) => {
+                return Err(StoreError::Invalid)
+            }
             OperationTemplate::DynamoDb(_) => return Err(StoreError::Invalid),
             OperationTemplate::Sqlite(_) => return Err(StoreError::Invalid),
             OperationTemplate::Mongo(_) => return Err(StoreError::Invalid),
