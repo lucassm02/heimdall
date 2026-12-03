@@ -68,7 +68,8 @@ jobs:
         run: |
           version='${{ inputs.version }}'
           if [[ -z "$version" ]]; then
-            version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+            # Ubuntu 22.04 ships Python 3.10 (no tomllib); the workspace version is the only top-level one.
+            version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@master
