@@ -6,6 +6,7 @@ use sentry_domain::ReadOutcome;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
+use std::future::pending;
 use tokio::{
     sync::{mpsc, watch},
     time::{timeout, Duration, Instant},
@@ -193,6 +194,16 @@ pub async fn test_connection(endpoint: &MySqlEndpoint, password: &str) -> bool {
         .is_ok_and(|row| row == Some(1))
 }
 
+async fn wait_for_cancel(mut cancel: watch::Receiver<bool>) {
+    loop {
+        match cancel.changed().await {
+            Ok(()) if *cancel.borrow() => return,
+            Ok(()) => {}
+            Err(_) => pending::<()>().await,
+        }
+    }
+}
+
 fn parameters(template: &MySqlTemplate, input: &Value) -> Result<Params, ReadOutcome> {
     let mut values = Vec::new();
     for filter in &template.parameters {
@@ -281,7 +292,7 @@ fn safe_row(
 
 pub async fn execute(
     job: MySqlJob,
-    mut cancel: watch::Receiver<bool>,
+    cancel: watch::Receiver<bool>,
     batches: mpsc::Sender<Vec<Value>>,
 ) -> Result<usize, ReadOutcome> {
     if !job.endpoint.valid()
@@ -313,13 +324,15 @@ pub async fn execute(
     if *cancel.borrow() {
         return Err(ReadOutcome::CancelledLocal);
     }
+    let cancelled = wait_for_cancel(cancel);
+    tokio::pin!(cancelled);
     let query = connection.exec_iter(
         plan(&job.template).ok_or(ReadOutcome::Failed)?,
         parameters(&job.template, &job.parameters)?,
     );
     let mut result = tokio::select! {
         result = query => result.map_err(|_| ReadOutcome::Failed)?,
-        _ = cancel.changed() => return Err(ReadOutcome::CancelledLocal),
+        _ = &mut cancelled => return Err(ReadOutcome::CancelledLocal),
         _ = tokio::time::sleep_until(cutoff) => return Err(ReadOutcome::Failed),
     };
     let mut stream = result
@@ -333,9 +346,7 @@ pub async fn execute(
     let mut total_rows = 0usize;
     loop {
         tokio::select! {
-            changed = cancel.changed() => {
-                if changed.is_ok() && *cancel.borrow() { return Err(ReadOutcome::CancelledLocal); }
-            }
+            _ = &mut cancelled => return Err(ReadOutcome::CancelledLocal),
             _ = tokio::time::sleep_until(cutoff) => return Err(ReadOutcome::Failed),
             item = stream.next() => match item {
                 Some(Ok(row)) => {
@@ -370,6 +381,23 @@ pub async fn execute(
 mod tests {
     use super::*;
     use sentry_domain::inspector::{FieldAction, FieldRule};
+
+    #[tokio::test]
+    async fn cancellation_wait_ignores_sender_close() {
+        let (sender, receiver) = watch::channel(false);
+        drop(sender);
+        assert!(timeout(Duration::from_millis(10), wait_for_cancel(receiver))
+            .await
+            .is_err());
+
+        let (sender, receiver) = watch::channel(false);
+        let waiting = tokio::spawn(wait_for_cancel(receiver));
+        sender.send(true).unwrap();
+        timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     fn template() -> MySqlTemplate {
         MySqlTemplate {
