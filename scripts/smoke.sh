@@ -2,7 +2,7 @@
 set -euo pipefail
 
 smoke_dir=$(mktemp -d)
-build_dir="${CARGO_TARGET_DIR:-$PWD/target}/debug"
+build_dir="${CARGO_TARGET_DIR:-$PWD/target}/${SENTRY_BUILD_PROFILE:-debug}"
 smoke_pid=''
 http_pid=''
 http_test_pid=''

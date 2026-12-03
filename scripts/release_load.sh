@@ -11,8 +11,9 @@ mkdir -p "$output_dir"
 output_dir=$(realpath "$output_dir")
 repetitions=${SENTRY_LOAD_REPETITIONS:-3}
 [[ "$repetitions" =~ ^[0-9]+$ && "$repetitions" -ge 1 ]] || { echo 'invalid SENTRY_LOAD_REPETITIONS' >&2; exit 2; }
-build_dir="${CARGO_TARGET_DIR:-$PWD/target}/debug"
-cargo build --workspace --locked
+profile=${SENTRY_BUILD_PROFILE:-debug}
+build_dir="${CARGO_TARGET_DIR:-$PWD/target}/$profile"
+cargo build --workspace --locked $([[ "$profile" == release ]] && echo --release)
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 
