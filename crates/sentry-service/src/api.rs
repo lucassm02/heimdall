@@ -527,12 +527,13 @@ async fn create_connection(
                 body.test_target,
             )
         }
-        "elasticsearch" => {
+        "elasticsearch" | "opensearch" => {
             let endpoint: ElasticsearchEndpoint =
                 serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
-            store.create_elasticsearch_connection(
+            store.create_search_connection(
                 &actor,
                 body.name,
+                &body.kind,
                 endpoint,
                 body.password,
                 body.test_target,

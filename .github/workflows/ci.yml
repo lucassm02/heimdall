@@ -83,7 +83,7 @@ jobs:
           SENTRY_TEST_MONGO_CONTAINER: ${{ job.services.mongo.id }}
       - name: Seed key-value conformance fixtures
         run: bash scripts/key_value_fixture.sh
-      - run: 'cargo test -p sentry-connectors -- --ignored --skip mysql:: --skip oracle:: --skip cassandra:: --skip dynamodb::'
+      - run: 'cargo test -p sentry-connectors -- --ignored --skip mysql:: --skip oracle:: --skip cassandra:: --skip dynamodb:: --skip elasticsearch::tests::real_elasticsearch --skip elasticsearch::tests::real_opensearch'
       - run: cargo build --workspace
       - name: Smoke test service and persistence
         run: bash scripts/smoke.sh
@@ -360,5 +360,55 @@ jobs:
       - run: cargo test --workspace
       - run: bash scripts/elasticsearch_fixture.sh
       - run: cargo test -p sentry-connectors elasticsearch::tests::real_elasticsearch_enforces_projection_pagination_and_aggregation -- --ignored
+      - run: cargo build --workspace
+      - run: bash scripts/smoke.sh
+
+  opensearch:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: sentry_test
+          POSTGRES_PASSWORD: sentry_test
+          POSTGRES_DB: sentry_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sentry_test -d sentry_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+      opensearch:
+        image: opensearchproject/opensearch@sha256:02358b2be62b268a404a54581184d027ac0dfa8f875be15fe4c4fa3f8884f464
+        env:
+          discovery.type: single-node
+          DISABLE_SECURITY_PLUGIN: "true"
+          DISABLE_INSTALL_DEMO_CONFIG: "true"
+          OPENSEARCH_JAVA_OPTS: -Xms512m -Xmx512m
+        ports:
+          - 9200:9200
+        options: >-
+          --health-cmd "curl -fsS http://127.0.0.1:9200/_cluster/health || exit 1"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+    env:
+      SENTRY_TEST_PG_URL: postgres://sentry_test:sentry_test@127.0.0.1:5432/sentry_test
+      SENTRY_TEST_OPENSEARCH_PORT: 9200
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: console/package-lock.json
+      - run: npm ci && npm run build && npm run lint
+        working-directory: console
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: bash scripts/opensearch_fixture.sh
+      - run: cargo test -p sentry-connectors elasticsearch::tests::real_opensearch_enforces_projection_pagination_and_aggregation -- --ignored
       - run: cargo build --workspace
       - run: bash scripts/smoke.sh

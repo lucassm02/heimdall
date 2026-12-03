@@ -518,10 +518,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    #[ignore = "requires real Elasticsearch and SENTRY_TEST_ELASTICSEARCH_PORT"]
-    async fn real_elasticsearch_enforces_projection_pagination_and_aggregation() {
-        let Ok(port) = std::env::var("SENTRY_TEST_ELASTICSEARCH_PORT") else {
+    async fn real_search_conformance(port_env: &str) {
+        let Ok(port) = std::env::var(port_env) else {
             return;
         };
         let port: u16 = port.parse().unwrap();
@@ -632,5 +630,17 @@ mod tests {
             .await,
             Err(ReadOutcome::Failed)
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires real Elasticsearch and SENTRY_TEST_ELASTICSEARCH_PORT"]
+    async fn real_elasticsearch_enforces_projection_pagination_and_aggregation() {
+        real_search_conformance("SENTRY_TEST_ELASTICSEARCH_PORT").await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires real OpenSearch and SENTRY_TEST_OPENSEARCH_PORT"]
+    async fn real_opensearch_enforces_projection_pagination_and_aggregation() {
+        real_search_conformance("SENTRY_TEST_OPENSEARCH_PORT").await;
     }
 }

@@ -273,7 +273,8 @@ impl Store {
                     template,
                 }
             }
-            OperationTemplate::Elasticsearch(template) => JobTarget::Elasticsearch {
+            OperationTemplate::Elasticsearch(template)
+            | OperationTemplate::OpenSearch(template) => JobTarget::Elasticsearch {
                 endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
                 template,
             },
@@ -552,7 +553,8 @@ impl Store {
                 BTreeMap::new(),
                 template.max_keys as usize,
             ),
-            OperationTemplate::Elasticsearch(template) => (
+            OperationTemplate::Elasticsearch(template)
+            | OperationTemplate::OpenSearch(template) => (
                 template.field_names(),
                 BTreeMap::new(),
                 template.row_limit(),
@@ -779,7 +781,8 @@ impl Store {
                 OperationTemplate::Redis(_) | OperationTemplate::Memcached(_) => {
                     ("complete", false, "key_values", 1)
                 }
-                OperationTemplate::Elasticsearch(template) => (
+                OperationTemplate::Elasticsearch(template)
+                | OperationTemplate::OpenSearch(template) => (
                     if template.terms.is_some() {
                         "terms_buckets"
                     } else if safe_rows < template.size as i64 {
