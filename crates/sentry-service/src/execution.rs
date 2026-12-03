@@ -13,6 +13,7 @@ use sentry_connectors::key_value::{KeyValueEndpoint, KeyValueTemplate, Protocol}
 use sentry_connectors::mongo::{MongoEndpoint, MongoTemplate};
 use sentry_connectors::mysql::{MySqlEndpoint, MySqlTemplate};
 use sentry_connectors::oracle::{OracleEndpoint, OracleTemplate};
+use sentry_connectors::rabbitmq::{RabbitEndpoint, RabbitTemplate};
 use sentry_connectors::s3::{S3Endpoint, S3Template};
 use sentry_connectors::sftp::{SftpEndpoint, SftpTemplate};
 use sentry_connectors::soap::{SoapEndpoint, SoapTemplate};
@@ -110,6 +111,10 @@ pub enum JobTarget {
     Sqs {
         endpoint: SqsEndpoint,
         template: SqsTemplate,
+    },
+    RabbitMq {
+        endpoint: RabbitEndpoint,
+        template: RabbitTemplate,
     },
     Sqlite {
         endpoint: SqliteEndpoint,
@@ -304,6 +309,10 @@ impl Store {
                 endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
                 template,
             },
+            OperationTemplate::RabbitMq(template) => JobTarget::RabbitMq {
+                endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
+                template,
+            },
             OperationTemplate::Sqlite(template) => JobTarget::Sqlite {
                 endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
                 template,
@@ -347,6 +356,7 @@ impl Store {
             JobTarget::S3 { endpoint, .. } => endpoint.valid(),
             JobTarget::Sftp { endpoint, .. } => endpoint.valid(),
             JobTarget::Sqs { endpoint, .. } => endpoint.valid(),
+            JobTarget::RabbitMq { endpoint, .. } => endpoint.valid(),
             JobTarget::Sqlite {
                 endpoint,
                 allowed_root,
@@ -618,6 +628,7 @@ impl Store {
             }
             OperationTemplate::Sftp(template) => (template.field_names(), BTreeMap::new(), 1),
             OperationTemplate::Sqs(template) => (template.field_names(), BTreeMap::new(), 1),
+            OperationTemplate::RabbitMq(template) => (template.field_names(), BTreeMap::new(), 1),
             OperationTemplate::Sqlite(template) => (
                 template.column_names(),
                 BTreeMap::new(),
@@ -871,6 +882,7 @@ impl Store {
                 }
                 OperationTemplate::Sftp(_) => ("complete", false, "files", 1),
                 OperationTemplate::Sqs(_) => ("complete", false, "messages", 1),
+                OperationTemplate::RabbitMq(_) => ("complete", false, "messages", 1),
                 OperationTemplate::Sqlite(template) => (
                     if safe_rows < template.limit as i64 {
                         "complete"

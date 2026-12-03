@@ -10,6 +10,7 @@ use sentry_connectors::key_value::{KeyValueTemplate, Protocol};
 use sentry_connectors::mongo::MongoTemplate;
 use sentry_connectors::mysql::MySqlTemplate;
 use sentry_connectors::oracle::OracleTemplate;
+use sentry_connectors::rabbitmq::{RabbitAction, RabbitTemplate};
 use sentry_connectors::s3::S3Template;
 use sentry_connectors::sftp::SftpTemplate;
 use sentry_connectors::soap::SoapTemplate;
@@ -29,6 +30,54 @@ pub struct RiskReport {
     pub classified: bool,
     pub reasons: Vec<&'static str>,
     pub limitations: Vec<&'static str>,
+}
+
+pub fn analyze_rabbitmq(template: &RabbitTemplate) -> RiskReport {
+    if !template.valid() {
+        return RiskReport {
+            version: 1,
+            capacity: "unknown",
+            scope: "unknown",
+            effect: "unknown",
+            level: "unclassified",
+            classified: false,
+            reasons: vec!["unsupported_rabbitmq_template"],
+            limitations: vec!["unclassified_operations_require_explicit_policy_review"],
+        };
+    }
+    let (capacity, effect, level, reasons) = match template.action {
+        RabbitAction::Publish => (
+            "publish",
+            "remote_write",
+            "high",
+            vec!["broker_confirm_is_not_end_to_end_delivery"],
+        ),
+        RabbitAction::Consume => (
+            "consume",
+            "requeued_read",
+            "medium",
+            vec!["message_is_requeued_after_inspection"],
+        ),
+        RabbitAction::ConsumeConfirm => (
+            "consume_confirm",
+            "remote_acknowledgement",
+            "high",
+            vec!["message_is_acknowledged_after_inspection"],
+        ),
+    };
+    RiskReport {
+        version: 1,
+        capacity,
+        scope: "fixed_queue",
+        effect,
+        level,
+        classified: true,
+        reasons,
+        limitations: vec![
+            "remote_outcome_may_be_uncertain_after_dispatch",
+            "consumer_acknowledgement_is_channel_scoped",
+        ],
+    }
 }
 
 pub fn analyze_sqs(template: &SqsTemplate) -> RiskReport {
