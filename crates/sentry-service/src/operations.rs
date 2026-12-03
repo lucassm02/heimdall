@@ -18,6 +18,7 @@ use sentry_connectors::sftp::SftpTemplate;
 use sentry_connectors::soap::SoapTemplate;
 use sentry_connectors::sql_server::SqlServerTemplate;
 use sentry_connectors::sqlite::SqliteTemplate;
+use sentry_connectors::sqs::SqsTemplate;
 use sentry_domain::{
     transform::{default_transform_version, Transform, TRANSFORM_VERSION},
     IdentityKind, Role,
@@ -86,6 +87,7 @@ pub enum OperationTemplate {
     S3(S3Template),
     Minio(S3Template),
     Sftp(SftpTemplate),
+    Sqs(SqsTemplate),
 }
 
 impl OperationTemplate {
@@ -236,6 +238,14 @@ impl OperationTemplate {
                 }
                 Ok(Self::Sftp(template))
             }
+            "sqs" => {
+                let template: SqsTemplate =
+                    serde_json::from_value(value.clone()).map_err(|_| StoreError::Invalid)?;
+                if !template.valid() {
+                    return Err(StoreError::Invalid);
+                }
+                Ok(Self::Sqs(template))
+            }
             _ => Err(StoreError::Unavailable),
         }
     }
@@ -260,6 +270,7 @@ impl OperationTemplate {
             Self::Grpc(value) => value.accepts(parameters),
             Self::S3(value) | Self::Minio(value) => value.accepts(parameters),
             Self::Sftp(value) => value.accepts(parameters),
+            Self::Sqs(value) => value.accepts(parameters),
         }
     }
 
@@ -284,6 +295,7 @@ impl OperationTemplate {
             Self::Grpc(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
             Self::S3(value) | Self::Minio(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
             Self::Sftp(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
+            Self::Sqs(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
         }
     }
 }

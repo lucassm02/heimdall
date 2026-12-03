@@ -16,6 +16,7 @@ use sentry_connectors::{
     soap::{self, SoapEndpoint, SoapJob, SoapTemplate},
     sql_server::{self, SqlServerEndpoint, SqlServerJob, SqlServerTemplate},
     sqlite::{self, SqliteEndpoint, SqliteJob, SqliteTemplate},
+    sqs::{self, SqsEndpoint, SqsJob, SqsTemplate},
     Connector, PostgresConnector,
 };
 use sentry_domain::{ErrorCode, ReadOutcome, WorkerCommand, WorkerEvent, CONTRACT_VERSION};
@@ -149,6 +150,15 @@ async fn main() -> io::Result<()> {
                 let ok = if contract_version == CONTRACT_VERSION {
                     if let Ok(endpoint) = serde_json::from_value::<SftpEndpoint>(endpoint) {
                         sftp::test_connection(endpoint, private_key).await
+                    } else { false }
+                } else { false };
+                Some(WorkerEvent::ConnectionTested { contract_version: CONTRACT_VERSION, correlation_id, ok })
+            }
+            Ok(WorkerCommand::TestSqs { contract_version, correlation_id, endpoint, password }) => {
+                let secret = Zeroizing::new(password);
+                let ok = if contract_version == CONTRACT_VERSION {
+                    if let Ok(endpoint) = serde_json::from_value::<SqsEndpoint>(endpoint) {
+                        sqs::test_connection(endpoint, secret).await
                     } else { false }
                 } else { false };
                 Some(WorkerEvent::ConnectionTested { contract_version: CONTRACT_VERSION, correlation_id, ok })
@@ -484,6 +494,36 @@ async fn main() -> io::Result<()> {
                                 }
                             });
                             let result = sftp::execute(job, cancel_rx, batch_tx).await;
+                            let _ = forward.await;
+                            match result { Ok(count) => (ReadOutcome::Completed, count as u64), Err(value) => (value, 0) }
+                        } else { (ReadOutcome::Failed, 0) };
+                        let _ = finish_tx.send(WorkerEvent::ReadFinished { contract_version: CONTRACT_VERSION, correlation_id, attempt_id, outcome, row_count }).await;
+                    });
+                    None
+                }
+            }
+            Ok(WorkerCommand::ExecuteSqs { contract_version, correlation_id, attempt_id, endpoint, password, template, parameters, idempotency_key, result_policy, deadline_epoch }) => {
+                if contract_version != CONTRACT_VERSION || active.is_some() {
+                    Some(WorkerEvent::Rejected { contract_version: CONTRACT_VERSION, correlation_id, code: ErrorCode::InvalidRequest })
+                } else {
+                    let (cancel_tx, cancel_rx) = watch::channel(false);
+                    active = Some((attempt_id, cancel_tx));
+                    let tx = events_tx.clone();
+                    let finish_tx = events_tx.clone();
+                    tokio::spawn(async move {
+                        let _ = tx.send(WorkerEvent::ReadStarted { contract_version: CONTRACT_VERSION, correlation_id, attempt_id }).await;
+                        let parsed = serde_json::from_value::<SqsEndpoint>(endpoint).ok().zip(serde_json::from_value::<SqsTemplate>(template).ok());
+                        let (outcome, row_count) = if let Some((endpoint, template)) = parsed {
+                            let job = SqsJob { endpoint, secret: Zeroizing::new(password), template, parameters, idempotency_key, result_policy, deadline_epoch };
+                            let (batch_tx, mut batch_rx) = mpsc::channel::<Vec<serde_json::Value>>(1);
+                            let forward = tokio::spawn(async move {
+                                let mut sequence = 0u32;
+                                while let Some(rows) = batch_rx.recv().await {
+                                    sequence += 1;
+                                    if tx.send(WorkerEvent::ReadBatch { contract_version: CONTRACT_VERSION, correlation_id, attempt_id, sequence, rows }).await.is_err() { break; }
+                                }
+                            });
+                            let result = sqs::execute(job, cancel_rx, batch_tx).await;
                             let _ = forward.await;
                             match result { Ok(count) => (ReadOutcome::Completed, count as u64), Err(value) => (value, 0) }
                         } else { (ReadOutcome::Failed, 0) };

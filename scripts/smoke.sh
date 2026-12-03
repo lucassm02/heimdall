@@ -977,6 +977,53 @@ PY
   sftp_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$sftp_request_id/page?limit=10&max_bytes=4096")
   [[ "$sftp_revoked_status" == 404 ]]
 fi
+if [[ -n "${SENTRY_TEST_SQS_PORT:-}" ]]; then
+  sqs_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"kind\":\"sqs\",\"name\":\"Controlled SQS\",\"endpoint\":{\"host\":\"127.0.0.1\",\"port\":$SENTRY_TEST_SQS_PORT,\"region\":\"us-east-1\",\"access_key_id\":\"test\"},\"password\":\"test\"}" http://127.0.0.1:18080/v1/connections)
+  sqs_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$sqs_connection")
+  [[ -n "$sqs_connection_id" && "$sqs_connection" == *'"kind":"sqs"'* ]]
+  sqs_test=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$sqs_connection_id/test)
+  [[ "$sqs_test" == '{"ok":true}' ]]
+  curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$sqs_connection_id/grants >/dev/null
+  sqs_publish=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Publish SQS message","template":{"queue_name":"sentry-fixture","action":"publish","max_message_bytes":1024,"timeout_ms":5000,"visibility_timeout_seconds":null,"message_group_id":null}}' http://127.0.0.1:18080/v1/connections/$sqs_connection_id/operations)
+  sqs_publish_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$sqs_publish")
+  sqs_consume=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Consume SQS message","template":{"queue_name":"sentry-fixture","action":"consume","max_message_bytes":1024,"timeout_ms":5000,"visibility_timeout_seconds":30,"message_group_id":null}}' http://127.0.0.1:18080/v1/connections/$sqs_connection_id/operations)
+  sqs_consume_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$sqs_consume")
+  sqs_ack=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Acknowledge SQS message","template":{"queue_name":"sentry-fixture","action":"acknowledge","max_message_bytes":1024,"timeout_ms":5000,"visibility_timeout_seconds":null,"message_group_id":null}}' http://127.0.0.1:18080/v1/connections/$sqs_connection_id/operations)
+  sqs_ack_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$sqs_ack")
+  [[ -n "$sqs_publish_id" && -n "$sqs_consume_id" && -n "$sqs_ack_id" ]]
+  sqs_unsafe_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Unsafe SQS action","template":{"queue_name":"sentry-fixture","action":"delete_queue","max_message_bytes":1024,"timeout_ms":5000,"visibility_timeout_seconds":null,"message_group_id":null}}' http://127.0.0.1:18080/v1/connections/$sqs_connection_id/operations)
+  [[ "$sqs_unsafe_status" == 400 ]]
+  sqs_policy="{\"rules\":[{\"operation_id\":\"$sqs_publish_id\",\"revision\":1,\"class\":\"preapproved\"},{\"operation_id\":\"$sqs_consume_id\",\"revision\":1,\"class\":\"preapproved\"},{\"operation_id\":\"$sqs_ack_id\",\"revision\":1,\"class\":\"preapproved\"}],\"result\":{\"fields\":[{\"path\":[\"message_id\"],\"action\":\"allow\"},{\"path\":[\"body\"],\"action\":\"mask\"},{\"path\":[\"receipt_handle\"],\"action\":\"allow\"},{\"path\":[\"acknowledged\"],\"action\":\"allow\"}]}}"
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "$sqs_policy" http://127.0.0.1:18080/v1/connections/$sqs_connection_id/policy >/dev/null
+  sqs_publish_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$sqs_connection_id\",\"operation_id\":\"$sqs_publish_id\",\"revision\":1,\"parameters\":{\"body\":\"private fixture\"},\"purpose\":\"sqs publish smoke\",\"idempotency_key\":\"sqs-publish\",\"deadline_epoch\":$(( $(date +%s) + 9 ))}"
+  sqs_publish_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$sqs_publish_body" http://127.0.0.1:18080/v1/requests)
+  sqs_publish_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$sqs_publish_request")
+  wait_http_state "$sqs_publish_request_id" completed
+  sqs_consume_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$sqs_connection_id\",\"operation_id\":\"$sqs_consume_id\",\"revision\":1,\"parameters\":{},\"purpose\":\"sqs consume smoke\",\"idempotency_key\":\"sqs-consume\",\"deadline_epoch\":$(( $(date +%s) + 9 ))}"
+  sqs_consume_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$sqs_consume_body" http://127.0.0.1:18080/v1/requests)
+  sqs_consume_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$sqs_consume_request")
+  wait_http_state "$sqs_consume_request_id" completed
+  sqs_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$sqs_consume_request_id/page?limit=10&max_bytes=4096")
+  [[ "$sqs_page" != *'private fixture'* ]]
+  sqs_receipt_handle=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["rows"][0]["receipt_handle"])' "$sqs_page")
+  [[ -n "$sqs_receipt_handle" ]]
+  sqs_ack_body=$(python3 - "$session_id" "$sqs_connection_id" "$sqs_ack_id" "$sqs_receipt_handle" <<'PY'
+import json
+import sys
+import time
+session, connection, operation, handle = sys.argv[1:]
+print(json.dumps({"session_id": session, "connection_id": connection, "operation_id": operation, "revision": 1, "parameters": {"receipt_handle": handle}, "purpose": "sqs ack smoke", "idempotency_key": "sqs-ack", "deadline_epoch": int(time.time()) + 9}))
+PY
+)
+  sqs_ack_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$sqs_ack_body" http://127.0.0.1:18080/v1/requests)
+  sqs_ack_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$sqs_ack_request")
+  wait_http_state "$sqs_ack_request_id" completed
+  sqs_ack_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$sqs_ack_request_id/page?limit=10&max_bytes=4096")
+  [[ "$sqs_ack_page" == *'"acknowledged":true'* ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$sqs_connection_id/revoke >/dev/null
+  sqs_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$sqs_consume_request_id/page?limit=10&max_bytes=4096")
+  [[ "$sqs_revoked_status" == 404 ]]
+fi
 if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   curl --silent --max-time 3 --limit-rate 16 -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/results/$listing_request_id/stream >/dev/null &
   slow_consumer_pid=$!

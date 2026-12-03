@@ -15,6 +15,7 @@ pub mod sftp;
 pub mod soap;
 pub mod sql_server;
 pub mod sqlite;
+pub mod sqs;
 use sentry_domain::ReadOutcome;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

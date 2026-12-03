@@ -15,6 +15,7 @@ use sentry_connectors::sftp::SftpTemplate;
 use sentry_connectors::soap::SoapTemplate;
 use sentry_connectors::sql_server::SqlServerTemplate;
 use sentry_connectors::sqlite::SqliteTemplate;
+use sentry_connectors::sqs::{SqsAction, SqsTemplate};
 use sentry_domain::transform::Transform;
 use serde::Serialize;
 
@@ -28,6 +29,55 @@ pub struct RiskReport {
     pub classified: bool,
     pub reasons: Vec<&'static str>,
     pub limitations: Vec<&'static str>,
+}
+
+pub fn analyze_sqs(template: &SqsTemplate) -> RiskReport {
+    if !template.valid() {
+        return RiskReport {
+            version: 1,
+            capacity: "unknown",
+            scope: "unknown",
+            effect: "unknown",
+            level: "unclassified",
+            classified: false,
+            reasons: vec!["unsupported_sqs_template"],
+            limitations: vec!["unclassified_operations_require_explicit_policy_review"],
+        };
+    }
+    let (capacity, effect, reasons) = match template.action {
+        SqsAction::Publish => (
+            "publish",
+            "remote_write",
+            vec!["queue_message_may_be_delivered_more_than_once"],
+        ),
+        SqsAction::Consume => (
+            "consume",
+            "visibility_change",
+            vec!["receive_hides_message_temporarily"],
+        ),
+        SqsAction::Acknowledge => (
+            "acknowledge",
+            "remote_delete",
+            vec!["acknowledgement_removes_message"],
+        ),
+    };
+    RiskReport {
+        version: 1,
+        capacity,
+        scope: "fixed_queue",
+        effect,
+        level: if template.action == SqsAction::Consume {
+            "medium"
+        } else {
+            "high"
+        },
+        classified: true,
+        reasons,
+        limitations: vec![
+            "remote_outcome_may_be_uncertain_after_dispatch",
+            "standard_queues_offer_at_least_once_delivery",
+        ],
+    }
 }
 
 pub fn analyze_s3(template: &S3Template) -> RiskReport {

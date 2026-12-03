@@ -226,6 +226,14 @@ fn review_template(
             Ok((vec![], risk::analyze_s3(&template)))
         }
         OperationTemplate::Sftp(template) => Ok((vec![], risk::analyze_sftp(&template))),
+        OperationTemplate::Sqs(template) => Ok((
+            match template.action {
+                sentry_connectors::sqs::SqsAction::Publish => vec!["body".into()],
+                sentry_connectors::sqs::SqsAction::Consume => vec![],
+                sentry_connectors::sqs::SqsAction::Acknowledge => vec!["receipt_handle".into()],
+            },
+            risk::analyze_sqs(&template),
+        )),
     }
 }
 
