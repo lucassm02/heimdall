@@ -491,7 +491,10 @@ impl Store {
             return Err(StoreError::Invalid);
         }
         let mut db = self.db.connect().map_err(internal)?;
-        let tx = db.transaction().map_err(internal)?;
+        // Reads precede the write; see Immediate note in store.rs grant().
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(internal)?;
         require_scope(&tx, actor, connection_id, Role::Administer)?;
         let kind: String = tx
             .query_row(
@@ -1653,5 +1656,50 @@ mod tests {
         value.table = "orders".into();
         value.max_runtime_seconds = 0;
         assert!(!value.valid());
+    }
+
+    #[test]
+    fn operation_creation_survives_concurrent_writers() {
+        // Reads precede the write in create_operation; a deferred transaction fails
+        // immediately with SQLITE_BUSY_SNAPSHOT when another writer commits in between.
+        let f = fixture();
+        let barrier = Arc::new(Barrier::new(9));
+        let writer = {
+            let (store, barrier) = (f.store.clone(), barrier.clone());
+            thread::spawn(move || {
+                barrier.wait();
+                for i in 0..100 {
+                    store
+                        .create_identity(
+                            IdentityKind::Agent,
+                            format!("noise-{i}"),
+                            vec![Role::Execute],
+                        )
+                        .unwrap();
+                }
+            })
+        };
+        let creators: Vec<_> = (0..8)
+            .map(|n| {
+                let (store, admin, id, barrier) = (
+                    f.store.clone(),
+                    f.admin.clone(),
+                    f.connection_id.clone(),
+                    barrier.clone(),
+                );
+                thread::spawn(move || {
+                    barrier.wait();
+                    for i in 0..25 {
+                        store
+                            .create_operation(&admin, &id, &format!("op-{n}-{i}"), template())
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        writer.join().unwrap();
+        for creator in creators {
+            creator.join().unwrap();
+        }
     }
 }

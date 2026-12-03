@@ -1051,7 +1051,11 @@ impl Store {
             return Err(StoreError::Forbidden);
         }
         let mut connection = self.db.connect().map_err(internal)?;
-        let tx = connection.transaction().map_err(internal)?;
+        // Reads precede the write: a deferred transaction cannot upgrade after a concurrent
+        // commit (SQLITE_BUSY_SNAPSHOT, no busy wait), so take the write lock up front.
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(internal)?;
         let exists: i64 = tx
             .query_row(
                 "SELECT count(*) FROM connections WHERE id = ?1 AND revoked_at IS NULL",
@@ -1144,7 +1148,11 @@ impl Store {
             return Err(StoreError::Forbidden);
         }
         let mut connection = self.db.connect().map_err(internal)?;
-        let tx = connection.transaction().map_err(internal)?;
+        // Reads precede the write: a deferred transaction cannot upgrade after a concurrent
+        // commit (SQLITE_BUSY_SNAPSHOT, no busy wait), so take the write lock up front.
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(internal)?;
         let secret: Option<String> = tx
             .query_row(
                 "SELECT secret_ref_id FROM connections WHERE id = ?1 AND revoked_at IS NULL",
