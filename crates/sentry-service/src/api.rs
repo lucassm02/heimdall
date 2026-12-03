@@ -42,6 +42,7 @@ use sentry_connectors::sftp::SftpEndpoint;
 use sentry_connectors::soap::SoapEndpoint;
 use sentry_connectors::sql_server::SqlServerEndpoint;
 use sentry_connectors::sqlite::SqliteEndpoint;
+use sentry_connectors::sqs::SqsEndpoint;
 use sentry_domain::{ErrorCode, ErrorResponse, IdentityKind, Role, CONTRACT_VERSION};
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
@@ -556,6 +557,17 @@ async fn create_connection(
                 body.test_target,
             )
         }
+        "sqs" => {
+            let endpoint: SqsEndpoint =
+                serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
+            store.create_sqs_connection(
+                &actor,
+                body.name,
+                endpoint,
+                body.password,
+                body.test_target,
+            )
+        }
         "sqlite" => {
             let endpoint: SqliteEndpoint =
                 serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
@@ -790,6 +802,21 @@ async fn test_connection(
             .lock()
             .await
             .test_sftp(endpoint, private_key)
+            .await
+            .map_err(|_| ApiError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: ErrorCode::Unavailable,
+            })?;
+        return Ok(Json(TestResponse { ok }));
+    }
+    if kind == "sqs" {
+        let (endpoint, secret) =
+            run(state.store.clone(), move |store| store.sqs_material(&id)).await?;
+        let ok = state
+            .worker
+            .lock()
+            .await
+            .test_sqs(endpoint, secret)
             .await
             .map_err(|_| ApiError {
                 status: StatusCode::SERVICE_UNAVAILABLE,

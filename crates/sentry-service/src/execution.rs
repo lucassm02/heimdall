@@ -20,6 +20,7 @@ use sentry_connectors::sql_server::{SqlServerEndpoint, SqlServerTemplate};
 use sentry_connectors::sqlite::{
     validate_path as validate_sqlite_path, SqliteEndpoint, SqliteTemplate,
 };
+use sentry_connectors::sqs::{SqsEndpoint, SqsTemplate};
 use sentry_domain::inspector::{ResultPolicy, MAX_BATCH_BYTES, MAX_RESULT_BYTES};
 use sentry_domain::transform::{Transform, TRANSFORM_VERSION};
 use sentry_domain::{ReadOutcome, Role};
@@ -105,6 +106,10 @@ pub enum JobTarget {
     Sftp {
         endpoint: SftpEndpoint,
         template: SftpTemplate,
+    },
+    Sqs {
+        endpoint: SqsEndpoint,
+        template: SqsTemplate,
     },
     Sqlite {
         endpoint: SqliteEndpoint,
@@ -295,6 +300,10 @@ impl Store {
                 endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
                 template,
             },
+            OperationTemplate::Sqs(template) => JobTarget::Sqs {
+                endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
+                template,
+            },
             OperationTemplate::Sqlite(template) => JobTarget::Sqlite {
                 endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
                 template,
@@ -337,6 +346,7 @@ impl Store {
             JobTarget::Grpc { endpoint, .. } => endpoint.valid(),
             JobTarget::S3 { endpoint, .. } => endpoint.valid(),
             JobTarget::Sftp { endpoint, .. } => endpoint.valid(),
+            JobTarget::Sqs { endpoint, .. } => endpoint.valid(),
             JobTarget::Sqlite {
                 endpoint,
                 allowed_root,
@@ -607,6 +617,7 @@ impl Store {
                 (template.field_names(), BTreeMap::new(), 1)
             }
             OperationTemplate::Sftp(template) => (template.field_names(), BTreeMap::new(), 1),
+            OperationTemplate::Sqs(template) => (template.field_names(), BTreeMap::new(), 1),
             OperationTemplate::Sqlite(template) => (
                 template.column_names(),
                 BTreeMap::new(),
@@ -859,6 +870,7 @@ impl Store {
                     ("complete", false, "objects", 1)
                 }
                 OperationTemplate::Sftp(_) => ("complete", false, "files", 1),
+                OperationTemplate::Sqs(_) => ("complete", false, "messages", 1),
                 OperationTemplate::Sqlite(template) => (
                     if safe_rows < template.limit as i64 {
                         "complete"

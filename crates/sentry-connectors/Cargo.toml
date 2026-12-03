@@ -22,6 +22,7 @@ oracledb = "=26.0.0-beta.6"
 scylla = "=1.9.0"
 aws-sdk-dynamodb = "=1.141.0"
 aws-sdk-s3 = "=1.152.0"
+aws-sdk-sqs = "=1.100.0"
 ssh2 = { version = "=0.9.7", features = ["vendored-openssl"] }
 roxmltree = "=0.21.1"
 tonic = "=0.14.9"

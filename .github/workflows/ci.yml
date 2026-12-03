@@ -83,7 +83,7 @@ jobs:
           SENTRY_TEST_MONGO_CONTAINER: ${{ job.services.mongo.id }}
       - name: Seed key-value conformance fixtures
         run: bash scripts/key_value_fixture.sh
-      - run: 'cargo test -p sentry-connectors -- --ignored --skip mysql:: --skip oracle:: --skip cassandra:: --skip dynamodb:: --skip elasticsearch::tests::real_elasticsearch --skip elasticsearch::tests::real_opensearch --skip graphql:: --skip soap:: --skip grpc:: --skip s3:: --skip sftp::'
+      - run: 'cargo test -p sentry-connectors -- --ignored --skip mysql:: --skip oracle:: --skip cassandra:: --skip dynamodb:: --skip elasticsearch::tests::real_elasticsearch --skip elasticsearch::tests::real_opensearch --skip graphql:: --skip soap:: --skip grpc:: --skip s3:: --skip sftp:: --skip sqs::'
       - run: cargo build --workspace
       - name: Smoke test service and persistence
         run: bash scripts/smoke.sh
@@ -650,5 +650,51 @@ jobs:
           done
           bash -c 'echo > /dev/tcp/127.0.0.1/19022'
           cargo test -p sentry-connectors sftp::tests::real_sftp_pins_host_inspects_and_rejects_escapes -- --ignored
+          cargo build --workspace
+          bash scripts/smoke.sh
+
+  sqs:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: sentry_test
+          POSTGRES_PASSWORD: sentry_test
+          POSTGRES_DB: sentry_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sentry_test -d sentry_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+      elasticmq:
+        image: softwaremill/elasticmq-native:1.6.16
+        ports:
+          - 19324:9324
+    env:
+      SENTRY_TEST_PG_URL: postgres://sentry_test:sentry_test@127.0.0.1:5432/sentry_test
+      SENTRY_TEST_SQS_PORT: 19324
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci && npm run build && npm run lint
+        working-directory: console
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - name: SQS conformance and API smoke
+        run: |
+          for i in {1..50}; do
+            if curl -fsS -X POST -d 'Action=CreateQueue&QueueName=sentry-fixture' http://127.0.0.1:19324/ >/dev/null; then break; fi
+            sleep 0.2
+          done
+          curl -fsS -X POST -d 'Action=CreateQueue&QueueName=sentry-fixture' http://127.0.0.1:19324/ >/dev/null
+          cargo test -p sentry-connectors sqs::tests::real_sqs_publishes_consumes_and_acknowledges_separately -- --ignored
           cargo build --workspace
           bash scripts/smoke.sh
