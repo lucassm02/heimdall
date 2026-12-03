@@ -4,6 +4,7 @@ use sentry_connectors::cassandra::CassandraTemplate;
 use sentry_connectors::dynamodb::DynamoTemplate;
 use sentry_connectors::elasticsearch::ElasticsearchTemplate;
 use sentry_connectors::graphql::GraphQlTemplate;
+use sentry_connectors::grpc::GrpcTemplate;
 use sentry_connectors::http::{HttpEffect, HttpTemplate};
 use sentry_connectors::key_value::{KeyValueTemplate, Protocol};
 use sentry_connectors::mongo::MongoTemplate;
@@ -479,6 +480,34 @@ pub fn analyze_soap(template: &SoapTemplate) -> RiskReport {
         reasons: vec!["declared_soap_action_and_bounded_response"],
         limitations: vec![
             "soap_action_side_effects_cannot_be_verified",
+            "remote_service_must_enforce_the_requested_limit",
+        ],
+    }
+}
+
+pub fn analyze_grpc(template: &GrpcTemplate) -> RiskReport {
+    if !template.valid() {
+        return RiskReport {
+            version: 1,
+            capacity: "unknown",
+            scope: "unknown",
+            effect: "unknown",
+            level: "unclassified",
+            classified: false,
+            reasons: vec!["unsupported_grpc_template"],
+            limitations: vec!["unclassified_operations_require_explicit_policy_review"],
+        };
+    }
+    RiskReport {
+        version: 1,
+        capacity: "read",
+        scope: "versioned_rpc",
+        effect: "remote_call",
+        level: "medium",
+        classified: true,
+        reasons: vec!["versioned_unary_protobuf_read"],
+        limitations: vec![
+            "rpc_method_side_effects_cannot_be_verified",
             "remote_service_must_enforce_the_requested_limit",
         ],
     }

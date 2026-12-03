@@ -31,6 +31,7 @@ use sentry_connectors::cassandra::CassandraEndpoint;
 use sentry_connectors::dynamodb::DynamoEndpoint;
 use sentry_connectors::elasticsearch::ElasticsearchEndpoint;
 use sentry_connectors::graphql::GraphQlEndpoint;
+use sentry_connectors::grpc::GrpcEndpoint;
 use sentry_connectors::http::HttpEndpoint;
 use sentry_connectors::key_value::KeyValueEndpoint;
 use sentry_connectors::mongo::MongoEndpoint;
@@ -512,6 +513,17 @@ async fn create_connection(
             let endpoint: SoapEndpoint =
                 serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
             store.create_soap_connection(
+                &actor,
+                body.name,
+                endpoint,
+                body.password,
+                body.test_target,
+            )
+        }
+        "grpc" => {
+            let endpoint: GrpcEndpoint =
+                serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
+            store.create_grpc_connection(
                 &actor,
                 body.name,
                 endpoint,

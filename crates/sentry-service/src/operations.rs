@@ -7,6 +7,7 @@ use sentry_connectors::cassandra::CassandraTemplate;
 use sentry_connectors::dynamodb::DynamoTemplate;
 use sentry_connectors::elasticsearch::ElasticsearchTemplate;
 use sentry_connectors::graphql::GraphQlTemplate;
+use sentry_connectors::grpc::GrpcTemplate;
 use sentry_connectors::http::HttpTemplate;
 use sentry_connectors::key_value::{KeyValueTemplate, Protocol};
 use sentry_connectors::mongo::MongoTemplate;
@@ -79,6 +80,7 @@ pub enum OperationTemplate {
     OpenSearch(ElasticsearchTemplate),
     GraphQl(GraphQlTemplate),
     Soap(SoapTemplate),
+    Grpc(GrpcTemplate),
 }
 
 impl OperationTemplate {
@@ -201,6 +203,14 @@ impl OperationTemplate {
                 }
                 Ok(Self::Soap(template))
             }
+            "grpc" => {
+                let template: GrpcTemplate =
+                    serde_json::from_value(value.clone()).map_err(|_| StoreError::Invalid)?;
+                if !template.valid() {
+                    return Err(StoreError::Invalid);
+                }
+                Ok(Self::Grpc(template))
+            }
             _ => Err(StoreError::Unavailable),
         }
     }
@@ -222,6 +232,7 @@ impl OperationTemplate {
             Self::OpenSearch(value) => value.accepts(parameters),
             Self::GraphQl(value) => value.accepts(parameters),
             Self::Soap(value) => value.accepts(parameters),
+            Self::Grpc(value) => value.accepts(parameters),
         }
     }
 
@@ -243,6 +254,7 @@ impl OperationTemplate {
             Self::OpenSearch(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
             Self::GraphQl(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
             Self::Soap(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
+            Self::Grpc(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
         }
     }
 }

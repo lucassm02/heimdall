@@ -1,0 +1,20 @@
+syntax = "proto3";
+package sentry.orders.v1;
+
+service OrderService {
+  rpc ListOrders (ListRequest) returns (ListReply);
+}
+
+message ListRequest {
+  int32 customer_id = 1;
+  uint32 limit = 2;
+}
+
+message Order {
+  string status = 1;
+  bool paid = 2;
+}
+
+message ListReply {
+  repeated Order orders = 1;
+}
