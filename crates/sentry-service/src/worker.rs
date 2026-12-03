@@ -21,6 +21,7 @@ use sentry_connectors::cassandra::CassandraEndpoint;
 use sentry_connectors::dynamodb::DynamoEndpoint;
 use sentry_connectors::graphql::GraphQlEndpoint;
 use sentry_connectors::http::HttpEndpoint;
+use sentry_connectors::kafka::KafkaEndpoint;
 use sentry_connectors::mysql::MySqlEndpoint;
 use sentry_connectors::oracle::OracleEndpoint;
 use sentry_connectors::rabbitmq::RabbitEndpoint;
@@ -38,7 +39,14 @@ pub struct WorkerProcess {
 
 /// One isolated worker process owns one PostgreSQL connection at a time.
 pub async fn run_read(binary: &Path, store: Arc<Store>, job: ReservedJob) -> io::Result<()> {
-    let mut worker = WorkerProcess::start(binary).await?;
+    // librdkafka reserves thread stacks and buffers in virtual address space even
+    // when its resident set is small. Keep the larger ceiling specific to Kafka.
+    let address_space_mib = if matches!(&job.target, JobTarget::Kafka { .. }) {
+        1024
+    } else {
+        512
+    };
+    let mut worker = WorkerProcess::start_with_address_space(binary, address_space_mib).await?;
     let mut stdout = worker
         ._stdout
         .take()
@@ -213,6 +221,17 @@ pub async fn run_read(binary: &Path, store: Arc<Store>, job: ReservedJob) -> io:
             result_policy: job.result_policy.clone(),
             deadline_epoch: job.deadline_epoch,
         },
+        JobTarget::Kafka { endpoint, template } => WorkerCommand::ExecuteKafka {
+            contract_version: CONTRACT_VERSION,
+            correlation_id: job.correlation_id,
+            attempt_id: job.attempt_id,
+            endpoint: serde_json::to_value(endpoint).map_err(io::Error::other)?,
+            template: serde_json::to_value(template).map_err(io::Error::other)?,
+            parameters: job.parameters.clone(),
+            idempotency_key: job.idempotency_key.clone(),
+            result_policy: job.result_policy.clone(),
+            deadline_epoch: job.deadline_epoch,
+        },
         JobTarget::Sqlite {
             endpoint,
             template,
@@ -367,6 +386,10 @@ pub async fn run_read(binary: &Path, store: Arc<Store>, job: ReservedJob) -> io:
 
 impl WorkerProcess {
     pub async fn start(binary: &Path) -> io::Result<Self> {
+        Self::start_with_address_space(binary, 512).await
+    }
+
+    async fn start_with_address_space(binary: &Path, address_space_mib: u64) -> io::Result<Self> {
         let mut command = Command::new(binary);
         command
             .kill_on_drop(true)
@@ -375,14 +398,14 @@ impl WorkerProcess {
             .stderr(std::process::Stdio::inherit());
         #[cfg(unix)]
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
                 let cpu = libc::rlimit {
                     rlim_cur: 30,
                     rlim_max: 31,
                 };
                 let memory = libc::rlimit {
-                    rlim_cur: 512 * 1024 * 1024,
-                    rlim_max: 512 * 1024 * 1024,
+                    rlim_cur: address_space_mib * 1024 * 1024,
+                    rlim_max: address_space_mib * 1024 * 1024,
                 };
                 if libc::setrlimit(libc::RLIMIT_CPU, &cpu) != 0
                     || libc::setrlimit(libc::RLIMIT_AS, &memory) != 0
@@ -822,6 +845,37 @@ impl WorkerProcess {
                 ok,
             }) if contract_version == CONTRACT_VERSION && received == correlation_id => Ok(ok),
             _ => Err(io::Error::other("RabbitMQ test response invalid")),
+        }
+    }
+
+    pub async fn test_kafka(&mut self, endpoint: KafkaEndpoint) -> io::Result<bool> {
+        let correlation_id = Uuid::new_v4();
+        let command = WorkerCommand::TestKafka {
+            contract_version: CONTRACT_VERSION,
+            correlation_id,
+            endpoint: serde_json::to_value(endpoint).map_err(io::Error::other)?,
+        };
+        let wire = serde_json::to_vec(&command).map_err(io::Error::other)?;
+        self._stdin.write_all(&wire).await?;
+        self._stdin.write_all(b"\n").await?;
+        self._stdin.flush().await?;
+        let line = timeout(
+            Duration::from_secs(15),
+            read_limited_line(
+                self._stdout
+                    .as_mut()
+                    .ok_or_else(|| io::Error::other("worker stdout unavailable"))?,
+            ),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Kafka test timed out"))??;
+        match serde_json::from_str::<WorkerEvent>(&line) {
+            Ok(WorkerEvent::ConnectionTested {
+                contract_version,
+                correlation_id: received,
+                ok,
+            }) if contract_version == CONTRACT_VERSION && received == correlation_id => Ok(ok),
+            _ => Err(io::Error::other("Kafka test response invalid")),
         }
     }
 

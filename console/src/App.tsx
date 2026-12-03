@@ -30,12 +30,20 @@ const cancellationDescription = (kind?: string) => kind === 'postgres' || kind =
 const destination = (endpoint: Connection['endpoint']) => 'database' in endpoint
   ? `${endpoint.host}:${endpoint.port}/${endpoint.database}`
   : 'path' in endpoint ? endpoint.path : 'scheme' in endpoint ? `${endpoint.scheme}://${endpoint.host}:${endpoint.port}${endpoint.base_path}` : `${endpoint.host}:${endpoint.port}`
-const templateSummary = (template: Template) => 'table' in template
-  ? `${template.table} · ${template.columns.map(column => typeof column === 'string' ? column : column.name).join(', ')}`
-  : 'collection' in template ? `${template.collection} · ${template.columns.map(column => column.name).join(', ')}`
-    : 'command' in template ? `${template.command.toUpperCase()} ${template.key_prefix}* · até ${template.max_keys} chaves`
-      : 'index' in template ? `${template.index} · ${template.fields.map(field => field.name).join(', ')}`
-      : `${template.method.toUpperCase()} ${template.path} · ${template.effect}`
+const templateSummary = (template: Template) => {
+  const value = template as unknown as Record<string, unknown>
+  const columns = Array.isArray(value.columns) ? value.columns.map(column => typeof column === 'string' ? column : String(column?.name ?? '')).join(', ') : ''
+  if (typeof value.table === 'string') return `${value.table} · ${columns}`
+  if (typeof value.collection === 'string') return `${value.collection} · ${columns}`
+  if (typeof value.command === 'string') return `${value.command.toUpperCase()} ${value.key_prefix ?? ''}* · até ${value.max_keys ?? '?'} chaves`
+  if (typeof value.index === 'string') return `${value.index} · ${Array.isArray(value.fields) ? value.fields.map(field => String(field?.name ?? '')).join(', ') : ''}`
+  if (typeof value.action === 'string') {
+    const target = value.queue ?? value.queue_name ?? value.topic ?? value.bucket ?? value.path ?? ''
+    return `${value.action.replaceAll('_', ' ')} · ${target}`
+  }
+  if (typeof value.method === 'string') return `${value.method.toUpperCase()} ${value.path ?? ''} · ${value.effect ?? ''}`
+  return JSON.stringify(value).slice(0, 120)
+}
 const date = (value: string | number) => new Date(typeof value === 'number' ? value * 1000 : `${value.replace(' ', 'T')}Z`).toLocaleString('pt-BR')
 const terminal = new Set(['completed', 'failed', 'denied', 'cancelled_confirmed', 'outcome_unknown'])
 

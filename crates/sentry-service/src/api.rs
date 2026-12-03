@@ -33,6 +33,7 @@ use sentry_connectors::elasticsearch::ElasticsearchEndpoint;
 use sentry_connectors::graphql::GraphQlEndpoint;
 use sentry_connectors::grpc::GrpcEndpoint;
 use sentry_connectors::http::HttpEndpoint;
+use sentry_connectors::kafka::KafkaEndpoint;
 use sentry_connectors::key_value::KeyValueEndpoint;
 use sentry_connectors::mongo::MongoEndpoint;
 use sentry_connectors::mysql::MySqlEndpoint;
@@ -580,6 +581,17 @@ async fn create_connection(
                 body.test_target,
             )
         }
+        "kafka" => {
+            let endpoint: KafkaEndpoint =
+                serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
+            store.create_kafka_connection(
+                &actor,
+                body.name,
+                endpoint,
+                body.password,
+                body.test_target,
+            )
+        }
         "sqlite" => {
             let endpoint: SqliteEndpoint =
                 serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
@@ -846,6 +858,20 @@ async fn test_connection(
             .lock()
             .await
             .test_rabbitmq(endpoint, password)
+            .await
+            .map_err(|_| ApiError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: ErrorCode::Unavailable,
+            })?;
+        return Ok(Json(TestResponse { ok }));
+    }
+    if kind == "kafka" {
+        let endpoint = run(state.store.clone(), move |store| store.kafka_material(&id)).await?;
+        let ok = state
+            .worker
+            .lock()
+            .await
+            .test_kafka(endpoint)
             .await
             .map_err(|_| ApiError {
                 status: StatusCode::SERVICE_UNAVAILABLE,

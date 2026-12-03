@@ -6,6 +6,7 @@ use sentry_connectors::{
     graphql::{self, GraphQlEndpoint, GraphQlJob, GraphQlTemplate},
     grpc::{self, GrpcEndpoint, GrpcJob, GrpcTemplate},
     http::{self, HttpEndpoint, HttpFailure, HttpJob, HttpTemplate},
+    kafka::{self, KafkaEndpoint, KafkaJob, KafkaTemplate},
     key_value::{self, KeyValueEndpoint, KeyValueJob, KeyValueTemplate, Protocol},
     mongo::{self, MongoEndpoint, MongoJob, MongoTemplate},
     mysql::{self, MySqlEndpoint, MySqlJob, MySqlTemplate},
@@ -169,6 +170,14 @@ async fn main() -> io::Result<()> {
                 let ok = if contract_version == CONTRACT_VERSION {
                     if let Ok(endpoint) = serde_json::from_value::<RabbitEndpoint>(endpoint) {
                         rabbitmq::test_connection(endpoint, password).await
+                    } else { false }
+                } else { false };
+                Some(WorkerEvent::ConnectionTested { contract_version: CONTRACT_VERSION, correlation_id, ok })
+            }
+            Ok(WorkerCommand::TestKafka { contract_version, correlation_id, endpoint }) => {
+                let ok = if contract_version == CONTRACT_VERSION {
+                    if let Ok(endpoint) = serde_json::from_value::<KafkaEndpoint>(endpoint) {
+                        kafka::test_connection(endpoint).await
                     } else { false }
                 } else { false };
                 Some(WorkerEvent::ConnectionTested { contract_version: CONTRACT_VERSION, correlation_id, ok })
@@ -564,6 +573,36 @@ async fn main() -> io::Result<()> {
                                 }
                             });
                             let result = rabbitmq::execute(job, cancel_rx, batch_tx).await;
+                            let _ = forward.await;
+                            match result { Ok(count) => (ReadOutcome::Completed, count as u64), Err(value) => (value, 0) }
+                        } else { (ReadOutcome::Failed, 0) };
+                        let _ = finish_tx.send(WorkerEvent::ReadFinished { contract_version: CONTRACT_VERSION, correlation_id, attempt_id, outcome, row_count }).await;
+                    });
+                    None
+                }
+            }
+            Ok(WorkerCommand::ExecuteKafka { contract_version, correlation_id, attempt_id, endpoint, template, parameters, idempotency_key, result_policy, deadline_epoch }) => {
+                if contract_version != CONTRACT_VERSION || active.is_some() {
+                    Some(WorkerEvent::Rejected { contract_version: CONTRACT_VERSION, correlation_id, code: ErrorCode::InvalidRequest })
+                } else {
+                    let (cancel_tx, cancel_rx) = watch::channel(false);
+                    active = Some((attempt_id, cancel_tx));
+                    let tx = events_tx.clone();
+                    let finish_tx = events_tx.clone();
+                    tokio::spawn(async move {
+                        let _ = tx.send(WorkerEvent::ReadStarted { contract_version: CONTRACT_VERSION, correlation_id, attempt_id }).await;
+                        let parsed = serde_json::from_value::<KafkaEndpoint>(endpoint).ok().zip(serde_json::from_value::<KafkaTemplate>(template).ok());
+                        let (outcome, row_count) = if let Some((endpoint, template)) = parsed {
+                            let job = KafkaJob { endpoint, template, parameters, idempotency_key, result_policy, deadline_epoch };
+                            let (batch_tx, mut batch_rx) = mpsc::channel::<Vec<serde_json::Value>>(1);
+                            let forward = tokio::spawn(async move {
+                                let mut sequence = 0u32;
+                                while let Some(rows) = batch_rx.recv().await {
+                                    sequence += 1;
+                                    if tx.send(WorkerEvent::ReadBatch { contract_version: CONTRACT_VERSION, correlation_id, attempt_id, sequence, rows }).await.is_err() { break; }
+                                }
+                            });
+                            let result = kafka::execute(job, cancel_rx, batch_tx).await;
                             let _ = forward.await;
                             match result { Ok(count) => (ReadOutcome::Completed, count as u64), Err(value) => (value, 0) }
                         } else { (ReadOutcome::Failed, 0) };

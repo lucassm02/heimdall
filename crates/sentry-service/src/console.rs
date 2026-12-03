@@ -253,6 +253,14 @@ fn review_template(
             },
             risk::analyze_rabbitmq(&template),
         )),
+        OperationTemplate::Kafka(template) => Ok((
+            if template.action == sentry_connectors::kafka::KafkaAction::Publish {
+                vec!["body".into()]
+            } else {
+                vec![]
+            },
+            risk::analyze_kafka(&template),
+        )),
     }
 }
 

@@ -9,6 +9,7 @@ use sentry_connectors::elasticsearch::ElasticsearchEndpoint;
 use sentry_connectors::graphql::GraphQlEndpoint;
 use sentry_connectors::grpc::GrpcEndpoint;
 use sentry_connectors::http::HttpEndpoint;
+use sentry_connectors::kafka::KafkaEndpoint;
 use sentry_connectors::key_value::KeyValueEndpoint;
 use sentry_connectors::mongo::MongoEndpoint;
 use sentry_connectors::mysql::MySqlEndpoint;
@@ -662,6 +663,27 @@ impl Store {
         )
     }
 
+    pub fn create_kafka_connection(
+        &self,
+        owner: &Principal,
+        name: String,
+        endpoint: KafkaEndpoint,
+        password: String,
+        test_target: bool,
+    ) -> Result<ConnectionRecord, StoreError> {
+        if !endpoint.valid() || !password.is_empty() {
+            return Err(StoreError::Invalid);
+        }
+        self.create_secret_connection(
+            owner,
+            name,
+            "kafka",
+            serde_json::to_value(endpoint).map_err(internal)?,
+            "kafka-local-unauthenticated".into(),
+            test_target,
+        )
+    }
+
     pub fn create_sqlite_connection(
         &self,
         owner: &Principal,
@@ -927,6 +949,13 @@ impl Store {
                 }
                 serde_json::to_value(parsed).map_err(internal)?
             }
+            "kafka" => {
+                let parsed: KafkaEndpoint = serde_json::from_str(&endpoint).map_err(internal)?;
+                if !parsed.valid() {
+                    return Err(StoreError::Unavailable);
+                }
+                serde_json::to_value(parsed).map_err(internal)?
+            }
             "sqlite" => {
                 let parsed: SqliteEndpoint = serde_json::from_str(&endpoint).map_err(internal)?;
                 let root = std::env::var("SENTRY_SQLITE_ALLOWED_ROOT")
@@ -979,6 +1008,7 @@ impl Store {
                 "sftp" => "sftp",
                 "sqs" => "sqs",
                 "rabbitmq" => "rabbitmq",
+                "kafka" => "kafka",
                 "sqlite" => "sqlite",
                 "mongo" => "mongo",
                 "redis" => "redis",
@@ -1392,6 +1422,17 @@ impl Store {
         let password =
             String::from_utf8(cleartext.to_vec()).map_err(|_| StoreError::Unavailable)?;
         Ok((endpoint, Zeroizing::new(password)))
+    }
+
+    pub fn kafka_material(&self, id: &str) -> Result<KafkaEndpoint, StoreError> {
+        let connection = self.db.connect().map_err(internal)?;
+        let endpoint_json: Option<String> = connection.query_row("SELECT c.endpoint FROM connections c JOIN secret_refs s ON s.id=c.secret_ref_id WHERE c.id=?1 AND c.kind='kafka' AND c.revoked_at IS NULL AND s.revoked_at IS NULL", [id], |row| row.get(0)).optional().map_err(internal)?;
+        let endpoint: KafkaEndpoint =
+            serde_json::from_str(&endpoint_json.ok_or(StoreError::NotFound)?).map_err(internal)?;
+        if !endpoint.valid() {
+            return Err(StoreError::Unavailable);
+        }
+        Ok(endpoint)
     }
 
     pub fn graphql_material(

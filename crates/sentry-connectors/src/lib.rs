@@ -5,6 +5,7 @@ pub mod elasticsearch;
 pub mod graphql;
 pub mod grpc;
 pub mod http;
+pub mod kafka;
 pub mod key_value;
 pub mod mongo;
 pub mod mysql;
