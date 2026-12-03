@@ -433,6 +433,67 @@ fn execute_blocking(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn expired_sqlite_cutoff_releases_no_batch_and_missing_file_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let private = root.path().join("private");
+        let external = root.path().join("external");
+        fs::create_dir_all(&private).unwrap();
+        fs::create_dir_all(&external).unwrap();
+        let protected = private.join("sentry.db");
+        Connection::open(&protected).unwrap();
+        let file = external.join("orders.db");
+        let db = Connection::open(&file).unwrap();
+        db.execute_batch("CREATE TABLE orders(id INTEGER); INSERT INTO orders VALUES (1)")
+            .unwrap();
+        drop(db);
+        let template = SqliteTemplate {
+            table: "orders".into(),
+            columns: vec![SqliteField {
+                name: "id".into(),
+                kind: "integer".into(),
+            }],
+            parameters: vec![],
+            limit: 10,
+            timeout_ms: 100,
+        };
+        let job = SqliteJob {
+            endpoint: SqliteEndpoint {
+                path: file.to_string_lossy().into(),
+            },
+            allowed_root: external.clone(),
+            protected_db: protected.clone(),
+            template,
+            parameters: serde_json::json!({}),
+            result_policy: ResultPolicy::default(),
+            deadline_epoch: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64
+                + 5,
+        };
+        let (sender, mut receiver) = mpsc::channel(1);
+        assert_eq!(
+            execute_blocking(
+                job,
+                file,
+                Instant::now() - Duration::from_millis(1),
+                Arc::new(AtomicBool::new(false)),
+                sender
+            ),
+            Err(ReadOutcome::Failed)
+        );
+        assert!(receiver.try_recv().is_err());
+        assert!(validate_path(
+            &SqliteEndpoint {
+                path: external.join("missing.db").to_string_lossy().into()
+            },
+            &external,
+            &protected
+        )
+        .is_err());
+    }
+
     #[tokio::test]
     async fn external_read_inspects_types_and_fails_on_large_or_unexpected_values() {
         let root = tempfile::tempdir().unwrap();

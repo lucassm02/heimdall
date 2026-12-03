@@ -3,6 +3,7 @@ use crate::{
     store::{Principal, Store, StoreError},
 };
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use sentry_connectors::elasticsearch::ElasticsearchTemplate;
 use sentry_connectors::http::HttpTemplate;
 use sentry_connectors::key_value::{KeyValueTemplate, Protocol};
 use sentry_connectors::mongo::MongoTemplate;
@@ -64,6 +65,7 @@ pub enum OperationTemplate {
     Mongo(MongoTemplate),
     Redis(KeyValueTemplate),
     Memcached(KeyValueTemplate),
+    Elasticsearch(ElasticsearchTemplate),
 }
 
 impl OperationTemplate {
@@ -126,6 +128,14 @@ impl OperationTemplate {
                     Self::Memcached(template)
                 })
             }
+            "elasticsearch" => {
+                let template: ElasticsearchTemplate =
+                    serde_json::from_value(value.clone()).map_err(|_| StoreError::Invalid)?;
+                if !template.valid() {
+                    return Err(StoreError::Invalid);
+                }
+                Ok(Self::Elasticsearch(template))
+            }
             _ => Err(StoreError::Unavailable),
         }
     }
@@ -139,6 +149,7 @@ impl OperationTemplate {
             Self::Mongo(value) => value.accepts(parameters),
             Self::Redis(value) => value.keys(parameters, Protocol::Redis).is_some(),
             Self::Memcached(value) => value.keys(parameters, Protocol::Memcached).is_some(),
+            Self::Elasticsearch(value) => value.accepts(parameters),
         }
     }
 
@@ -152,6 +163,7 @@ impl OperationTemplate {
             Self::Redis(value) | Self::Memcached(value) => {
                 (value.timeout_ms.div_ceil(1000) + 5) as i64
             }
+            Self::Elasticsearch(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
         }
     }
 }

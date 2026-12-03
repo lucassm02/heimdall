@@ -1,4 +1,5 @@
 //! Connector contract and verified destination implementations.
+pub mod elasticsearch;
 pub mod http;
 pub mod key_value;
 pub mod mongo;

@@ -292,8 +292,8 @@ pub async fn execute(
             .source(job.endpoint.database.clone())
             .build(),
     );
-    options.server_selection_timeout = Some(Duration::from_secs(2));
-    options.connect_timeout = Some(Duration::from_secs(2));
+    options.server_selection_timeout = Some(max_time.min(Duration::from_secs(2)));
+    options.connect_timeout = Some(max_time.min(Duration::from_secs(2)));
     options.app_name = Some("sentry-worker".into());
     let client = Client::with_options(options).map_err(|_| ReadOutcome::Failed)?;
     let collection = client
@@ -436,6 +436,50 @@ mod tests {
         assert!(
             inspect_document(doc! { "paid": "x".repeat(100_000) }, &template, &policy).is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn unresponsive_mongo_endpoint_respects_the_template_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        });
+        let job = MongoJob {
+            endpoint: MongoEndpoint {
+                host: "127.0.0.1".into(),
+                port,
+                database: "sentry_test".into(),
+                username: "reader".into(),
+            },
+            password: Zeroizing::new("test".into()),
+            template: MongoTemplate {
+                collection: "orders".into(),
+                columns: vec![MongoField {
+                    name: "status".into(),
+                    kind: "text".into(),
+                }],
+                parameters: vec![],
+                limit: 1,
+                timeout_ms: 100,
+                count_by: None,
+            },
+            parameters: serde_json::json!({}),
+            result_policy: ResultPolicy::default(),
+            deadline_epoch: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64
+                + 5,
+        };
+        let (_cancel_tx, cancel) = watch::channel(false);
+        let (sender, mut receiver) = mpsc::channel(1);
+        let start = Instant::now();
+        assert_eq!(execute(job, cancel, sender).await, Err(ReadOutcome::Failed));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(receiver.recv().await.is_none());
+        server.abort();
     }
 
     #[tokio::test]

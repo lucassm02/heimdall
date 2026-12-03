@@ -3,6 +3,7 @@ use crate::{
     store::{PgEndpoint, Principal, Store, StoreError},
 };
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use sentry_connectors::elasticsearch::{ElasticsearchEndpoint, ElasticsearchTemplate};
 use sentry_connectors::http::{HttpEffect, HttpEndpoint, HttpTemplate};
 use sentry_connectors::key_value::{KeyValueEndpoint, KeyValueTemplate, Protocol};
 use sentry_connectors::mongo::{MongoEndpoint, MongoTemplate};
@@ -74,6 +75,10 @@ pub enum JobTarget {
         protocol: Protocol,
         endpoint: KeyValueEndpoint,
         template: KeyValueTemplate,
+    },
+    Elasticsearch {
+        endpoint: ElasticsearchEndpoint,
+        template: ElasticsearchTemplate,
     },
 }
 
@@ -217,6 +222,10 @@ impl Store {
                     template,
                 }
             }
+            OperationTemplate::Elasticsearch(template) => JobTarget::Elasticsearch {
+                endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
+                template,
+            },
         };
         let allowed_target = match &target {
             JobTarget::Postgres { endpoint, .. } => endpoint.is_loopback(),
@@ -230,6 +239,7 @@ impl Store {
             } => validate_sqlite_path(endpoint, allowed_root, protected_db).is_ok(),
             JobTarget::Mongo { endpoint, .. } => endpoint.valid(),
             JobTarget::KeyValue { endpoint, .. } => endpoint.valid(),
+            JobTarget::Elasticsearch { endpoint, .. } => endpoint.valid(),
         };
         if !allowed_target {
             tx.execute(
@@ -419,6 +429,11 @@ impl Store {
                 BTreeMap::new(),
                 template.max_keys as usize,
             ),
+            OperationTemplate::Elasticsearch(template) => (
+                template.field_names(),
+                BTreeMap::new(),
+                template.row_limit(),
+            ),
         };
         let policy: crate::policy::PolicySet =
             serde_json::from_str(&policy_json).map_err(internal)?;
@@ -581,6 +596,18 @@ impl Store {
                 OperationTemplate::Redis(_) | OperationTemplate::Memcached(_) => {
                     ("complete", false, "key_values", 1)
                 }
+                OperationTemplate::Elasticsearch(template) => (
+                    if template.terms.is_some() {
+                        "terms_buckets"
+                    } else if safe_rows < template.size as i64 {
+                        "complete"
+                    } else {
+                        "limited"
+                    },
+                    template.terms.is_some() || safe_rows >= template.size as i64,
+                    "rows",
+                    1,
+                ),
             };
             tx.execute("INSERT INTO result_metadata(id,connection_id,request_id,summary_json) VALUES (?1,?2,?1,?3)",params![id,connection_id,serde_json::json!({"row_count":safe_rows,"byte_count":safe_bytes,"batch_count":last_batch,"complete":true,"transform_version":transform_version,"transform":transform,"coverage":coverage,"partial":partial,"units":"rows"}).to_string()]).map_err(internal)?;
         } else if last_batch > 0 {

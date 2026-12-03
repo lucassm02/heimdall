@@ -21,6 +21,7 @@ cleanup() {
   rm -rf "$smoke_dir"
 }
 trap cleanup EXIT
+trap 'status=$?; echo "smoke failed at line $LINENO (status $status)" >&2' ERR
 
 export SENTRY_DATA_DIR="$smoke_dir/data"
 export SENTRY_SQLITE_ALLOWED_ROOT="$smoke_dir/external"
@@ -528,6 +529,10 @@ sqlite_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$sqlite_request")
 wait_http_state "$sqlite_request_id" completed
 sqlite_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$sqlite_request_id/page?limit=10&max_bytes=4096")
 [[ "$sqlite_page" == *'"status":"open"'* && "$sqlite_page" == *'"status":"paid"'* && "$sqlite_page" == *'"paid":true'* ]]
+curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$sqlite_connection_id/revoke >/dev/null
+sqlite_revoked_body=${sqlite_body/sqlite-get/sqlite-revoked}
+sqlite_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$sqlite_revoked_body" http://127.0.0.1:18080/v1/requests)
+[[ "$sqlite_revoked_status" == 403 || "$sqlite_revoked_status" == 404 ]]
 if [[ -n "${SENTRY_TEST_MONGO_PORT:-}" ]]; then
   mongo_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"kind\":\"mongo\",\"name\":\"Controlled MongoDB\",\"endpoint\":{\"host\":\"127.0.0.1\",\"port\":$SENTRY_TEST_MONGO_PORT,\"database\":\"sentry_test\",\"username\":\"sentry_reader\"},\"password\":\"SentryMongoReader2026\"}" http://127.0.0.1:18080/v1/connections)
   mongo_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$mongo_connection")
@@ -556,6 +561,10 @@ if [[ -n "${SENTRY_TEST_MONGO_PORT:-}" ]]; then
   wait_http_state "$mongo_aggregate_request_id" completed
   mongo_aggregate_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$mongo_aggregate_request_id/page?limit=10&max_bytes=4096")
   [[ "$mongo_aggregate_page" == *'"total":1'* && "$mongo_aggregate_page" == *'"partial":true'* && "$mongo_aggregate_page" == *'"kind":"bounded_scan"'* ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$mongo_connection_id/revoke >/dev/null
+  mongo_revoked_body=${mongo_aggregate_body/mongo-aggregate/mongo-revoked}
+  mongo_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$mongo_revoked_body" http://127.0.0.1:18080/v1/requests)
+  [[ "$mongo_revoked_status" == 403 || "$mongo_revoked_status" == 404 ]]
 fi
 if [[ -n "${SENTRY_TEST_REDIS_PORT:-}" && -n "${SENTRY_TEST_MEMCACHED_PORT:-}" ]]; then
   for kv_kind in redis memcached; do
@@ -584,7 +593,43 @@ if [[ -n "${SENTRY_TEST_REDIS_PORT:-}" && -n "${SENTRY_TEST_MEMCACHED_PORT:-}" ]
     wait_http_state "$kv_request_id" completed
     kv_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$kv_request_id/page?limit=10&max_bytes=4096")
     [[ "$kv_page" == *'"key":"orders:7"'* && "$kv_page" == *'"value":"open"'* && "$kv_page" == *'"key":"orders:8"'* && "$kv_page" == *'"value":"paid"'* ]]
+    curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$kv_connection_id/revoke >/dev/null
+    kv_revoked_body=${kv_body/$kv_kind-get/$kv_kind-revoked}
+    kv_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$kv_revoked_body" http://127.0.0.1:18080/v1/requests)
+    [[ "$kv_revoked_status" == 403 || "$kv_revoked_status" == 404 ]]
   done
+fi
+if [[ -n "${SENTRY_TEST_ELASTICSEARCH_PORT:-}" ]]; then
+  elastic_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"kind\":\"elasticsearch\",\"name\":\"Controlled Elasticsearch\",\"endpoint\":{\"host\":\"127.0.0.1\",\"port\":$SENTRY_TEST_ELASTICSEARCH_PORT}}" http://127.0.0.1:18080/v1/connections)
+  elastic_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$elastic_connection")
+  [[ -n "$elastic_connection_id" && "$elastic_connection" == *'"kind":"elasticsearch"'* ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$elastic_connection_id/grants >/dev/null
+  elastic_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Elasticsearch orders","template":{"index":"orders-test","fields":[{"name":"status","kind":"text"},{"name":"paid","kind":"boolean"}],"parameters":[{"name":"customer_id","field":"customer_id","kind":"integer"}],"from":0,"size":10,"timeout_ms":3000}}' http://127.0.0.1:18080/v1/connections/$elastic_connection_id/operations)
+  elastic_operation_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$elastic_operation")
+  [[ -n "$elastic_operation_id" ]]
+  elastic_bad_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Wildcard index","template":{"index":"orders-*","fields":[{"name":"status","kind":"text"}],"parameters":[],"from":0,"size":10,"timeout_ms":3000}}' http://127.0.0.1:18080/v1/connections/$elastic_connection_id/operations)
+  [[ "$elastic_bad_status" == 400 ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$elastic_operation_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$elastic_connection_id/policy >/dev/null
+  elastic_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$elastic_connection_id\",\"operation_id\":\"$elastic_operation_id\",\"revision\":1,\"parameters\":{\"customer_id\":7},\"purpose\":\"search smoke\",\"idempotency_key\":\"elastic-search\",\"deadline_epoch\":$(( $(date +%s) + 7 ))}"
+  elastic_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$elastic_body" http://127.0.0.1:18080/v1/requests)
+  elastic_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$elastic_request")
+  wait_http_state "$elastic_request_id" completed
+  elastic_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$elastic_request_id/page?limit=10&max_bytes=4096")
+  [[ "$elastic_page" == *'"status":"open"'* && "$elastic_page" == *'"status":"paid"'* && "$elastic_page" == *'"paid":true'* ]]
+  elastic_terms=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Elasticsearch terms","template":{"index":"orders-test","fields":[{"name":"status","kind":"text"},{"name":"count","kind":"integer"}],"parameters":[{"name":"customer_id","field":"customer_id","kind":"integer"}],"from":0,"size":10,"timeout_ms":3000,"terms":{"field":"status","key_field":"status","count_field":"count","size":2,"shard_size":2}}}' http://127.0.0.1:18080/v1/connections/$elastic_connection_id/operations)
+  elastic_terms_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$elastic_terms")
+  [[ -n "$elastic_terms_id" ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$elastic_terms_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$elastic_connection_id/policy >/dev/null
+  elastic_terms_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$elastic_connection_id\",\"operation_id\":\"$elastic_terms_id\",\"revision\":1,\"parameters\":{\"customer_id\":7},\"purpose\":\"search terms smoke\",\"idempotency_key\":\"elastic-terms\",\"deadline_epoch\":$(( $(date +%s) + 7 ))}"
+  elastic_terms_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$elastic_terms_body" http://127.0.0.1:18080/v1/requests)
+  elastic_terms_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$elastic_terms_request")
+  wait_http_state "$elastic_terms_request_id" completed
+  elastic_terms_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$elastic_terms_request_id/page?limit=10&max_bytes=4096")
+  [[ "$elastic_terms_page" == *'"count":1'* && "$elastic_terms_page" == *'"partial":true'* && "$elastic_terms_page" == *'"kind":"terms_buckets"'* ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$elastic_connection_id/revoke >/dev/null
+  elastic_revoked_body=${elastic_terms_body/elastic-terms/elastic-revoked}
+  elastic_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$elastic_revoked_body" http://127.0.0.1:18080/v1/requests)
+  [[ "$elastic_revoked_status" == 403 || "$elastic_revoked_status" == 404 ]]
 fi
 if [[ -n "${SENTRY_TEST_MSSQL_PORT:-}" ]]; then
   sql_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"kind\":\"sql_server\",\"name\":\"Controlled SQL Server\",\"endpoint\":{\"host\":\"127.0.0.1\",\"port\":$SENTRY_TEST_MSSQL_PORT,\"database\":\"sentry_test\",\"username\":\"sentry_reader\"},\"password\":\"SentryReader!2026\"}" http://127.0.0.1:18080/v1/connections)

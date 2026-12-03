@@ -26,6 +26,7 @@ use axum::{
     Json, Router,
 };
 use futures_util::stream;
+use sentry_connectors::elasticsearch::ElasticsearchEndpoint;
 use sentry_connectors::http::HttpEndpoint;
 use sentry_connectors::key_value::KeyValueEndpoint;
 use sentry_connectors::mongo::MongoEndpoint;
@@ -379,6 +380,17 @@ async fn create_connection(
                 } else {
                     "memcached"
                 },
+                endpoint,
+                body.password,
+                body.test_target,
+            )
+        }
+        "elasticsearch" => {
+            let endpoint: ElasticsearchEndpoint =
+                serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
+            store.create_elasticsearch_connection(
+                &actor,
+                body.name,
                 endpoint,
                 body.password,
                 body.test_target,

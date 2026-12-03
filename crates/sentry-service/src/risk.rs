@@ -1,5 +1,6 @@
 //! Deterministic advisory analysis. Authorization remains in the policy engine.
 use crate::operations::ReadTemplate;
+use sentry_connectors::elasticsearch::ElasticsearchTemplate;
 use sentry_connectors::http::{HttpEffect, HttpTemplate};
 use sentry_connectors::key_value::{KeyValueTemplate, Protocol};
 use sentry_connectors::mongo::MongoTemplate;
@@ -226,6 +227,47 @@ pub fn analyze_key_value(template: &KeyValueTemplate, protocol: Protocol) -> Ris
         limitations: vec![
             "local_cancel_does_not_confirm_remote_interruption",
             "key_lookup_cost_and_value_sensitivity_are_not_predicted",
+        ],
+    }
+}
+
+pub fn analyze_elasticsearch(template: &ElasticsearchTemplate) -> RiskReport {
+    if !template.valid() {
+        return RiskReport {
+            version: 1,
+            capacity: "unknown",
+            scope: "unknown",
+            effect: "unknown",
+            level: "unclassified",
+            classified: false,
+            reasons: vec!["unsupported_elasticsearch_template"],
+            limitations: vec!["unclassified_operations_require_explicit_policy_review"],
+        };
+    }
+    let aggregate = template.terms.is_some();
+    let filtered = !template.parameters.is_empty();
+    RiskReport {
+        version: 1,
+        capacity: "read",
+        scope: if filtered { "filtered_index" } else { "index" },
+        effect: "remote_search",
+        level: if aggregate || !filtered || template.from > 500 {
+            "high"
+        } else {
+            "medium"
+        },
+        classified: true,
+        reasons: if aggregate {
+            vec!["terms_aggregation"]
+        } else if filtered {
+            vec!["bounded_index_page"]
+        } else {
+            vec!["unfiltered_index_search"]
+        },
+        limitations: vec![
+            "query_cost_depends_on_index_and_shards",
+            "terms_buckets_may_be_partial",
+            "from_size_pagination_has_no_snapshot_consistency",
         ],
     }
 }

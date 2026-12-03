@@ -169,6 +169,14 @@ fn review_template(
             vec!["keys".into()],
             risk::analyze_key_value(&template, sentry_connectors::key_value::Protocol::Memcached),
         )),
+        OperationTemplate::Elasticsearch(template) => Ok((
+            template
+                .parameters
+                .iter()
+                .map(|item| item.name.clone())
+                .collect(),
+            risk::analyze_elasticsearch(&template),
+        )),
     }
 }
 

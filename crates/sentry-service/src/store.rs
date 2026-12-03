@@ -3,6 +3,7 @@ use crate::{
     vault::{Vault, KEY_VERSION},
 };
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use sentry_connectors::elasticsearch::ElasticsearchEndpoint;
 use sentry_connectors::http::HttpEndpoint;
 use sentry_connectors::key_value::KeyValueEndpoint;
 use sentry_connectors::mongo::MongoEndpoint;
@@ -455,6 +456,32 @@ impl Store {
         )
     }
 
+    pub fn create_elasticsearch_connection(
+        &self,
+        owner: &Principal,
+        name: String,
+        endpoint: ElasticsearchEndpoint,
+        password: String,
+        test_target: bool,
+    ) -> Result<ConnectionRecord, StoreError> {
+        if !endpoint.valid() || (endpoint.username.is_some() && password.is_empty()) {
+            return Err(StoreError::Invalid);
+        }
+        let secret = if endpoint.username.is_some() {
+            password
+        } else {
+            "elasticsearch-local".into()
+        };
+        self.create_secret_connection(
+            owner,
+            name,
+            "elasticsearch",
+            serde_json::to_value(endpoint).map_err(internal)?,
+            secret,
+            test_target,
+        )
+    }
+
     fn create_secret_connection(
         &self,
         owner: &Principal,
@@ -563,6 +590,14 @@ impl Store {
                 }
                 serde_json::to_value(parsed).map_err(internal)?
             }
+            "elasticsearch" => {
+                let parsed: ElasticsearchEndpoint =
+                    serde_json::from_str(&endpoint).map_err(internal)?;
+                if !parsed.valid() {
+                    return Err(StoreError::Unavailable);
+                }
+                serde_json::to_value(parsed).map_err(internal)?
+            }
             _ => return Err(StoreError::Unavailable),
         };
         Ok(ConnectionRecord {
@@ -576,6 +611,7 @@ impl Store {
                 "mongo" => "mongo",
                 "redis" => "redis",
                 "memcached" => "memcached",
+                "elasticsearch" => "elasticsearch",
                 _ => unreachable!(),
             },
             endpoint,

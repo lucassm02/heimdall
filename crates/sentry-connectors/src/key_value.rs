@@ -390,42 +390,44 @@ mod tests {
 
     #[tokio::test]
     async fn slow_endpoint_times_out_without_delivering_a_row() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            let (_socket, _) = listener.accept().await.unwrap();
-            tokio::time::sleep(Duration::from_millis(300)).await;
-        });
-        let job = KeyValueJob {
-            protocol: Protocol::Redis,
-            endpoint: KeyValueEndpoint {
-                host: "127.0.0.1".into(),
-                port,
-            },
-            password: Zeroizing::new("test".into()),
-            template: KeyValueTemplate {
-                command: "get".into(),
-                key_prefix: "orders:".into(),
-                max_keys: 1,
-                max_value_bytes: 100,
-                timeout_ms: 100,
-            },
-            parameters: serde_json::json!({"keys":["7"]}),
-            result_policy: ResultPolicy::default(),
-            deadline_epoch: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs() as i64
-                + 5,
-        };
-        let (_cancel_tx, cancel) = watch::channel(false);
-        let (batches, mut receiver) = mpsc::channel(1);
-        assert_eq!(
-            execute(job, cancel, batches).await,
-            Err(ReadOutcome::Failed)
-        );
-        assert!(receiver.recv().await.is_none());
-        server.await.unwrap();
+        for protocol in [Protocol::Redis, Protocol::Memcached] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (_socket, _) = listener.accept().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            });
+            let job = KeyValueJob {
+                protocol,
+                endpoint: KeyValueEndpoint {
+                    host: "127.0.0.1".into(),
+                    port,
+                },
+                password: Zeroizing::new("test".into()),
+                template: KeyValueTemplate {
+                    command: "get".into(),
+                    key_prefix: "orders:".into(),
+                    max_keys: 1,
+                    max_value_bytes: 100,
+                    timeout_ms: 100,
+                },
+                parameters: serde_json::json!({"keys":["7"]}),
+                result_policy: ResultPolicy::default(),
+                deadline_epoch: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    + 5,
+            };
+            let (_cancel_tx, cancel) = watch::channel(false);
+            let (batches, mut receiver) = mpsc::channel(1);
+            assert_eq!(
+                execute(job, cancel, batches).await,
+                Err(ReadOutcome::Failed)
+            );
+            assert!(receiver.recv().await.is_none());
+            server.abort();
+        }
     }
 
     #[tokio::test]
