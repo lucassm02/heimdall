@@ -1,4 +1,5 @@
 use crate::{
+    mcp,
     operations::{OperationRecord, PolicyRecord, ReadTemplate, RequestRecord, SubmitInput},
     policy::PolicySet,
     store::{
@@ -32,6 +33,7 @@ use uuid::Uuid;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route("/mcp", post(mcp::handle))
         .route("/v1/identities", post(create_identity))
         .route("/v1/identities/{id}/tokens", post(issue_token))
         .route("/v1/identities/{id}/revoke", post(revoke_identity))

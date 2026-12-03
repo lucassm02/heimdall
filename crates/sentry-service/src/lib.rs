@@ -2,6 +2,7 @@ pub mod api;
 pub mod config;
 pub mod db;
 pub mod execution;
+pub mod mcp;
 pub mod operations;
 pub mod paging;
 pub mod policy;

@@ -1,0 +1,102 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Sentry agent API",
+    "version": "1.0.0",
+    "description": "Version 1 paths. Error envelope contract_version is 2; result pages have version 1. All endpoints use Bearer authentication."
+  },
+  "servers": [{"url": "http://127.0.0.1:8080"}],
+  "security": [{"bearerAuth": []}],
+  "paths": {
+    "/v1/requests": {
+      "post": {
+        "operationId": "submitRequest",
+        "description": "Submit an intent and return its durable ID immediately. A request needing approval remains awaiting_approval. Reusing an idempotency key with the same payload returns the same request; a changed payload returns 409.",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SubmitInput"}}}},
+        "responses": {"201": {"description": "Recorded request", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Request"}}}}, "400": {"$ref": "#/components/responses/Error"}, "403": {"$ref": "#/components/responses/Error"}, "409": {"$ref": "#/components/responses/Error"}, "503": {"$ref": "#/components/responses/Error"}}
+      }
+    },
+    "/v1/requests/{id}": {
+      "get": {
+        "operationId": "getRequest",
+        "parameters": [{"$ref": "#/components/parameters/RequestId"}],
+        "responses": {"200": {"description": "Current state", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Request"}}}}, "404": {"$ref": "#/components/responses/Error"}}
+      }
+    },
+    "/v1/requests/{id}/events": {
+      "get": {
+        "operationId": "getRequestEvents",
+        "parameters": [{"$ref": "#/components/parameters/RequestId"}],
+        "responses": {"200": {"description": "Durable progress history", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/ProgressEvent"}}}}}, "404": {"$ref": "#/components/responses/Error"}}
+      }
+    },
+    "/v1/requests/{id}/stream": {
+      "get": {
+        "operationId": "streamRequestEvents",
+        "description": "SSE progress events carry durable sequence IDs. A reconnecting client can recover the complete history via /events.",
+        "parameters": [{"$ref": "#/components/parameters/RequestId"}],
+        "responses": {"200": {"description": "SSE progress", "content": {"text/event-stream": {"schema": {"type": "string"}}}}}
+      }
+    },
+    "/v1/requests/{id}/cancel": {
+      "post": {
+        "operationId": "cancelRequest",
+        "description": "202 records a cancellation request; poll state for cancelled_confirmed or a concurrent terminal outcome.",
+        "parameters": [{"$ref": "#/components/parameters/RequestId"}],
+        "responses": {"202": {"description": "Cancellation requested"}, "403": {"$ref": "#/components/responses/Error"}, "404": {"$ref": "#/components/responses/Error"}, "409": {"$ref": "#/components/responses/Error"}}
+      }
+    },
+    "/v1/results/{id}/page": {
+      "get": {
+        "operationId": "getResultPage",
+        "description": "Completed inspected result only. Cursors expire after 600 seconds and are bound to actor, connection, revision and policy. Responses have Cache-Control: no-store.",
+        "parameters": [
+          {"$ref": "#/components/parameters/RequestId"},
+          {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}},
+          {"name": "cursor", "in": "query", "schema": {"type": "string"}},
+          {"name": "tokenizer", "in": "query", "schema": {"type": "string", "enum": ["cl100k_base", "unknown"]}},
+          {"name": "max_tokens", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 4000}},
+          {"name": "max_bytes", "in": "query", "schema": {"type": "integer", "minimum": 512, "maximum": 65536, "default": 16384}}
+        ],
+        "responses": {"200": {"description": "One bounded page", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ResultPage"}}}}, "400": {"$ref": "#/components/responses/Error"}, "404": {"$ref": "#/components/responses/Error"}, "413": {"$ref": "#/components/responses/Error"}}
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {"bearerAuth": {"type": "http", "scheme": "bearer"}},
+    "parameters": {"RequestId": {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}},
+    "responses": {"Error": {"description": "Generic error without source data", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}},
+    "schemas": {
+      "SubmitInput": {
+        "type": "object",
+        "required": ["session_id", "connection_id", "operation_id", "revision", "parameters", "purpose", "idempotency_key", "deadline_epoch"],
+        "properties": {
+          "session_id": {"type": "string", "format": "uuid"}, "connection_id": {"type": "string", "format": "uuid"}, "operation_id": {"type": "string", "format": "uuid"}, "revision": {"type": "integer", "minimum": 1}, "parameters": {"type": "object"}, "purpose": {"type": "string"}, "idempotency_key": {"type": "string"}, "deadline_epoch": {"type": "integer", "description": "Unix seconds"}
+        }
+      },
+      "Request": {
+        "type": "object", "required": ["id", "correlation_id", "connection_id", "state", "decision", "reason", "policy_version"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"}, "correlation_id": {"type": "string", "format": "uuid"}, "connection_id": {"type": "string", "format": "uuid"}, "state": {"type": "string", "description": "Includes awaiting_approval, queued, executing, completed, denied, failed, cancelled_confirmed and outcome_unknown."}, "decision": {"type": "string"}, "reason": {"type": "string"}, "policy_version": {"type": "integer"}
+        }
+      },
+      "ProgressEvent": {
+        "type": "object", "required": ["sequence", "id", "kind", "occurred_at", "outcome"],
+        "properties": {"sequence": {"type": "integer"}, "id": {"type": "string", "format": "uuid"}, "kind": {"type": "string"}, "occurred_at": {"type": "string"}, "outcome": {"type": ["string", "null"]}}
+      },
+      "ResultPage": {
+        "type": "object", "required": ["version", "request_id", "transform_version", "transform", "schema", "rows", "coverage", "next_cursor", "budget"],
+        "properties": {
+          "version": {"const": 1}, "request_id": {"type": "string", "format": "uuid"}, "transform_version": {"const": 1}, "transform": {"enum": ["rows", "count", "group_count"]}, "schema": {"type": "array", "items": {"type": "object", "required": ["name", "value_kind"], "properties": {"name": {"type": "string"}, "value_kind": {"type": "string"}}}}, "rows": {"type": "array", "maxItems": 100, "items": {"type": "object"}},
+          "coverage": {"type": "object", "required": ["kind", "partial", "truncated", "units", "emitted_rows", "stored_rows"], "properties": {"kind": {"type": "string"}, "partial": {"type": "boolean"}, "truncated": {"type": "boolean"}, "units": {"const": "rows"}, "emitted_rows": {"type": "integer"}, "stored_rows": {"type": "integer"}}},
+          "next_cursor": {"type": ["string", "null"]},
+          "budget": {"type": "object", "required": ["tokenizer", "tokens", "estimated", "bytes", "max_tokens", "max_bytes"], "properties": {"tokenizer": {"enum": ["cl100k_base", "unknown"]}, "tokens": {"type": "integer"}, "estimated": {"type": "boolean"}, "bytes": {"type": "integer"}, "max_tokens": {"type": ["integer", "null"]}, "max_bytes": {"type": "integer"}}}
+        }
+      },
+      "Error": {
+        "type": "object", "required": ["contract_version", "code", "message", "correlation_id"],
+        "properties": {"contract_version": {"const": 2}, "code": {"enum": ["invalid_request", "unauthorized", "forbidden", "conflict", "unavailable", "internal"]}, "message": {"type": "string"}, "correlation_id": {"type": "string", "format": "uuid"}}
+      }
+    }
+  }
+}

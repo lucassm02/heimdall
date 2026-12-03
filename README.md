@@ -2,6 +2,8 @@
 
 AI Execution Gateway. The implementation follows the [development plan](docs/PLANO.md) and its numbered specs.
 
+Agent-facing contracts: [REST OpenAPI v1](docs/contracts/rest-v1.openapi.json), [MCP 2025-11-25](docs/contracts/mcp-2025-11-25.md), and the [Python reference client](sdk/python/sentry_client.py).
+
 ## Current increment
 
 Specs 00–05 establish a headless Rust service, isolated PostgreSQL workers, versioned SQLite storage, authenticated identities, connection grants, an encrypted secret vault, versioned operation and result policies, durable job reservations, inspected read streams, bounded result pages, authorized database aggregation, and cancellation. An agent can submit a typed read request; the service records a deterministic decision and queues authorized work atomically with its audit event. Two dispatcher slots claim work through short SQLite transactions and execute only authorized reads with a PostgreSQL read-only transaction.
