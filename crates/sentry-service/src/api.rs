@@ -8,7 +8,10 @@ use crate::{
 };
 use axum::{
     body::{Body, Bytes},
-    extract::{rejection::JsonRejection, Path, State},
+    extract::{
+        rejection::{JsonRejection, QueryRejection},
+        Path, Query, State,
+    },
     http::{
         header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE},
         HeaderMap, StatusCode,
@@ -46,6 +49,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/results/{id}", get(get_result_metadata))
         .route("/v1/results/{id}/rows", get(get_result_rows))
         .route("/v1/results/{id}/stream", get(stream_result_rows))
+        .route("/v1/results/{id}/page", get(get_result_page))
         .route("/v1/connections/{id}/operations", post(create_operation))
         .route("/v1/operations/{id}/revisions", post(revise_operation))
         .route("/v1/connections/{id}/policy", post(set_policy))
@@ -499,6 +503,21 @@ async fn stream_result_rows(
         ],
         Body::from_stream(output),
     ))
+}
+
+async fn get_result_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    query: Result<Query<crate::paging::PageQuery>, QueryRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    let Query(query) = query.map_err(|_| ApiError::invalid())?;
+    let actor = principal(&state, &headers).await?;
+    let page = run(state.store, move |store| {
+        store.result_page(&actor, &id, query)
+    })
+    .await?;
+    Ok(([(CACHE_CONTROL, "no-store")], Json(page)))
 }
 
 async fn get_request_events(

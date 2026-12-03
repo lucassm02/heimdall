@@ -4,6 +4,7 @@ use crate::{
 };
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use sentry_domain::inspector::{ResultPolicy, MAX_BATCH_BYTES, MAX_RESULT_BYTES};
+use sentry_domain::transform::{Transform, TRANSFORM_VERSION};
 use sentry_domain::{ReadOutcome, Role};
 use serde::Serialize;
 use serde_json::Value;
@@ -374,7 +375,35 @@ impl Store {
             0
         };
         if outcome == ReadOutcome::Completed {
-            tx.execute("INSERT INTO result_metadata(id,connection_id,request_id,summary_json) VALUES (?1,?2,?1,?3)",params![id,connection_id,serde_json::json!({"row_count":safe_rows,"byte_count":safe_bytes,"batch_count":last_batch,"complete":true}).to_string()]).map_err(internal)?;
+            let definition: String = tx.query_row("SELECT rev.definition_json FROM requests r JOIN operation_revisions rev ON rev.operation_id=r.operation_id AND rev.revision=r.revision WHERE r.id=?1",[id],|r|r.get(0)).map_err(internal)?;
+            let template: ReadTemplate = serde_json::from_str(&definition).map_err(internal)?;
+            let (coverage, partial) = match &template.transform {
+                Transform::Rows if safe_rows < template.limit as i64 => ("complete", false),
+                Transform::Rows => ("limited", true),
+                Transform::Count { .. } => {
+                    let first: Option<Vec<u8>> = tx.query_row("SELECT encrypted_rows FROM result_batches WHERE result_id=?1 AND attempt_id=?2 AND sequence=1",params![id,attempt.to_string()],|r|r.get(0)).optional().map_err(internal)?;
+                    let visible = if let Some(blob) = first {
+                        let clear = self
+                            .vault
+                            .decrypt(&format!("{id}:{attempt}:1"), &blob)
+                            .map_err(|_| StoreError::Unavailable)?;
+                        let data: Vec<Value> = serde_json::from_slice(&clear).map_err(internal)?;
+                        data.first()
+                            .and_then(|row| row.get("count"))
+                            .and_then(Value::as_i64)
+                            .is_some()
+                    } else {
+                        false
+                    };
+                    if visible {
+                        ("complete", false)
+                    } else {
+                        ("small_group_suppressed", true)
+                    }
+                }
+                Transform::GroupCount { .. } => ("thresholded_groups", true),
+            };
+            tx.execute("INSERT INTO result_metadata(id,connection_id,request_id,summary_json) VALUES (?1,?2,?1,?3)",params![id,connection_id,serde_json::json!({"row_count":safe_rows,"byte_count":safe_bytes,"batch_count":last_batch,"complete":true,"transform_version":TRANSFORM_VERSION,"transform":template.transform.kind(),"coverage":coverage,"partial":partial,"units":"rows"}).to_string()]).map_err(internal)?;
         } else if last_batch > 0 {
             audit(
                 &tx,
@@ -590,7 +619,7 @@ impl Store {
                 )
                 .optional()
                 .map_err(internal)?;
-            if let Some(count) = legacy {
+            if let Some(count) = legacy.filter(|count| *count > 0) {
                 info.batch_count = 1;
                 info.row_count = count;
             }
@@ -774,6 +803,8 @@ mod tests {
                     aliases: Default::default(),
                     parameters: vec![],
                     limit: 10,
+                    transform_version: TRANSFORM_VERSION,
+                    transform: Default::default(),
                 },
             )
             .unwrap();

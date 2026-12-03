@@ -3,7 +3,10 @@ use crate::{
     store::{Principal, Store, StoreError},
 };
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
-use sentry_domain::{IdentityKind, Role};
+use sentry_domain::{
+    transform::{default_transform_version, Transform, TRANSFORM_VERSION},
+    IdentityKind, Role,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -39,11 +42,16 @@ pub struct ReadTemplate {
     pub aliases: BTreeMap<String, String>,
     pub parameters: Vec<ParameterSpec>,
     pub limit: u32,
+    #[serde(default = "default_transform_version")]
+    pub transform_version: u16,
+    #[serde(default)]
+    pub transform: Transform,
 }
 
 impl ReadTemplate {
     pub fn valid(&self) -> bool {
-        valid_identifier(&self.table)
+        self.transform_version == TRANSFORM_VERSION
+            && valid_identifier(&self.table)
             && !self.columns.is_empty()
             && self.columns.len() <= 20
             && self.columns.iter().all(|value| valid_identifier(value))
@@ -63,7 +71,22 @@ impl ReadTemplate {
                     .iter()
                     .all(|earlier| earlier != column)
             })
-            && (1..=10_000_000).contains(&self.limit)
+            && match &self.transform {
+                Transform::Rows => (1..=10_000_000).contains(&self.limit),
+                Transform::Count { min_count } => {
+                    self.columns == ["count"]
+                        && self.aliases.is_empty()
+                        && self.limit == 1
+                        && (2..=1000).contains(min_count)
+                }
+                Transform::GroupCount { by, min_group_size } => {
+                    self.columns == [by.as_str(), "count"]
+                        && self.aliases.is_empty()
+                        && (1..=1000).contains(&self.limit)
+                        && (2..=1000).contains(min_group_size)
+                        && valid_identifier(by)
+                }
+            }
             && self.parameters.len() <= 16
             && self.parameters.iter().all(|param| {
                 valid_identifier(&param.name)
@@ -797,6 +820,8 @@ mod tests {
                 max_length: None,
             }],
             limit: 100,
+            transform_version: TRANSFORM_VERSION,
+            transform: Transform::Rows,
         }
     }
     fn fixture() -> Fixture {
@@ -1049,6 +1074,9 @@ mod tests {
         assert!(value.accepts(&serde_json::json!({"customer_id":7})));
         assert!(!value.accepts(&serde_json::json!({"customer_id":"7"})));
         assert!(!value.accepts(&serde_json::json!({"customer_id":1001})));
+        value.transform_version = TRANSFORM_VERSION + 1;
+        assert!(!value.valid());
+        value.transform_version = TRANSFORM_VERSION;
         value.table = "orders; DROP TABLE orders".into();
         assert!(!value.valid());
     }

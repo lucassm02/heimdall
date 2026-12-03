@@ -3,6 +3,7 @@ pub mod config;
 pub mod db;
 pub mod execution;
 pub mod operations;
+pub mod paging;
 pub mod policy;
 pub mod store;
 pub mod vault;

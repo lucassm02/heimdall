@@ -238,6 +238,67 @@ if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   [[ "$max_service_rss" -lt 262144 && "$max_worker_rss" -lt 262144 ]]
   curl --fail --silent http://127.0.0.1:18080/health/ready | grep -q '"status":"ready"'
 
+  first_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$bulk_request_id/page?limit=50&tokenizer=cl100k_base&max_tokens=600")
+  page_cursor=$(sed -n 's/.*"next_cursor":"\([^"]*\)".*/\1/p' <<<"$first_page")
+  reported_tokens=$(sed -n 's/.*"tokens":\([0-9]*\).*/\1/p' <<<"$first_page")
+  reported_bytes=$(sed -n 's/.*"bytes":\([0-9]*\).*/\1/p' <<<"$first_page")
+  actual_tokens=$(printf '%s' "$first_page" | "$PWD/target/debug/sentry-token-count")
+  actual_bytes=$(printf '%s' "$first_page" | wc -c)
+  [[ -n "$page_cursor" && "$reported_tokens" == "$actual_tokens" && "$reported_bytes" == "$actual_bytes" && "$actual_tokens" -le 600 ]]
+  [[ "$first_page" == *'"partial":true'* && "$first_page" == *'"truncated":true'* ]]
+  second_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$bulk_request_id/page?cursor=$page_cursor&tokenizer=cl100k_base&max_tokens=600")
+  [[ "$second_page" == *'"rows":['* && "$second_page" != "$first_page" ]]
+  other_cursor_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $approver_token" "http://127.0.0.1:18080/v1/results/$bulk_request_id/page?cursor=$page_cursor")
+  [[ "$other_cursor_status" == 400 ]]
+  unknown_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$bulk_request_id/page?limit=50&max_bytes=1024")
+  [[ "$unknown_page" == *'"tokenizer":"unknown"'* && "$unknown_page" == *'"estimated":true'* ]]
+
+  listing_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Masked status listing","template":{"table":"sentry_status_totals","columns":["id","status","customer_id"],"parameters":[],"limit":1001}}' http://127.0.0.1:18080/v1/connections/$reader_id/operations)
+  listing_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$listing_operation")
+  group_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Status totals","template":{"table":"sentry_status_totals","columns":["status","count"],"parameters":[],"limit":10,"transform":{"kind":"group_count","by":"status","min_group_size":2}}}' http://127.0.0.1:18080/v1/connections/$reader_id/operations)
+  group_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$group_operation")
+  count_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Total count","template":{"table":"sentry_status_totals","columns":["count"],"parameters":[],"limit":1,"transform":{"kind":"count","min_count":2}}}' http://127.0.0.1:18080/v1/connections/$reader_id/operations)
+  count_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$count_operation")
+  rare_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Thresholded count","template":{"table":"sentry_status_totals","columns":["count"],"parameters":[{"name":"status","column":"status","kind":"text","max_length":16}],"limit":1,"transform":{"kind":"count","min_count":2}}}' http://127.0.0.1:18080/v1/connections/$reader_id/operations)
+  rare_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$rare_operation")
+  [[ -n "$listing_id" && -n "$group_id" && -n "$count_id" && -n "$rare_id" ]]
+  aggregate_policy="{\"rules\":[{\"operation_id\":\"$listing_id\",\"revision\":1,\"class\":\"preapproved\"},{\"operation_id\":\"$group_id\",\"revision\":1,\"class\":\"preapproved\"},{\"operation_id\":\"$count_id\",\"revision\":1,\"class\":\"preapproved\"},{\"operation_id\":\"$rare_id\",\"revision\":1,\"class\":\"preapproved\"}],\"result\":{\"fields\":[{\"path\":[\"id\"],\"action\":\"allow\"},{\"path\":[\"status\"],\"action\":\"allow\"},{\"path\":[\"customer_id\"],\"action\":\"mask\"},{\"path\":[\"count\"],\"action\":\"allow\"}]}}"
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "$aggregate_policy" http://127.0.0.1:18080/v1/connections/$reader_id/policy >/dev/null
+  reference_totals=$("$PWD/target/debug/sentry-pg-fixture" status_totals "$SENTRY_TEST_PG_URL")
+  [[ "$reference_totals" == *'closed=500'* && "$reference_totals" == *'open=500'* && "$reference_totals" == *'rare=1'* ]]
+  transform_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$reader_id\",\"operation_id\":\"$group_id\",\"revision\":1,\"parameters\":{},\"purpose\":\"status totals\",\"idempotency_key\":\"spec05-group\",\"deadline_epoch\":$deadline_epoch}"
+  group_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$transform_body" http://127.0.0.1:18080/v1/requests)
+  group_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$group_request")
+  wait_state "$group_request_id" completed
+  group_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$group_request_id/page?tokenizer=cl100k_base")
+  [[ $(grep -o '"count":500' <<<"$group_page" | wc -l) == 2 && "$group_page" == *'"status":"closed"'* && "$group_page" == *'"status":"open"'* && "$group_page" != *'"status":"rare"'* ]]
+  [[ "$group_page" == *'"kind":"thresholded_groups"'* && "$group_page" == *'"partial":true'* && "$group_page" != *customer_id* ]]
+  count_body=${transform_body/$group_id/$count_id}
+  count_body=${count_body/spec05-group/spec05-count}
+  count_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$count_body" http://127.0.0.1:18080/v1/requests)
+  count_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$count_request")
+  wait_state "$count_request_id" completed
+  count_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$count_request_id/page?tokenizer=cl100k_base")
+  [[ "$count_page" == *'"count":1001'* && "$count_page" == *'"partial":false'* ]]
+  rare_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$reader_id\",\"operation_id\":\"$rare_id\",\"revision\":1,\"parameters\":{\"status\":\"rare\"},\"purpose\":\"status totals\",\"idempotency_key\":\"spec05-rare\",\"deadline_epoch\":$deadline_epoch}"
+  rare_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$rare_body" http://127.0.0.1:18080/v1/requests)
+  rare_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$rare_request")
+  wait_state "$rare_request_id" completed
+  rare_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$rare_request_id/page?tokenizer=cl100k_base")
+  [[ "$rare_page" == *'"count":null'* && "$rare_page" == *'"partial":true'* ]]
+  listing_body=${transform_body/$group_id/$listing_id}
+  listing_body=${listing_body/spec05-group/spec05-listing}
+  listing_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$listing_body" http://127.0.0.1:18080/v1/requests)
+  listing_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$listing_request")
+  wait_state "$listing_request_id" completed
+  curl --fail --silent -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/results/$listing_request_id/stream >"$smoke_dir/listing.ndjson"
+  [[ $(grep -o '"customer_id":"\*\*\*"' "$smoke_dir/listing.ndjson" | wc -l) == 1001 ]]
+  listing_tokens=$("$PWD/target/debug/sentry-token-count" <"$smoke_dir/listing.ndjson")
+  aggregate_tokens=$(printf '%s' "$group_page" | "$PWD/target/debug/sentry-token-count")
+  reduction_pct=$(( 100 - aggregate_tokens * 100 / listing_tokens ))
+  echo "preprocessing benchmark: tokenizer=cl100k_base listing_tokens=$listing_tokens aggregate_tokens=$aggregate_tokens reduction_pct=$reduction_pct"
+  [[ "$reduction_pct" -ge 90 ]]
+
   slow_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Slow test read","template":{"table":"sentry_slow_orders","columns":["id","status"],"parameters":[],"limit":10}}' http://127.0.0.1:18080/v1/connections/$reader_id/operations)
   slow_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$slow_operation")
   curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$read_id\",\"revision\":1,\"class\":\"preapproved\"},{\"operation_id\":\"$slow_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$reader_id/policy >/dev/null

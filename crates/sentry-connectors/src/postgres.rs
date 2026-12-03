@@ -1,5 +1,6 @@
 use futures_util::StreamExt;
 use sentry_domain::inspector::{ResultPolicy, MAX_BATCH_BYTES, MAX_CELL_BYTES, MAX_RESULT_BYTES};
+use sentry_domain::transform::{default_transform_version, Transform, TRANSFORM_VERSION};
 use sentry_domain::ReadOutcome;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -22,6 +23,10 @@ struct Template {
     aliases: BTreeMap<String, String>,
     parameters: Vec<Filter>,
     limit: u32,
+    #[serde(default = "default_transform_version")]
+    transform_version: u16,
+    #[serde(default)]
+    transform: Transform,
 }
 #[derive(Deserialize)]
 struct Filter {
@@ -54,7 +59,8 @@ fn plan(
     t: &Template,
     input: &Value,
 ) -> Result<(String, Vec<Box<dyn ToSql + Sync + Send>>), ReadOutcome> {
-    if !identifier(&t.table)
+    if t.transform_version != TRANSFORM_VERSION
+        || !identifier(&t.table)
         || t.columns.is_empty()
         || t.columns.len() > 20
         || t.columns.iter().any(|c| !identifier(c))
@@ -71,7 +77,22 @@ fn plan(
             .iter()
             .enumerate()
             .any(|(i, c)| t.columns[..i].contains(c))
-        || !(1..=10_000_000).contains(&t.limit)
+        || !match &t.transform {
+            Transform::Rows => (1..=10_000_000).contains(&t.limit),
+            Transform::Count { min_count } => {
+                t.columns == ["count"]
+                    && t.aliases.is_empty()
+                    && t.limit == 1
+                    && (2..=1000).contains(min_count)
+            }
+            Transform::GroupCount { by, min_group_size } => {
+                t.columns == [by.as_str(), "count"]
+                    && t.aliases.is_empty()
+                    && (1..=1000).contains(&t.limit)
+                    && (2..=1000).contains(min_group_size)
+                    && identifier(by)
+            }
+        }
         || t.parameters.len() > 16
         || input
             .as_object()
@@ -79,9 +100,9 @@ fn plan(
     {
         return Err(ReadOutcome::Failed);
     }
-    let mut sql = format!(
-        "SELECT {} FROM \"{}\"",
-        t.columns
+    let projection = match &t.transform {
+        Transform::Rows => t
+            .columns
             .iter()
             .map(|c| match t.aliases.get(c) {
                 Some(alias) => format!("\"{c}\" AS \"{alias}\""),
@@ -89,8 +110,12 @@ fn plan(
             })
             .collect::<Vec<_>>()
             .join(","),
-        t.table
-    );
+        Transform::Count { min_count } => format!(
+            "CASE WHEN COUNT(*) >= {min_count} THEN COUNT(*)::bigint ELSE NULL END AS \"count\""
+        ),
+        Transform::GroupCount { by, .. } => format!("\"{by}\",COUNT(*)::bigint AS \"count\""),
+    };
+    let mut sql = format!("SELECT {projection} FROM \"{}\"", t.table);
     let mut values: Vec<Box<dyn ToSql + Sync + Send>> = Vec::new();
     for (i, filter) in t.parameters.iter().enumerate() {
         if !identifier(&filter.name) || !identifier(&filter.column) {
@@ -108,7 +133,13 @@ fn plan(
         sql.push_str(if i == 0 { " WHERE " } else { " AND " });
         sql.push_str(&format!("\"{}\" = ${}", filter.column, i + 1));
     }
-    sql.push_str(&format!(" LIMIT {}", t.limit));
+    match &t.transform {
+        Transform::Rows | Transform::Count { .. } => sql.push_str(&format!(" LIMIT {}", t.limit)),
+        Transform::GroupCount { by, min_group_size } => sql.push_str(&format!(
+            " GROUP BY \"{by}\" HAVING COUNT(*) >= {min_group_size} ORDER BY \"{by}\" LIMIT {}",
+            t.limit
+        )),
+    }
     Ok((sql, values))
 }
 
@@ -334,6 +365,8 @@ mod tests {
                 kind: "integer".into(),
             }],
             limit: 10,
+            transform_version: TRANSFORM_VERSION,
+            transform: Transform::Rows,
         };
         let (sql, values) = plan(&template, &serde_json::json!({"customer_id":7})).unwrap();
         assert_eq!(
@@ -343,5 +376,30 @@ mod tests {
         assert_eq!(values.len(), 1);
         template.table = "orders; DROP TABLE orders".into();
         assert!(plan(&template, &serde_json::json!({"customer_id":7})).is_err());
+    }
+
+    #[test]
+    fn aggregate_plans_are_bounded_and_thresholded() {
+        let mut template = Template {
+            table: "sentry_status_totals".into(),
+            columns: vec!["status".into(), "count".into()],
+            aliases: BTreeMap::new(),
+            parameters: vec![],
+            limit: 10,
+            transform_version: TRANSFORM_VERSION,
+            transform: Transform::GroupCount {
+                by: "status".into(),
+                min_group_size: 2,
+            },
+        };
+        let (sql, _) = plan(&template, &serde_json::json!({})).unwrap();
+        assert_eq!(sql,"SELECT \"status\",COUNT(*)::bigint AS \"count\" FROM \"sentry_status_totals\" GROUP BY \"status\" HAVING COUNT(*) >= 2 ORDER BY \"status\" LIMIT 10");
+        template.columns = vec!["count".into()];
+        template.limit = 1;
+        template.transform = Transform::Count { min_count: 2 };
+        let (sql, _) = plan(&template, &serde_json::json!({})).unwrap();
+        assert_eq!(sql,"SELECT CASE WHEN COUNT(*) >= 2 THEN COUNT(*)::bigint ELSE NULL END AS \"count\" FROM \"sentry_status_totals\" LIMIT 1");
+        template.transform = Transform::Count { min_count: 1 };
+        assert!(plan(&template, &serde_json::json!({})).is_err());
     }
 }

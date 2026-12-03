@@ -15,6 +15,7 @@ serde_json.workspace = true
 sentry-domain = { path = "../sentry-domain" }
 sha2 = "0.10"
 tokio.workspace = true
+tiktoken-rs = "0.12.1"
 uuid.workspace = true
 tower = { version = "0.5", features = ["limit"] }
 tracing = "0.1"

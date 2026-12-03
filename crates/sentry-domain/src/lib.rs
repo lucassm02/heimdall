@@ -6,6 +6,7 @@ use uuid::Uuid;
 pub const CONTRACT_VERSION: u16 = 2;
 
 pub mod inspector;
+pub mod transform;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

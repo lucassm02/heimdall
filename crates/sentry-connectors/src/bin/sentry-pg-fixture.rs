@@ -25,6 +25,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 INSERT INTO sentry_sensitive_rows VALUES (1,'visible','SENTINEL_TOP', '{\"safe\":\"allowed\",\"secret\":\"SENTINEL_NESTED\",\"unexpected\":\"SENTINEL_UNEXPECTED\"}', repeat('SENTINEL_LARGE', 6000)); \
                 CREATE TABLE IF NOT EXISTS sentry_bulk_rows(id bigint PRIMARY KEY, status text NOT NULL); \
                 TRUNCATE sentry_bulk_rows; \
+                CREATE TABLE IF NOT EXISTS sentry_status_totals(id bigint PRIMARY KEY, status text NOT NULL, customer_id bigint NOT NULL); \
+                TRUNCATE sentry_status_totals; \
+                INSERT INTO sentry_status_totals SELECT value,CASE WHEN value<=500 THEN 'open' ELSE 'closed' END,9000+value FROM generate_series(1,1000) AS value; \
+                INSERT INTO sentry_status_totals VALUES (1001,'rare',99999); \
                 CREATE OR REPLACE FUNCTION sentry_slow_id(value bigint) RETURNS bigint LANGUAGE plpgsql AS $$ \
                     BEGIN PERFORM pg_sleep(15); RETURN value; END $$; \
                 CREATE OR REPLACE VIEW sentry_slow_orders AS SELECT sentry_slow_id(id) AS id,status,customer_id FROM sentry_test_orders; \
@@ -32,7 +36,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     BEGIN RAISE EXCEPTION 'SENTINEL_ERROR'; END $$; \
                 CREATE OR REPLACE VIEW sentry_error_rows AS SELECT sentry_error_secret() AS secret; \
                 GRANT USAGE ON SCHEMA public TO sentry_reader; \
-                GRANT SELECT ON sentry_test_orders,sentry_slow_orders,sentry_sensitive_rows,sentry_bulk_rows,sentry_error_rows TO sentry_reader; \
+                GRANT SELECT ON sentry_test_orders,sentry_slow_orders,sentry_sensitive_rows,sentry_bulk_rows,sentry_error_rows,sentry_status_totals TO sentry_reader; \
                 GRANT EXECUTE ON FUNCTION sentry_slow_id(bigint),sentry_error_secret() TO sentry_reader;") .await?;
             let bulk_rows: i64 = std::env::var("SENTRY_TEST_BULK_ROWS")
                 .ok()
@@ -63,6 +67,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         "active" => {
             let row = client.query_one("SELECT count(*) FROM pg_stat_activity WHERE application_name='sentry_worker' AND state='active' AND query LIKE '%sentry_slow_orders%'",&[]).await?;
             println!("{}", row.get::<_, i64>(0));
+        }
+        "status_totals" => {
+            let rows = client.query("SELECT status,COUNT(*) FROM sentry_status_totals GROUP BY status ORDER BY status",&[]).await?;
+            for row in rows {
+                println!("{}={}", row.get::<_, String>(0), row.get::<_, i64>(1));
+            }
         }
         _ => return Err("unsupported action".into()),
     }
