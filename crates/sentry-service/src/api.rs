@@ -37,6 +37,7 @@ use sentry_connectors::key_value::KeyValueEndpoint;
 use sentry_connectors::mongo::MongoEndpoint;
 use sentry_connectors::mysql::MySqlEndpoint;
 use sentry_connectors::oracle::OracleEndpoint;
+use sentry_connectors::rabbitmq::RabbitEndpoint;
 use sentry_connectors::s3::S3Endpoint;
 use sentry_connectors::sftp::SftpEndpoint;
 use sentry_connectors::soap::SoapEndpoint;
@@ -568,6 +569,17 @@ async fn create_connection(
                 body.test_target,
             )
         }
+        "rabbitmq" => {
+            let endpoint: RabbitEndpoint =
+                serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
+            store.create_rabbitmq_connection(
+                &actor,
+                body.name,
+                endpoint,
+                body.password,
+                body.test_target,
+            )
+        }
         "sqlite" => {
             let endpoint: SqliteEndpoint =
                 serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
@@ -817,6 +829,23 @@ async fn test_connection(
             .lock()
             .await
             .test_sqs(endpoint, secret)
+            .await
+            .map_err(|_| ApiError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: ErrorCode::Unavailable,
+            })?;
+        return Ok(Json(TestResponse { ok }));
+    }
+    if kind == "rabbitmq" {
+        let (endpoint, password) = run(state.store.clone(), move |store| {
+            store.rabbitmq_material(&id)
+        })
+        .await?;
+        let ok = state
+            .worker
+            .lock()
+            .await
+            .test_rabbitmq(endpoint, password)
             .await
             .map_err(|_| ApiError {
                 status: StatusCode::SERVICE_UNAVAILABLE,

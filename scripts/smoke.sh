@@ -1065,6 +1065,43 @@ PY
   sqs_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$sqs_consume_request_id/page?limit=10&max_bytes=4096")
   [[ "$sqs_revoked_status" == 404 ]]
 fi
+if [[ -n "${SENTRY_TEST_RABBIT_PORT:-}" ]]; then
+  rabbit_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"kind\":\"rabbitmq\",\"name\":\"Controlled RabbitMQ\",\"endpoint\":{\"host\":\"127.0.0.1\",\"port\":$SENTRY_TEST_RABBIT_PORT,\"username\":\"sentry\"},\"password\":\"sentrypass\"}" http://127.0.0.1:18080/v1/connections)
+  rabbit_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$rabbit_connection")
+  [[ -n "$rabbit_connection_id" && "$rabbit_connection" == *'"kind":"rabbitmq"'* ]]
+  rabbit_test=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$rabbit_connection_id/test)
+  [[ "$rabbit_test" == '{"ok":true}' ]]
+  curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$rabbit_connection_id/grants >/dev/null
+  rabbit_publish=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Rabbit publish","template":{"queue":"sentry_fixture","action":"publish","max_message_bytes":1024,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$rabbit_connection_id/operations)
+  rabbit_publish_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$rabbit_publish")
+  rabbit_consume=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Rabbit consume","template":{"queue":"sentry_fixture","action":"consume","max_message_bytes":1024,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$rabbit_connection_id/operations)
+  rabbit_consume_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$rabbit_consume")
+  rabbit_confirm=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Rabbit consume and confirm","template":{"queue":"sentry_fixture","action":"consume_confirm","max_message_bytes":1024,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$rabbit_connection_id/operations)
+  rabbit_confirm_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$rabbit_confirm")
+  [[ -n "$rabbit_publish_id" && -n "$rabbit_consume_id" && -n "$rabbit_confirm_id" ]]
+  rabbit_unsafe_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Unsafe Rabbit action","template":{"queue":"sentry_fixture","action":"purge","max_message_bytes":1024,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$rabbit_connection_id/operations)
+  [[ "$rabbit_unsafe_status" == 400 ]]
+  rabbit_policy="{\"rules\":[{\"operation_id\":\"$rabbit_publish_id\",\"revision\":1,\"class\":\"preapproved\"},{\"operation_id\":\"$rabbit_consume_id\",\"revision\":1,\"class\":\"preapproved\"},{\"operation_id\":\"$rabbit_confirm_id\",\"revision\":1,\"class\":\"preapproved\"}],\"result\":{\"fields\":[{\"path\":[\"confirmed\"],\"action\":\"allow\"},{\"path\":[\"body\"],\"action\":\"mask\"},{\"path\":[\"redelivered\"],\"action\":\"allow\"},{\"path\":[\"acknowledged\"],\"action\":\"allow\"}]}}"
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "$rabbit_policy" http://127.0.0.1:18080/v1/connections/$rabbit_connection_id/policy >/dev/null
+  rabbit_run() {
+    local operation_id=$1 parameters=$2 idempotency=$3 response request_id
+    response=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "{\"session_id\":\"$session_id\",\"connection_id\":\"$rabbit_connection_id\",\"operation_id\":\"$operation_id\",\"revision\":1,\"parameters\":$parameters,\"purpose\":\"rabbit smoke\",\"idempotency_key\":\"$idempotency\",\"deadline_epoch\":$(( $(date +%s) + 9 ))}" http://127.0.0.1:18080/v1/requests)
+    request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$response")
+    wait_http_state "$request_id" completed
+    printf '%s' "$request_id" >"$smoke_dir/rabbit-last-request-id"
+    curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$request_id/page?limit=10&max_bytes=4096"
+  }
+  rabbit_publish_page=$(rabbit_run "$rabbit_publish_id" '{"body":"private fixture"}' rabbit-publish)
+  [[ "$rabbit_publish_page" == *'"confirmed":true'* ]]
+  rabbit_consume_page=$(rabbit_run "$rabbit_consume_id" '{}' rabbit-consume)
+  [[ "$rabbit_consume_page" == *'"acknowledged":false'* && "$rabbit_consume_page" != *'private fixture'* ]]
+  rabbit_confirm_page=$(rabbit_run "$rabbit_confirm_id" '{}' rabbit-confirm)
+  [[ "$rabbit_confirm_page" == *'"acknowledged":true'* && "$rabbit_confirm_page" != *'private fixture'* ]]
+  rabbit_confirm_request_id=$(cat "$smoke_dir/rabbit-last-request-id")
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$rabbit_connection_id/revoke >/dev/null
+  rabbit_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$rabbit_confirm_request_id/page?limit=10&max_bytes=4096")
+  [[ "$rabbit_revoked_status" == 404 ]]
+fi
 if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   curl --silent --max-time 3 --limit-rate 16 -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/results/$listing_request_id/stream >/dev/null &
   slow_consumer_pid=$!

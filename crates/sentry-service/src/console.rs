@@ -245,6 +245,14 @@ fn review_template(
             },
             risk::analyze_sqs(&template),
         )),
+        OperationTemplate::RabbitMq(template) => Ok((
+            if template.action == sentry_connectors::rabbitmq::RabbitAction::Publish {
+                vec!["body".into()]
+            } else {
+                vec![]
+            },
+            risk::analyze_rabbitmq(&template),
+        )),
     }
 }
 
