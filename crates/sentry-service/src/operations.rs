@@ -3,6 +3,7 @@ use crate::{
     store::{Principal, Store, StoreError},
 };
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use sentry_connectors::http::HttpTemplate;
 use sentry_domain::{
     transform::{default_transform_version, Transform, TRANSFORM_VERSION},
     IdentityKind, Role,
@@ -48,6 +49,50 @@ pub struct ReadTemplate {
     pub transform_version: u16,
     #[serde(default)]
     pub transform: Transform,
+}
+
+#[derive(Debug, Clone)]
+pub enum OperationTemplate {
+    Postgres(ReadTemplate),
+    Http(HttpTemplate),
+}
+
+impl OperationTemplate {
+    pub fn parse(kind: &str, value: &Value) -> Result<Self, StoreError> {
+        match kind {
+            "postgres" => {
+                let template: ReadTemplate =
+                    serde_json::from_value(value.clone()).map_err(|_| StoreError::Invalid)?;
+                if !template.valid() {
+                    return Err(StoreError::Invalid);
+                }
+                Ok(Self::Postgres(template))
+            }
+            "http" => {
+                let template: HttpTemplate =
+                    serde_json::from_value(value.clone()).map_err(|_| StoreError::Invalid)?;
+                if !template.valid() {
+                    return Err(StoreError::Invalid);
+                }
+                Ok(Self::Http(template))
+            }
+            _ => Err(StoreError::Unavailable),
+        }
+    }
+
+    pub fn accepts(&self, parameters: &Value) -> bool {
+        match self {
+            Self::Postgres(value) => value.accepts(parameters),
+            Self::Http(value) => value.accepts(parameters),
+        }
+    }
+
+    pub fn max_runtime_seconds(&self) -> i64 {
+        match self {
+            Self::Postgres(value) => i64::from(value.max_runtime_seconds),
+            Self::Http(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
+        }
+    }
 }
 
 fn default_max_runtime_seconds() -> u32 {
@@ -195,17 +240,40 @@ impl Store {
         name: &str,
         template: ReadTemplate,
     ) -> Result<OperationRecord, StoreError> {
+        self.create_operation_definition(
+            actor,
+            connection_id,
+            name,
+            serde_json::to_value(template).map_err(internal)?,
+        )
+    }
+
+    pub fn create_operation_definition(
+        &self,
+        actor: &Principal,
+        connection_id: &str,
+        name: &str,
+        definition_value: Value,
+    ) -> Result<OperationRecord, StoreError> {
         if !actor.has(Role::Administer) {
             return Err(StoreError::Forbidden);
         }
-        if name.trim().is_empty() || name.len() > 100 || !template.valid() {
+        if name.trim().is_empty() || name.len() > 100 {
             return Err(StoreError::Invalid);
         }
         let mut db = self.db.connect().map_err(internal)?;
         let tx = db.transaction().map_err(internal)?;
         require_scope(&tx, actor, connection_id, Role::Administer)?;
+        let kind: String = tx
+            .query_row(
+                "SELECT kind FROM connections WHERE id=?1",
+                [connection_id],
+                |row| row.get(0),
+            )
+            .map_err(internal)?;
+        OperationTemplate::parse(&kind, &definition_value)?;
         let id = Uuid::new_v4().to_string();
-        let definition = serde_json::to_string(&template).map_err(internal)?;
+        let definition = serde_json::to_string(&definition_value).map_err(internal)?;
         let hash = digest(definition.as_bytes());
         tx.execute(
             "INSERT INTO operations(id,connection_id,name) VALUES (?1,?2,?3)",
@@ -234,23 +302,34 @@ impl Store {
         operation_id: &str,
         template: ReadTemplate,
     ) -> Result<OperationRecord, StoreError> {
+        self.revise_operation_definition(
+            actor,
+            operation_id,
+            serde_json::to_value(template).map_err(internal)?,
+        )
+    }
+
+    pub fn revise_operation_definition(
+        &self,
+        actor: &Principal,
+        operation_id: &str,
+        definition_value: Value,
+    ) -> Result<OperationRecord, StoreError> {
         if !actor.has(Role::Administer) {
             return Err(StoreError::Forbidden);
-        }
-        if !template.valid() {
-            return Err(StoreError::Invalid);
         }
         let mut db = self.db.connect().map_err(internal)?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(internal)?;
-        let row: Option<(String,i64)> = tx.query_row("SELECT o.connection_id,o.current_revision FROM operations o JOIN connections c ON c.id=o.connection_id WHERE o.id=?1 AND c.revoked_at IS NULL", [operation_id], |row| Ok((row.get(0)?,row.get(1)?))).optional().map_err(internal)?;
-        let Some((connection_id, current)) = row else {
+        let row: Option<(String,i64,String)> = tx.query_row("SELECT o.connection_id,o.current_revision,c.kind FROM operations o JOIN connections c ON c.id=o.connection_id WHERE o.id=?1 AND c.revoked_at IS NULL", [operation_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional().map_err(internal)?;
+        let Some((connection_id, current, kind)) = row else {
             return Err(StoreError::NotFound);
         };
         require_scope(&tx, actor, &connection_id, Role::Administer)?;
+        OperationTemplate::parse(&kind, &definition_value)?;
         let revision = current + 1;
-        let definition = serde_json::to_string(&template).map_err(internal)?;
+        let definition = serde_json::to_string(&definition_value).map_err(internal)?;
         tx.execute("INSERT INTO operation_revisions(operation_id,revision,definition_json,definition_hash,author_id) VALUES (?1,?2,?3,?4,?5)", params![operation_id,revision,definition,digest(definition.as_bytes()),actor.id]).map_err(internal)?;
         tx.execute(
             "UPDATE operations SET current_revision=?1 WHERE id=?2",
@@ -397,15 +476,16 @@ impl Store {
                 Err(StoreError::Conflict)
             };
         }
-        let (revision,definition,definition_hash): (i64,String,String) = tx.query_row("SELECT o.current_revision,r.definition_json,r.definition_hash FROM operations o JOIN operation_revisions r ON r.operation_id=o.id AND r.revision=?2 WHERE o.id=?1 AND o.connection_id=?3",params![input.operation_id,input.revision,input.connection_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional().map_err(internal)?.ok_or(StoreError::NotFound)?;
+        let (revision,definition,definition_hash,kind): (i64,String,String,String) = tx.query_row("SELECT o.current_revision,r.definition_json,r.definition_hash,c.kind FROM operations o JOIN connections c ON c.id=o.connection_id JOIN operation_revisions r ON r.operation_id=o.id AND r.revision=?2 WHERE o.id=?1 AND o.connection_id=?3",params![input.operation_id,input.revision,input.connection_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional().map_err(internal)?.ok_or(StoreError::NotFound)?;
         if revision != input.revision {
             return Err(StoreError::Conflict);
         }
-        let template: ReadTemplate = serde_json::from_str(&definition).map_err(internal)?;
+        let definition_value: Value = serde_json::from_str(&definition).map_err(internal)?;
+        let template = OperationTemplate::parse(&kind, &definition_value)?;
         if !template.accepts(&input.parameters) {
             return Err(StoreError::Invalid);
         }
-        if input.deadline_epoch > now + i64::from(template.max_runtime_seconds) {
+        if input.deadline_epoch > now + template.max_runtime_seconds() {
             return Err(StoreError::Invalid);
         }
         let (policy_id, version, rules_json) = latest_policy(&tx, &input.connection_id)?;

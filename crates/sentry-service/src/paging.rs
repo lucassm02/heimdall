@@ -1,8 +1,5 @@
 //! Bounded, policy-bound result pages for model consumption.
-use crate::{
-    operations::ReadTemplate,
-    store::{Principal, Store, StoreError},
-};
+use crate::store::{Principal, Store, StoreError};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use sentry_domain::transform::TRANSFORM_VERSION;
 use serde::{Deserialize, Serialize};
@@ -235,9 +232,11 @@ impl Store {
         let info = self.result_stream_info(actor, id)?;
         let metadata = self.result_metadata(actor, id)?;
         let db = self.db.connect().map_err(|_| StoreError::Internal)?;
-        let (revision,definition): (i64,String) = db.query_row("SELECT r.revision,rev.definition_json FROM requests r JOIN operation_revisions rev ON rev.operation_id=r.operation_id AND rev.revision=r.revision WHERE r.id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|_| StoreError::Internal)?;
-        let template: ReadTemplate =
-            serde_json::from_str(&definition).map_err(|_| StoreError::Internal)?;
+        let revision: i64 = db
+            .query_row("SELECT revision FROM requests WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .map_err(|_| StoreError::Internal)?;
         let start = if let Some(encoded) = query.cursor.as_deref() {
             let cursor = self.decode_cursor(encoded)?;
             if !cursor.valid_for(
@@ -327,8 +326,17 @@ impl Store {
             let mut response = PageResponse {
                 version: PAGE_VERSION,
                 request_id: id.into(),
-                transform_version: TRANSFORM_VERSION,
-                transform: template.transform.kind().into(),
+                transform_version: metadata
+                    .summary
+                    .get("transform_version")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(TRANSFORM_VERSION as u64) as u16,
+                transform: metadata
+                    .summary
+                    .get("transform")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .into(),
                 schema: schema(&rows),
                 coverage: Coverage {
                     kind: coverage_kind.clone(),

@@ -116,6 +116,18 @@ pub enum WorkerCommand {
         result_policy: inspector::ResultPolicy,
         deadline_epoch: i64,
     },
+    ExecuteHttp {
+        contract_version: u16,
+        correlation_id: Uuid,
+        attempt_id: Uuid,
+        endpoint: Value,
+        bearer: String,
+        template: Value,
+        parameters: Value,
+        idempotency_key: String,
+        result_policy: inspector::ResultPolicy,
+        deadline_epoch: i64,
+    },
     SimulateRead {
         contract_version: u16,
         correlation_id: Uuid,
@@ -125,6 +137,17 @@ pub enum WorkerCommand {
         database: String,
         username: String,
         password: String,
+        template: Value,
+        parameters: Value,
+        result_policy: inspector::ResultPolicy,
+        deadline_epoch: i64,
+    },
+    SimulateHttp {
+        contract_version: u16,
+        correlation_id: Uuid,
+        attempt_id: Uuid,
+        endpoint: Value,
+        bearer: String,
         template: Value,
         parameters: Value,
         result_policy: inspector::ResultPolicy,
@@ -187,6 +210,9 @@ pub enum WorkerEvent {
 pub enum ReadOutcome {
     Completed,
     CancelledConfirmed,
+    CancelledLocal,
+    OutcomeUnknown,
+    ConfirmedWithoutResult,
     Failed,
 }
 

@@ -13,7 +13,11 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::store::PgEndpoint;
-use crate::{execution::ReservedJob, store::Store};
+use crate::{
+    execution::{JobTarget, ReservedJob},
+    store::Store,
+};
+use sentry_connectors::http::HttpEndpoint;
 use std::sync::Arc;
 
 pub struct WorkerProcess {
@@ -39,23 +43,39 @@ pub async fn run_read(binary: &Path, store: Arc<Store>, job: ReservedJob) -> io:
             }
         }
     });
-    let mut command = WorkerCommand::ExecuteRead {
-        contract_version: CONTRACT_VERSION,
-        correlation_id: job.correlation_id,
-        attempt_id: job.attempt_id,
-        host: job.endpoint.host,
-        port: job.endpoint.port,
-        database: job.endpoint.database,
-        username: job.endpoint.username,
-        password: job.password.to_string(),
-        template: serde_json::to_value(job.template).map_err(io::Error::other)?,
-        parameters: job.parameters,
-        result_policy: job.result_policy,
-        deadline_epoch: job.deadline_epoch,
+    let mut command = match &job.target {
+        JobTarget::Postgres { endpoint, template } => WorkerCommand::ExecuteRead {
+            contract_version: CONTRACT_VERSION,
+            correlation_id: job.correlation_id,
+            attempt_id: job.attempt_id,
+            host: endpoint.host.clone(),
+            port: endpoint.port,
+            database: endpoint.database.clone(),
+            username: endpoint.username.clone(),
+            password: job.password.to_string(),
+            template: serde_json::to_value(template).map_err(io::Error::other)?,
+            parameters: job.parameters.clone(),
+            result_policy: job.result_policy.clone(),
+            deadline_epoch: job.deadline_epoch,
+        },
+        JobTarget::Http { endpoint, template } => WorkerCommand::ExecuteHttp {
+            contract_version: CONTRACT_VERSION,
+            correlation_id: job.correlation_id,
+            attempt_id: job.attempt_id,
+            endpoint: serde_json::to_value(endpoint).map_err(io::Error::other)?,
+            bearer: job.password.to_string(),
+            template: serde_json::to_value(template).map_err(io::Error::other)?,
+            parameters: job.parameters.clone(),
+            idempotency_key: job.idempotency_key.clone(),
+            result_policy: job.result_policy.clone(),
+            deadline_epoch: job.deadline_epoch,
+        },
     };
     let wire = Zeroizing::new(serde_json::to_vec(&command).map_err(io::Error::other)?);
-    if let WorkerCommand::ExecuteRead { password, .. } = &mut command {
-        password.zeroize();
+    match &mut command {
+        WorkerCommand::ExecuteRead { password, .. } => password.zeroize(),
+        WorkerCommand::ExecuteHttp { bearer, .. } => bearer.zeroize(),
+        _ => {}
     }
     worker._stdin.write_all(&wire).await?;
     worker._stdin.write_all(b"\n").await?;
@@ -226,6 +246,62 @@ impl WorkerProcess {
         let wire = Zeroizing::new(serde_json::to_vec(&command).map_err(io::Error::other)?);
         if let WorkerCommand::SimulateRead { password, .. } = &mut command {
             password.zeroize();
+        }
+        self._stdin.write_all(&wire).await?;
+        self._stdin.write_all(b"\n").await?;
+        self._stdin.flush().await?;
+        let line = timeout(
+            Duration::from_secs(20),
+            read_limited_line(
+                self._stdout
+                    .as_mut()
+                    .ok_or_else(|| io::Error::other("worker stdout unavailable"))?,
+            ),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "simulation timed out"))??;
+        match serde_json::from_str::<WorkerEvent>(&line) {
+            Ok(WorkerEvent::SimulationFinished {
+                contract_version,
+                correlation_id: received,
+                attempt_id: received_attempt,
+                outcome,
+                row_count,
+            }) if contract_version == CONTRACT_VERSION
+                && received == correlation_id
+                && received_attempt == attempt_id =>
+            {
+                Ok((outcome, row_count))
+            }
+            _ => Err(io::Error::other("simulation response invalid")),
+        }
+    }
+
+    pub async fn simulate_http(
+        &mut self,
+        endpoint: HttpEndpoint,
+        bearer: Zeroizing<String>,
+        template: Value,
+        parameters: Value,
+        result_policy: ResultPolicy,
+        deadline_epoch: i64,
+    ) -> io::Result<(ReadOutcome, u64)> {
+        let correlation_id = Uuid::new_v4();
+        let attempt_id = Uuid::new_v4();
+        let mut command = WorkerCommand::SimulateHttp {
+            contract_version: CONTRACT_VERSION,
+            correlation_id,
+            attempt_id,
+            endpoint: serde_json::to_value(endpoint).map_err(io::Error::other)?,
+            bearer: bearer.to_string(),
+            template,
+            parameters,
+            result_policy,
+            deadline_epoch,
+        };
+        let wire = Zeroizing::new(serde_json::to_vec(&command).map_err(io::Error::other)?);
+        if let WorkerCommand::SimulateHttp { bearer, .. } = &mut command {
+            bearer.zeroize();
         }
         self._stdin.write_all(&wire).await?;
         self._stdin.write_all(b"\n").await?;

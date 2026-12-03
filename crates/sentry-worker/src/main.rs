@@ -1,5 +1,9 @@
 //! Separate worker process. It accepts only framed commands from the gateway.
-use sentry_connectors::{postgres::ReadJob, Connector, PostgresConnector};
+use sentry_connectors::{
+    http::{self, HttpEndpoint, HttpFailure, HttpJob, HttpTemplate},
+    postgres::ReadJob,
+    Connector, PostgresConnector,
+};
 use sentry_domain::{ErrorCode, ReadOutcome, WorkerCommand, WorkerEvent, CONTRACT_VERSION};
 use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch};
@@ -97,6 +101,41 @@ async fn main() -> io::Result<()> {
                     None
                 }
             }
+            Ok(WorkerCommand::ExecuteHttp { contract_version, correlation_id, attempt_id, endpoint, bearer, template, parameters, idempotency_key, result_policy, deadline_epoch }) => {
+                if contract_version != CONTRACT_VERSION || active.is_some() {
+                    Some(WorkerEvent::Rejected { contract_version: CONTRACT_VERSION, correlation_id, code: ErrorCode::InvalidRequest })
+                } else {
+                    let (cancel_tx, cancel_rx) = watch::channel(false);
+                    active = Some((attempt_id, cancel_tx));
+                    let tx = events_tx.clone();
+                    tokio::spawn(async move {
+                        let _ = tx.send(WorkerEvent::ReadStarted { contract_version: CONTRACT_VERSION, correlation_id, attempt_id }).await;
+                        let parsed = serde_json::from_value::<HttpEndpoint>(endpoint).ok().zip(serde_json::from_value::<HttpTemplate>(template).ok());
+                        let (outcome, row) = if let Some((endpoint, mut template)) = parsed {
+                            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+                            if deadline_epoch <= now {
+                                (ReadOutcome::Failed, None)
+                            } else {
+                                template.timeout_ms = template.timeout_ms.min(((deadline_epoch - now) as u64) * 1000);
+                                let job = HttpJob { endpoint, template, parameters, bearer: Zeroizing::new(bearer), idempotency_key, result_policy };
+                                match http::execute(job, cancel_rx).await {
+                                    Ok(result) => (ReadOutcome::Completed, Some(result.safe_row)),
+                                    Err(HttpFailure::OutcomeUnknown) => (ReadOutcome::OutcomeUnknown, None),
+                                    Err(HttpFailure::CancelledLocal) => (ReadOutcome::CancelledLocal, None),
+                                    Err(HttpFailure::ConfirmedWithoutResult) => (ReadOutcome::ConfirmedWithoutResult, None),
+                                    Err(HttpFailure::Rejected | HttpFailure::Failed) => (ReadOutcome::Failed, None),
+                                }
+                            }
+                        } else { (ReadOutcome::Failed, None) };
+                        let mut row_count = 0;
+                        if let Some(row) = row {
+                            if tx.send(WorkerEvent::ReadBatch { contract_version: CONTRACT_VERSION, correlation_id, attempt_id, sequence: 1, rows: vec![row] }).await.is_ok() { row_count = 1; }
+                        }
+                        let _ = tx.send(WorkerEvent::ReadFinished { contract_version: CONTRACT_VERSION, correlation_id, attempt_id, outcome, row_count }).await;
+                    });
+                    None
+                }
+            }
             Ok(WorkerCommand::SimulateRead { contract_version, correlation_id, attempt_id, host, port, database, username, password, template, parameters, deadline_epoch, result_policy }) => {
                 if contract_version != CONTRACT_VERSION || active.is_some() {
                     Some(WorkerEvent::Rejected { contract_version: CONTRACT_VERSION, correlation_id, code: ErrorCode::InvalidRequest })
@@ -113,6 +152,34 @@ async fn main() -> io::Result<()> {
                             Err(value) => (value, 0),
                         };
                         let _ = drain.await;
+                        let _ = tx.send(WorkerEvent::SimulationFinished { contract_version: CONTRACT_VERSION, correlation_id, attempt_id, outcome, row_count }).await;
+                    });
+                    None
+                }
+            }
+            Ok(WorkerCommand::SimulateHttp { contract_version, correlation_id, attempt_id, endpoint, bearer, template, parameters, deadline_epoch, result_policy }) => {
+                if contract_version != CONTRACT_VERSION || active.is_some() {
+                    Some(WorkerEvent::Rejected { contract_version: CONTRACT_VERSION, correlation_id, code: ErrorCode::InvalidRequest })
+                } else {
+                    let (cancel_tx, cancel_rx) = watch::channel(false);
+                    active = Some((attempt_id, cancel_tx));
+                    let tx = events_tx.clone();
+                    tokio::spawn(async move {
+                        let parsed = serde_json::from_value::<HttpEndpoint>(endpoint).ok().zip(serde_json::from_value::<HttpTemplate>(template).ok());
+                        let (outcome, row_count) = if let Some((endpoint, mut template)) = parsed {
+                            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+                            if deadline_epoch <= now { (ReadOutcome::Failed, 0) } else {
+                                template.timeout_ms = template.timeout_ms.min(((deadline_epoch-now) as u64)*1000);
+                                let job = HttpJob { endpoint, template, parameters, bearer: Zeroizing::new(bearer), idempotency_key: format!("simulation-{attempt_id}"), result_policy };
+                                match http::execute(job, cancel_rx).await {
+                                    Ok(_) => (ReadOutcome::Completed, 1),
+                                    Err(HttpFailure::OutcomeUnknown) => (ReadOutcome::OutcomeUnknown, 0),
+                                    Err(HttpFailure::CancelledLocal) => (ReadOutcome::CancelledLocal, 0),
+                                    Err(HttpFailure::ConfirmedWithoutResult) => (ReadOutcome::ConfirmedWithoutResult, 0),
+                                    Err(HttpFailure::Rejected | HttpFailure::Failed) => (ReadOutcome::Failed, 0),
+                                }
+                            }
+                        } else { (ReadOutcome::Failed, 0) };
                         let _ = tx.send(WorkerEvent::SimulationFinished { contract_version: CONTRACT_VERSION, correlation_id, attempt_id, outcome, row_count }).await;
                     });
                     None

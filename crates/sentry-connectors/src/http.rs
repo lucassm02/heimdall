@@ -1,6 +1,6 @@
 //! Bounded REST connector. Destinations and headers are fixed by an authorized template.
 use futures_util::StreamExt;
-use sentry_domain::inspector::ResultPolicy;
+use sentry_domain::inspector::{ResultPolicy, MAX_BATCH_BYTES};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, net::IpAddr, time::Duration};
@@ -330,6 +330,18 @@ pub async fn execute(
                 HttpFailure::Rejected
             }
         })?;
+    if serde_json::to_vec(&safe_row)
+        .map_err(|_| HttpFailure::Rejected)?
+        .len()
+        + 2
+        > MAX_BATCH_BYTES
+    {
+        return Err(if job.template.effect == HttpEffect::ExternalWrite {
+            HttpFailure::ConfirmedWithoutResult
+        } else {
+            HttpFailure::Rejected
+        });
+    }
     Ok(HttpResult {
         status,
         safe_row,

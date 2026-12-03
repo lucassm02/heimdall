@@ -3,10 +3,20 @@ set -euo pipefail
 
 smoke_dir=$(mktemp -d)
 smoke_pid=''
+http_pid=''
+http_test_pid=''
 cleanup() {
   if [[ -n "$smoke_pid" ]]; then
     kill "$smoke_pid" 2>/dev/null || true
     wait "$smoke_pid" 2>/dev/null || true
+  fi
+  if [[ -n "$http_pid" ]]; then
+    kill "$http_pid" 2>/dev/null || true
+    wait "$http_pid" 2>/dev/null || true
+  fi
+  if [[ -n "$http_test_pid" ]]; then
+    kill "$http_test_pid" 2>/dev/null || true
+    wait "$http_test_pid" 2>/dev/null || true
   fi
   rm -rf "$smoke_dir"
 }
@@ -39,6 +49,16 @@ start_service() {
 }
 
 start_service
+python3 scripts/http_fixture.py >"$smoke_dir/http.log" 2>&1 &
+http_pid=$!
+HTTP_FIXTURE_PORT=18082 HTTP_FIXTURE_SECRET=http-test-secret python3 scripts/http_fixture.py >"$smoke_dir/http-test.log" 2>&1 &
+http_test_pid=$!
+for _ in {1..50}; do
+  if curl --fail --silent http://127.0.0.1:18081/metrics >/dev/null && curl --fail --silent http://127.0.0.1:18082/metrics >/dev/null; then break; fi
+  sleep 0.1
+done
+curl --fail --silent http://127.0.0.1:18081/metrics >/dev/null
+curl --fail --silent http://127.0.0.1:18082/metrics >/dev/null
 kill -0 "$smoke_pid"
 curl --fail --silent http://127.0.0.1:18080/health/live | grep -q '"status":"alive"'
 curl --fail --silent http://127.0.0.1:18080/console/ | grep -q 'Sentry · Console de operações'
@@ -391,6 +411,77 @@ if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
     exit 1
   fi
 fi
+http_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"kind":"http","name":"Controlled REST API","endpoint":{"scheme":"http","host":"127.0.0.1","port":18081,"base_path":"/api"},"password":"http-smoke-secret"}' http://127.0.0.1:18080/v1/connections)
+http_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$http_connection")
+[[ -n "$http_connection_id" && "$http_connection" == *'"kind":"http"'* && "$http_connection" != *http-smoke-secret* ]]
+curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$http_connection_id/grants >/dev/null
+curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$approver_id\",\"role\":\"approve\"}" http://127.0.0.1:18080/v1/connections/$http_connection_id/grants >/dev/null
+http_get_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"GET order","template":{"method":"get","path":"/orders","headers":{},"parameters":[{"name":"id","kind":"integer","max_length":null}],"response_fields":["status"],"max_request_bytes":1024,"max_response_bytes":4096,"timeout_ms":1000,"effect":"read"}}' http://127.0.0.1:18080/v1/connections/$http_connection_id/operations)
+http_get_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$http_get_operation")
+[[ -n "$http_get_id" ]]
+http_policy=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$http_get_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$http_connection_id/policy)
+[[ "$http_policy" == *'"version":2'* ]]
+wait_http_state() {
+  local id=$1 desired=$2 body
+  for _ in {1..100}; do
+    body=$(curl --fail --silent -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/requests/$id)
+    [[ "$body" == *"\"state\":\"$desired\""* ]] && return 0
+    sleep 0.1
+  done
+  echo "HTTP request $id did not reach $desired: $body" >&2
+  return 1
+}
+http_deadline=$(( $(date +%s) + 5 ))
+http_get_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$http_connection_id\",\"operation_id\":\"$http_get_id\",\"revision\":1,\"parameters\":{\"id\":7},\"purpose\":\"http smoke\",\"idempotency_key\":\"http-get\",\"deadline_epoch\":$http_deadline}"
+http_get_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$http_get_body" http://127.0.0.1:18080/v1/requests)
+http_get_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$http_get_request")
+wait_http_state "$http_get_request_id" completed
+http_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$http_get_request_id/page?limit=10&max_bytes=4096")
+[[ "$http_page" == *'"status":"open"'* && "$http_page" == *'"transform":"http_response"'* ]]
+http_post_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"POST order","template":{"method":"post","path":"/orders","headers":{},"parameters":[{"name":"id","kind":"integer","max_length":null}],"response_fields":["status"],"max_request_bytes":1024,"max_response_bytes":4096,"timeout_ms":1000,"effect":"external_write","send_idempotency_key":true}}' http://127.0.0.1:18080/v1/connections/$http_connection_id/operations)
+http_post_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$http_post_operation")
+http_test_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"kind":"http","name":"Segregated REST test","endpoint":{"scheme":"http","host":"127.0.0.1","port":18082,"base_path":"/api"},"password":"http-test-secret","test_target":true}' http://127.0.0.1:18080/v1/connections)
+http_test_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$http_test_connection")
+[[ -n "$http_test_id" && "$http_test_connection" == *'"test_target":true'* && "$http_test_connection" != *http-test-secret* ]]
+http_test_grant_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$http_test_id/grants)
+[[ "$http_test_grant_status" == 400 ]]
+http_simulation_body="{\"test_connection_id\":\"$http_test_id\",\"parameters\":{\"id\":9}}"
+http_prod_before=$(curl --fail --silent http://127.0.0.1:18081/metrics)
+http_simulation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "$http_simulation_body" http://127.0.0.1:18080/v1/operations/$http_post_id/revisions/1/simulate)
+[[ "$http_simulation" == *'"outcome":"completed"'* && "$http_simulation" == *'"predicted_effect":"external_write_on_test_target"'* ]]
+[[ $(curl --fail --silent http://127.0.0.1:18081/metrics) == "$http_prod_before" ]]
+[[ $(curl --fail --silent http://127.0.0.1:18082/metrics) == *'"writes":1'* ]]
+curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$http_post_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$http_connection_id/policy >/dev/null
+http_post_body=${http_get_body/\"operation_id\":\"$http_get_id\"/\"operation_id\":\"$http_post_id\"}
+http_post_body=${http_post_body/http-get/http-post}
+http_post_deadline=$(( $(date +%s) + 5 ))
+http_post_body=${http_post_body/$http_deadline/$http_post_deadline}
+http_post_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$http_post_body" http://127.0.0.1:18080/v1/requests)
+http_post_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$http_post_request")
+wait_http_state "$http_post_request_id" completed
+[[ $(curl --fail --silent http://127.0.0.1:18081/metrics) == *'"writes":1'* ]]
+http_slow_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"POST slow order","template":{"method":"post","path":"/slow","headers":{},"parameters":[{"name":"id","kind":"integer","max_length":null}],"response_fields":["status"],"max_request_bytes":1024,"max_response_bytes":4096,"timeout_ms":200,"effect":"external_write","send_idempotency_key":true}}' http://127.0.0.1:18080/v1/connections/$http_connection_id/operations)
+http_slow_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$http_slow_operation")
+curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$http_slow_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$http_connection_id/policy >/dev/null
+http_slow_body=${http_get_body/\"operation_id\":\"$http_get_id\"/\"operation_id\":\"$http_slow_id\"}
+http_slow_body=${http_slow_body/http-get/http-slow}
+http_slow_deadline=$(( $(date +%s) + 5 ))
+http_slow_body=${http_slow_body/$http_deadline/$http_slow_deadline}
+http_slow_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$http_slow_body" http://127.0.0.1:18080/v1/requests)
+http_slow_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$http_slow_request")
+wait_http_state "$http_slow_request_id" outcome_unknown
+retry_write_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"retry":true}' http://127.0.0.1:18080/v1/requests/$http_slow_request_id/reconcile)
+[[ "$retry_write_status" == 409 ]]
+sleep 1.2
+[[ $(curl --fail --silent http://127.0.0.1:18081/metrics) == *'"writes":2'* ]]
+http_redirect_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"GET redirect","template":{"method":"get","path":"/redirect","headers":{},"parameters":[],"response_fields":["status"],"max_request_bytes":1024,"max_response_bytes":4096,"timeout_ms":1000,"effect":"read"}}' http://127.0.0.1:18080/v1/connections/$http_connection_id/operations)
+http_redirect_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$http_redirect_operation")
+curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$http_redirect_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$http_connection_id/policy >/dev/null
+http_redirect_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$http_connection_id\",\"operation_id\":\"$http_redirect_id\",\"revision\":1,\"parameters\":{},\"purpose\":\"redirect test\",\"idempotency_key\":\"http-redirect\",\"deadline_epoch\":$(( $(date +%s) + 5 ))}"
+http_redirect_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$http_redirect_body" http://127.0.0.1:18080/v1/requests)
+http_redirect_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$http_redirect_request")
+wait_http_state "$http_redirect_request_id" failed
+[[ $(curl --fail --silent http://127.0.0.1:18081/metrics) == *'"leak_hits":0'* ]]
 kill "$smoke_pid"
 wait "$smoke_pid" 2>/dev/null || true
 smoke_pid=''

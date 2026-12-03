@@ -1,14 +1,16 @@
 use crate::{
-    operations::{require_scope, snapshot_valid, ReadTemplate},
+    operations::{require_scope, snapshot_valid, OperationTemplate, ReadTemplate},
     store::{PgEndpoint, Principal, Store, StoreError},
 };
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use sentry_connectors::http::{HttpEffect, HttpEndpoint, HttpTemplate};
 use sentry_domain::inspector::{ResultPolicy, MAX_BATCH_BYTES, MAX_RESULT_BYTES};
 use sentry_domain::transform::{Transform, TRANSFORM_VERSION};
 use sentry_domain::{ReadOutcome, Role};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -31,13 +33,38 @@ pub struct ReservedJob {
     pub request_id: String,
     pub correlation_id: Uuid,
     pub attempt_id: Uuid,
-    pub endpoint: PgEndpoint,
+    pub target: JobTarget,
     pub password: Zeroizing<String>,
-    pub template: ReadTemplate,
+    pub idempotency_key: String,
     pub result_policy: ResultPolicy,
     pub parameters: Value,
     pub deadline_epoch: i64,
 }
+
+pub enum JobTarget {
+    Postgres {
+        endpoint: PgEndpoint,
+        template: ReadTemplate,
+    },
+    Http {
+        endpoint: HttpEndpoint,
+        template: HttpTemplate,
+    },
+}
+
+type JobMaterialRow = (
+    String,
+    String,
+    String,
+    Vec<u8>,
+    i64,
+    String,
+    Vec<u8>,
+    i64,
+    String,
+    String,
+    String,
+);
 
 #[derive(Serialize)]
 pub struct ResultData {
@@ -122,13 +149,28 @@ impl Store {
             tx.commit().map_err(internal)?;
             return Ok(None);
         }
-        let (correlation, endpoint_json, secret_id, encrypted_secret, key_version, definition, encrypted_payload, deadline, policy_json): (String,String,String,Vec<u8>,i64,String,Vec<u8>,i64,String) = tx.query_row(
-            "SELECT r.correlation_id,c.endpoint,s.id,s.encrypted_value,s.key_version,rev.definition_json,r.protected_payload,r.deadline_epoch,p.rules_json FROM requests r JOIN connections c ON c.id=r.connection_id JOIN secret_refs s ON s.id=c.secret_ref_id AND s.revoked_at IS NULL JOIN operation_revisions rev ON rev.operation_id=r.operation_id AND rev.revision=r.revision JOIN decisions d ON d.request_id=r.id JOIN policies p ON p.id=d.policy_id AND p.version=d.policy_version WHERE r.id=?1",[&request_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?))).map_err(internal)?;
+        let (correlation, endpoint_json, secret_id, encrypted_secret, key_version, definition, encrypted_payload, deadline, policy_json, kind, idempotency_key): JobMaterialRow = tx.query_row(
+            "SELECT r.correlation_id,c.endpoint,s.id,s.encrypted_value,s.key_version,rev.definition_json,r.protected_payload,r.deadline_epoch,p.rules_json,c.kind,r.idempotency_key FROM requests r JOIN connections c ON c.id=r.connection_id JOIN secret_refs s ON s.id=c.secret_ref_id AND s.revoked_at IS NULL JOIN operation_revisions rev ON rev.operation_id=r.operation_id AND rev.revision=r.revision JOIN decisions d ON d.request_id=r.id JOIN policies p ON p.id=d.policy_id AND p.version=d.policy_version WHERE r.id=?1",[&request_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?,r.get(10)?))).map_err(internal)?;
         if key_version != crate::vault::KEY_VERSION {
             return Err(StoreError::Unavailable);
         }
-        let endpoint: PgEndpoint = serde_json::from_str(&endpoint_json).map_err(internal)?;
-        if !endpoint.is_loopback() {
+        let definition_value: Value = serde_json::from_str(&definition).map_err(internal)?;
+        let template = OperationTemplate::parse(&kind, &definition_value)?;
+        let target = match template {
+            OperationTemplate::Postgres(template) => JobTarget::Postgres {
+                endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
+                template,
+            },
+            OperationTemplate::Http(template) => JobTarget::Http {
+                endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
+                template,
+            },
+        };
+        let allowed_target = match &target {
+            JobTarget::Postgres { endpoint, .. } => endpoint.is_loopback(),
+            JobTarget::Http { endpoint, .. } => endpoint.valid(),
+        };
+        if !allowed_target {
             tx.execute(
                 "UPDATE jobs SET state='failed',final_reason='unsupported_endpoint' WHERE id=?1",
                 [&job_id],
@@ -155,7 +197,6 @@ impl Store {
             .decrypt(&request_id, &encrypted_payload)
             .map_err(|_| StoreError::Unavailable)?;
         let parameters = serde_json::from_slice(&parameters).map_err(internal)?;
-        let template = serde_json::from_str(&definition).map_err(internal)?;
         let policy: crate::policy::PolicySet =
             serde_json::from_str(&policy_json).map_err(internal)?;
         if !policy.valid() {
@@ -183,9 +224,9 @@ impl Store {
             request_id,
             correlation_id: Uuid::parse_str(&correlation).map_err(internal)?,
             attempt_id,
-            endpoint,
+            target,
             password,
-            template,
+            idempotency_key,
             result_policy: policy.result,
             parameters,
             deadline_epoch: deadline,
@@ -285,26 +326,30 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(internal)?;
         let current: Option<(String,String,String)> = tx.query_row(
-            "SELECT rev.definition_json,p.rules_json,j.id FROM jobs j JOIN requests r ON r.id=j.request_id JOIN operation_revisions rev ON rev.operation_id=r.operation_id AND rev.revision=r.revision JOIN decisions d ON d.request_id=r.id JOIN policies p ON p.id=d.policy_id AND p.version=d.policy_version WHERE j.request_id=?1 AND j.attempt_id=?2 AND j.state='leased' AND j.lease_until>CURRENT_TIMESTAMP",
+            "SELECT rev.definition_json,p.rules_json,c.kind FROM jobs j JOIN requests r ON r.id=j.request_id JOIN connections c ON c.id=r.connection_id JOIN operation_revisions rev ON rev.operation_id=r.operation_id AND rev.revision=r.revision JOIN decisions d ON d.request_id=r.id JOIN policies p ON p.id=d.policy_id AND p.version=d.policy_version WHERE j.request_id=?1 AND j.attempt_id=?2 AND j.state='leased' AND j.lease_until>CURRENT_TIMESTAMP",
             params![id,attempt.to_string()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
         ).optional().map_err(internal)?;
-        let Some((definition, policy_json, _job_id)) = current else {
+        let Some((definition, policy_json, kind)) = current else {
             return Ok(false);
         };
-        let template: ReadTemplate = serde_json::from_str(&definition).map_err(internal)?;
+        let value: Value = serde_json::from_str(&definition).map_err(internal)?;
+        let (columns, aliases, limit) = match OperationTemplate::parse(&kind, &value)? {
+            OperationTemplate::Postgres(template) => {
+                (template.columns, template.aliases, template.limit as usize)
+            }
+            OperationTemplate::Http(template) => (template.response_fields, BTreeMap::new(), 1),
+        };
         let policy: crate::policy::PolicySet =
             serde_json::from_str(&policy_json).map_err(internal)?;
         if !policy.valid()
-            || rows.iter().any(|row| {
-                !policy
-                    .result
-                    .validate_safe(row, &template.columns, &template.aliases)
-            })
+            || rows
+                .iter()
+                .any(|row| !policy.result.validate_safe(row, &columns, &aliases))
         {
             return Err(StoreError::Invalid);
         }
         let payload = serde_json::to_vec(&rows).map_err(internal)?;
-        if payload.len() > MAX_BATCH_BYTES || rows.len() > template.limit as usize {
+        if payload.len() > MAX_BATCH_BYTES || rows.len() > limit {
             return Err(StoreError::Invalid);
         }
         let (last, count, bytes): (i64,i64,i64) = tx.query_row(
@@ -312,7 +357,7 @@ impl Store {
             [attempt.to_string()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
         ).map_err(internal)?;
         if sequence as i64 != last + 1
-            || count + rows.len() as i64 > template.limit as i64
+            || count + rows.len() as i64 > limit as i64
             || bytes + payload.len() as i64 > MAX_RESULT_BYTES as i64
         {
             return Err(StoreError::Invalid);
@@ -348,8 +393,8 @@ impl Store {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(internal)?;
-        let current: Option<(String,String)> = tx.query_row("SELECT j.id,r.connection_id FROM jobs j JOIN requests r ON r.id=j.request_id WHERE j.request_id=?1 AND j.attempt_id=?2 AND j.state='leased' AND j.lease_until>CURRENT_TIMESTAMP",params![id,attempt.to_string()],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(internal)?;
-        let Some((job_id, connection_id)) = current else {
+        let current: Option<(String,String,String)> = tx.query_row("SELECT j.id,r.connection_id,c.kind FROM jobs j JOIN requests r ON r.id=j.request_id JOIN connections c ON c.id=r.connection_id WHERE j.request_id=?1 AND j.attempt_id=?2 AND j.state='leased' AND j.lease_until>CURRENT_TIMESTAMP",params![id,attempt.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(internal)?;
+        let Some((job_id, connection_id, connector_kind)) = current else {
             return Ok(false);
         };
         let (last_batch, safe_rows, safe_bytes): (i64, i64, i64) = tx
@@ -367,6 +412,9 @@ impl Store {
         let (state, kind) = match outcome {
             ReadOutcome::Completed => ("completed", "completed"),
             ReadOutcome::CancelledConfirmed => ("cancelled_confirmed", "cancelled_confirmed"),
+            ReadOutcome::CancelledLocal => ("failed", "cancelled_local"),
+            ReadOutcome::OutcomeUnknown => ("outcome_unknown", "outcome_unknown"),
+            ReadOutcome::ConfirmedWithoutResult => ("failed", "effect_confirmed_result_rejected"),
             ReadOutcome::Failed => ("failed", "failed"),
         };
         let byte_count = if outcome == ReadOutcome::Completed {
@@ -376,34 +424,49 @@ impl Store {
         };
         if outcome == ReadOutcome::Completed {
             let definition: String = tx.query_row("SELECT rev.definition_json FROM requests r JOIN operation_revisions rev ON rev.operation_id=r.operation_id AND rev.revision=r.revision WHERE r.id=?1",[id],|r|r.get(0)).map_err(internal)?;
-            let template: ReadTemplate = serde_json::from_str(&definition).map_err(internal)?;
-            let (coverage, partial) = match &template.transform {
-                Transform::Rows if safe_rows < template.limit as i64 => ("complete", false),
-                Transform::Rows => ("limited", true),
-                Transform::Count { .. } => {
-                    let first: Option<Vec<u8>> = tx.query_row("SELECT encrypted_rows FROM result_batches WHERE result_id=?1 AND attempt_id=?2 AND sequence=1",params![id,attempt.to_string()],|r|r.get(0)).optional().map_err(internal)?;
-                    let visible = if let Some(blob) = first {
-                        let clear = self
-                            .vault
-                            .decrypt(&format!("{id}:{attempt}:1"), &blob)
-                            .map_err(|_| StoreError::Unavailable)?;
-                        let data: Vec<Value> = serde_json::from_slice(&clear).map_err(internal)?;
-                        data.first()
-                            .and_then(|row| row.get("count"))
-                            .and_then(Value::as_i64)
-                            .is_some()
-                    } else {
-                        false
+            let value: Value = serde_json::from_str(&definition).map_err(internal)?;
+            let (coverage, partial, transform, transform_version) = match OperationTemplate::parse(
+                &connector_kind,
+                &value,
+            )? {
+                OperationTemplate::Postgres(template) => {
+                    let (coverage, partial) = match &template.transform {
+                        Transform::Rows if safe_rows < template.limit as i64 => ("complete", false),
+                        Transform::Rows => ("limited", true),
+                        Transform::Count { .. } => {
+                            let first: Option<Vec<u8>> = tx.query_row("SELECT encrypted_rows FROM result_batches WHERE result_id=?1 AND attempt_id=?2 AND sequence=1",params![id,attempt.to_string()],|r|r.get(0)).optional().map_err(internal)?;
+                            let visible = if let Some(blob) = first {
+                                let clear = self
+                                    .vault
+                                    .decrypt(&format!("{id}:{attempt}:1"), &blob)
+                                    .map_err(|_| StoreError::Unavailable)?;
+                                let data: Vec<Value> =
+                                    serde_json::from_slice(&clear).map_err(internal)?;
+                                data.first()
+                                    .and_then(|row| row.get("count"))
+                                    .and_then(Value::as_i64)
+                                    .is_some()
+                            } else {
+                                false
+                            };
+                            if visible {
+                                ("complete", false)
+                            } else {
+                                ("small_group_suppressed", true)
+                            }
+                        }
+                        Transform::GroupCount { .. } => ("thresholded_groups", true),
                     };
-                    if visible {
-                        ("complete", false)
-                    } else {
-                        ("small_group_suppressed", true)
-                    }
+                    (
+                        coverage,
+                        partial,
+                        template.transform.kind(),
+                        TRANSFORM_VERSION,
+                    )
                 }
-                Transform::GroupCount { .. } => ("thresholded_groups", true),
+                OperationTemplate::Http(_) => ("complete", false, "http_response", 1),
             };
-            tx.execute("INSERT INTO result_metadata(id,connection_id,request_id,summary_json) VALUES (?1,?2,?1,?3)",params![id,connection_id,serde_json::json!({"row_count":safe_rows,"byte_count":safe_bytes,"batch_count":last_batch,"complete":true,"transform_version":TRANSFORM_VERSION,"transform":template.transform.kind(),"coverage":coverage,"partial":partial,"units":"rows"}).to_string()]).map_err(internal)?;
+            tx.execute("INSERT INTO result_metadata(id,connection_id,request_id,summary_json) VALUES (?1,?2,?1,?3)",params![id,connection_id,serde_json::json!({"row_count":safe_rows,"byte_count":safe_bytes,"batch_count":last_batch,"complete":true,"transform_version":transform_version,"transform":transform,"coverage":coverage,"partial":partial,"units":"rows"}).to_string()]).map_err(internal)?;
         } else if last_batch > 0 {
             audit(
                 &tx,
@@ -419,13 +482,13 @@ impl Store {
             tx.execute("INSERT INTO result_metadata(id,connection_id,request_id,summary_json) VALUES (?1,?2,?1,?3)",params![id,connection_id,serde_json::json!({"row_count":safe_rows,"byte_count":safe_bytes,"batch_count":last_batch,"complete":false,"last_safe_batch":last_batch}).to_string()]).map_err(internal)?;
         }
         tx.execute(
-            "UPDATE jobs SET state=?1,lease_until=NULL,final_reason=?1 WHERE id=?2",
-            params![state, job_id],
+            "UPDATE jobs SET state=?1,lease_until=NULL,final_reason=?2 WHERE id=?3",
+            params![state, kind, job_id],
         )
         .map_err(internal)?;
         tx.execute(
             "UPDATE attempts SET finished_at=CURRENT_TIMESTAMP,outcome=?1 WHERE id=?2",
-            params![state, attempt.to_string()],
+            params![kind, attempt.to_string()],
         )
         .map_err(internal)?;
         tx.execute(
@@ -433,7 +496,7 @@ impl Store {
             params![state, id],
         )
         .map_err(internal)?;
-        audit_execution(&tx, attempt, kind, state, byte_count)?;
+        audit_execution(&tx, attempt, kind, kind, byte_count)?;
         tx.commit().map_err(internal)?;
         Ok(true)
     }
@@ -529,6 +592,12 @@ impl Store {
             .ok_or(StoreError::Conflict)?;
         require_scope(&tx, actor, &connection, Role::Administer)?;
         if retry {
+            let (kind, definition): (String, String) = tx.query_row("SELECT c.kind,rev.definition_json FROM requests r JOIN connections c ON c.id=r.connection_id JOIN operation_revisions rev ON rev.operation_id=r.operation_id AND rev.revision=r.revision WHERE r.id=?1", [id], |row| Ok((row.get(0)?,row.get(1)?))).map_err(internal)?;
+            let value: Value = serde_json::from_str(&definition).map_err(internal)?;
+            if matches!(OperationTemplate::parse(&kind, &value)?, OperationTemplate::Http(template) if template.effect == HttpEffect::ExternalWrite)
+            {
+                return Err(StoreError::Conflict);
+            }
             tx.execute("DELETE FROM result_metadata WHERE request_id=?1 AND json_extract(summary_json,'$.complete')=0",[id]).map_err(internal)?;
             tx.execute("UPDATE jobs SET state='ready',available_at=CURRENT_TIMESTAMP,attempt_id=NULL,lease_until=NULL,cancel_requested_at=NULL,final_reason=NULL WHERE request_id=?1 AND state='outcome_unknown'",[id]).map_err(internal)?;
             tx.execute("UPDATE requests SET state='queued' WHERE id=?1", [id])

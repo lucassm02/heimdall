@@ -3,6 +3,7 @@ use crate::{
     vault::{Vault, KEY_VERSION},
 };
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use sentry_connectors::http::HttpEndpoint;
 use sentry_domain::{IdentityKind, Role};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -78,7 +79,7 @@ pub struct ConnectionRecord {
     pub id: String,
     pub name: String,
     pub kind: &'static str,
-    pub endpoint: PgEndpoint,
+    pub endpoint: serde_json::Value,
     pub revoked: bool,
     pub test_target: bool,
 }
@@ -333,7 +334,55 @@ impl Store {
             id,
             name,
             kind: "postgres",
-            endpoint,
+            endpoint: serde_json::to_value(endpoint).map_err(internal)?,
+            revoked: false,
+            test_target,
+        })
+    }
+
+    pub fn create_http_connection(
+        &self,
+        owner: &Principal,
+        name: String,
+        endpoint: HttpEndpoint,
+        bearer: String,
+        test_target: bool,
+    ) -> Result<ConnectionRecord, StoreError> {
+        if !owner.has(Role::Administer) {
+            return Err(StoreError::Forbidden);
+        }
+        if name.trim().is_empty()
+            || name.len() > 100
+            || !endpoint.valid()
+            || bearer.is_empty()
+            || bearer.len() > 4096
+        {
+            return Err(StoreError::Invalid);
+        }
+        let bearer = Zeroizing::new(bearer);
+        let id = Uuid::new_v4().to_string();
+        let secret_id = Uuid::new_v4().to_string();
+        let encrypted = self
+            .vault
+            .encrypt(&secret_id, bearer.as_bytes())
+            .map_err(|_| StoreError::Unavailable)?;
+        let endpoint_json = serde_json::to_string(&endpoint).map_err(internal)?;
+        let mut db = self.db.connect().map_err(internal)?;
+        let tx = db.transaction().map_err(internal)?;
+        tx.execute(
+            "INSERT INTO secret_refs(id,encrypted_value,key_version) VALUES (?1,?2,?3)",
+            params![secret_id, encrypted, KEY_VERSION],
+        )
+        .map_err(internal)?;
+        tx.execute("INSERT INTO connections(id,owner_identity_id,kind,endpoint,scope_json,secret_ref_id,name,test_target) VALUES (?1,?2,'http',?3,'{}',?4,?5,?6)",params![id,owner.id,endpoint_json,secret_id,name,test_target]).map_err(internal)?;
+        tx.execute("INSERT INTO policies(id,version,connection_id,rules_json) VALUES (?1,1,?2,'{\"rules\":[]}')",params![format!("default:{id}"),id]).map_err(internal)?;
+        record_connection_event(&tx, &owner.id, &id, "connection_created")?;
+        tx.commit().map_err(internal)?;
+        Ok(ConnectionRecord {
+            id,
+            name,
+            kind: "http",
+            endpoint: serde_json::to_value(endpoint).map_err(internal)?,
             revoked: false,
             test_target,
         })
@@ -358,14 +407,31 @@ impl Store {
         {
             return Err(StoreError::NotFound);
         }
-        if kind != "postgres" {
-            return Err(StoreError::Unavailable);
-        }
-        let endpoint = serde_json::from_str(&endpoint).map_err(internal)?;
+        let endpoint = match kind.as_str() {
+            "postgres" => {
+                let parsed: PgEndpoint = serde_json::from_str(&endpoint).map_err(internal)?;
+                if !parsed.valid() {
+                    return Err(StoreError::Unavailable);
+                }
+                serde_json::to_value(parsed).map_err(internal)?
+            }
+            "http" => {
+                let parsed: HttpEndpoint = serde_json::from_str(&endpoint).map_err(internal)?;
+                if !parsed.valid() {
+                    return Err(StoreError::Unavailable);
+                }
+                serde_json::to_value(parsed).map_err(internal)?
+            }
+            _ => return Err(StoreError::Unavailable),
+        };
         Ok(ConnectionRecord {
             id: id.to_owned(),
             name,
-            kind: "postgres",
+            kind: if kind == "postgres" {
+                "postgres"
+            } else {
+                "http"
+            },
             endpoint,
             revoked: false,
             test_target,
@@ -522,7 +588,7 @@ impl Store {
 
     pub fn test_material(&self, id: &str) -> Result<(PgEndpoint, Zeroizing<String>), StoreError> {
         let connection = self.db.connect().map_err(internal)?;
-        let row: Option<(String, String, Vec<u8>, i64)> = connection.query_row("SELECT c.endpoint, s.id, s.encrypted_value, s.key_version FROM connections c JOIN secret_refs s ON s.id = c.secret_ref_id WHERE c.id = ?1 AND c.revoked_at IS NULL AND s.revoked_at IS NULL", [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).optional().map_err(internal)?;
+        let row: Option<(String, String, Vec<u8>, i64)> = connection.query_row("SELECT c.endpoint, s.id, s.encrypted_value, s.key_version FROM connections c JOIN secret_refs s ON s.id = c.secret_ref_id WHERE c.id = ?1 AND c.kind='postgres' AND c.revoked_at IS NULL AND s.revoked_at IS NULL", [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).optional().map_err(internal)?;
         let Some((endpoint_json, secret_id, encrypted, key_version)) = row else {
             return Err(StoreError::NotFound);
         };
@@ -537,6 +603,27 @@ impl Store {
         let password =
             String::from_utf8(cleartext.to_vec()).map_err(|_| StoreError::Unavailable)?;
         Ok((endpoint, Zeroizing::new(password)))
+    }
+
+    pub fn http_material(&self, id: &str) -> Result<(HttpEndpoint, Zeroizing<String>), StoreError> {
+        let connection = self.db.connect().map_err(internal)?;
+        let row: Option<(String, String, Vec<u8>, i64)> = connection.query_row("SELECT c.endpoint,s.id,s.encrypted_value,s.key_version FROM connections c JOIN secret_refs s ON s.id=c.secret_ref_id WHERE c.id=?1 AND c.kind='http' AND c.revoked_at IS NULL AND s.revoked_at IS NULL", [id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional().map_err(internal)?;
+        let Some((endpoint_json, secret_id, encrypted, key_version)) = row else {
+            return Err(StoreError::NotFound);
+        };
+        if key_version != KEY_VERSION {
+            return Err(StoreError::Unavailable);
+        }
+        let endpoint: HttpEndpoint = serde_json::from_str(&endpoint_json).map_err(internal)?;
+        if !endpoint.valid() {
+            return Err(StoreError::Unavailable);
+        }
+        let cleartext = self
+            .vault
+            .decrypt(&secret_id, &encrypted)
+            .map_err(|_| StoreError::Unavailable)?;
+        let bearer = String::from_utf8(cleartext.to_vec()).map_err(|_| StoreError::Unavailable)?;
+        Ok((endpoint, Zeroizing::new(bearer)))
     }
 
     pub fn history(

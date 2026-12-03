@@ -1,6 +1,10 @@
 export type OperatorProfile = { id: string; kind: 'operator'; roles: string[] }
-export type Connection = { id: string; name: string; kind: string; endpoint: { host: string; port: number; database: string; username: string }; revoked: boolean; test_target: boolean }
-export type Template = { table: string; columns: string[]; aliases?: Record<string, string>; parameters: { name: string; column: string; kind: string; min?: number | null; max?: number | null; max_length?: number | null }[]; limit: number; max_runtime_seconds?: number; transform_version?: number; transform?: Record<string, unknown> }
+export type PgEndpoint = { host: string; port: number; database: string; username: string }
+export type HttpEndpoint = { scheme: string; host: string; port: number; base_path: string }
+export type Connection = { id: string; name: string; kind: string; endpoint: PgEndpoint | HttpEndpoint; revoked: boolean; test_target: boolean }
+export type PgTemplate = { table: string; columns: string[]; aliases?: Record<string, string>; parameters: { name: string; column: string; kind: string; min?: number | null; max?: number | null; max_length?: number | null }[]; limit: number; max_runtime_seconds?: number; transform_version?: number; transform?: Record<string, unknown> }
+export type HttpTemplate = { method: 'get' | 'post'; path: string; headers: Record<string, string>; parameters: { name: string; kind: string; max_length?: number | null }[]; response_fields: string[]; max_request_bytes: number; max_response_bytes: number; timeout_ms: number; effect: 'read' | 'external_write'; send_idempotency_key: boolean }
+export type Template = PgTemplate | HttpTemplate
 export type Operation = { id: string; connection_id: string; name: string; current_revision: number; template: Template }
 export type Policy = { rules: unknown[]; result?: Record<string, unknown> }
 export type PolicyView = { version: number; policy: Policy }

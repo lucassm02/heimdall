@@ -1,12 +1,13 @@
 //! Segregated, bounded execution of an operation revision against a test target.
 use crate::{
     operations::require_scope,
-    operations::ReadTemplate,
+    operations::OperationTemplate,
     policy::PolicySet,
     risk::{self, RiskReport},
     store::{PgEndpoint, Principal, Store, StoreError},
 };
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use sentry_connectors::http::{HttpEffect, HttpEndpoint, HttpTemplate};
 use sentry_domain::{inspector::ResultPolicy, ReadOutcome, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -25,13 +26,18 @@ pub struct SimulationMaterial {
     pub source_connection_id: String,
     pub test_connection_id: String,
     pub policy_version: i64,
-    pub endpoint: PgEndpoint,
+    pub target: SimulationTarget,
     pub password: Zeroizing<String>,
     pub template: Value,
     pub parameters: Value,
     pub result_policy: ResultPolicy,
     pub sampled_limit: u32,
     pub risk: RiskReport,
+}
+
+pub enum SimulationTarget {
+    Postgres(PgEndpoint),
+    Http(HttpEndpoint),
 }
 
 #[derive(Serialize)]
@@ -61,47 +67,83 @@ impl Store {
             return Err(StoreError::Forbidden);
         }
         let db = self.db.connect().map_err(|_| StoreError::Internal)?;
-        let source: Option<(String, String, String, i64)> = db
-            .query_row("SELECT c.id,c.endpoint,r.definition_json,o.current_revision FROM operations o JOIN connections c ON c.id=o.connection_id JOIN operation_revisions r ON r.operation_id=o.id AND r.revision=?2 WHERE o.id=?1 AND c.revoked_at IS NULL", params![operation_id,revision], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))
+        let source: Option<(String, String, String, i64, String)> = db
+            .query_row("SELECT c.id,c.endpoint,r.definition_json,o.current_revision,c.kind FROM operations o JOIN connections c ON c.id=o.connection_id JOIN operation_revisions r ON r.operation_id=o.id AND r.revision=?2 WHERE o.id=?1 AND c.revoked_at IS NULL", params![operation_id,revision], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)))
             .optional()
             .map_err(|_| StoreError::Internal)?;
-        let Some((source_connection_id, source_endpoint_json, definition, current)) = source else {
+        let Some((source_connection_id, source_endpoint_json, definition, current, kind)) = source
+        else {
             return Err(StoreError::NotFound);
         };
         if current != revision {
             return Err(StoreError::Conflict);
         }
         self.connection(actor, &source_connection_id)?;
-        let test: Option<(String, bool)> = db
+        let test: Option<(String, bool, String)> = db
             .query_row(
-                "SELECT endpoint,test_target FROM connections WHERE id=?1 AND revoked_at IS NULL",
+                "SELECT endpoint,test_target,kind FROM connections WHERE id=?1 AND revoked_at IS NULL",
                 [&input.test_connection_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(|_| StoreError::Internal)?;
-        let Some((test_endpoint_json, true)) = test else {
+        let Some((test_endpoint_json, true, test_kind)) = test else {
             return Err(StoreError::Invalid);
         };
+        if test_kind != kind {
+            return Err(StoreError::Invalid);
+        }
         self.connection(actor, &input.test_connection_id)?;
-        let source_endpoint: PgEndpoint =
-            serde_json::from_str(&source_endpoint_json).map_err(|_| StoreError::Internal)?;
-        let endpoint: PgEndpoint =
-            serde_json::from_str(&test_endpoint_json).map_err(|_| StoreError::Internal)?;
-        if source_connection_id == input.test_connection_id
-            || source_endpoint.port == endpoint.port
-                && source_endpoint.database == endpoint.database
-        {
+        if source_connection_id == input.test_connection_id {
             return Err(StoreError::Invalid);
         }
-        let mut template: ReadTemplate =
-            serde_json::from_str(&definition).map_err(|_| StoreError::Internal)?;
-        if !template.valid() || !template.accepts(&input.parameters) {
+        let value: Value = serde_json::from_str(&definition).map_err(|_| StoreError::Internal)?;
+        let template = OperationTemplate::parse(&kind, &value)?;
+        if !template.accepts(&input.parameters) {
             return Err(StoreError::Invalid);
         }
-        let risk = risk::analyze("postgres", &template);
-        let sampled_limit = template.limit.min(1000);
-        template.limit = sampled_limit;
+        let (target, template, risk, sampled_limit) = match template {
+            OperationTemplate::Postgres(mut template) => {
+                let source: PgEndpoint = serde_json::from_str(&source_endpoint_json)
+                    .map_err(|_| StoreError::Internal)?;
+                let endpoint: PgEndpoint =
+                    serde_json::from_str(&test_endpoint_json).map_err(|_| StoreError::Internal)?;
+                if source.host == endpoint.host
+                    && source.port == endpoint.port
+                    && source.database == endpoint.database
+                {
+                    return Err(StoreError::Invalid);
+                }
+                let risk = risk::analyze("postgres", &template);
+                let sampled_limit = template.limit.min(1000);
+                template.limit = sampled_limit;
+                (
+                    SimulationTarget::Postgres(endpoint),
+                    serde_json::to_value(template).map_err(|_| StoreError::Internal)?,
+                    risk,
+                    sampled_limit,
+                )
+            }
+            OperationTemplate::Http(template) => {
+                let source: HttpEndpoint = serde_json::from_str(&source_endpoint_json)
+                    .map_err(|_| StoreError::Internal)?;
+                let endpoint: HttpEndpoint =
+                    serde_json::from_str(&test_endpoint_json).map_err(|_| StoreError::Internal)?;
+                if source.scheme == endpoint.scheme
+                    && source.host == endpoint.host
+                    && source.port == endpoint.port
+                {
+                    return Err(StoreError::Invalid);
+                }
+                let risk = risk::analyze_http(&template);
+                (
+                    SimulationTarget::Http(endpoint),
+                    serde_json::to_value(template).map_err(|_| StoreError::Internal)?,
+                    risk,
+                    1,
+                )
+            }
+        };
         let (policy_version, policy_json): (i64, String) = db
             .query_row("SELECT version,rules_json FROM policies WHERE connection_id=?1 ORDER BY version DESC LIMIT 1", [&source_connection_id], |row| Ok((row.get(0)?,row.get(1)?)))
             .map_err(|_| StoreError::Internal)?;
@@ -110,16 +152,19 @@ impl Store {
         if !policy.valid() {
             return Err(StoreError::Unavailable);
         }
-        let (_, password) = self.test_material(&input.test_connection_id)?;
+        let password = match &target {
+            SimulationTarget::Postgres(_) => self.test_material(&input.test_connection_id)?.1,
+            SimulationTarget::Http(_) => self.http_material(&input.test_connection_id)?.1,
+        };
         Ok(SimulationMaterial {
             operation_id: operation_id.into(),
             revision,
             source_connection_id,
             test_connection_id: input.test_connection_id,
             policy_version,
-            endpoint,
+            target,
             password,
-            template: serde_json::to_value(template).map_err(|_| StoreError::Internal)?,
+            template,
             parameters: input.parameters,
             result_policy: policy.result,
             sampled_limit,
@@ -155,6 +200,9 @@ impl Store {
             return Err(StoreError::Conflict);
         }
         let id = Uuid::new_v4().to_string();
+        let external_write = matches!(&material.target, SimulationTarget::Http(_))
+            && serde_json::from_value::<HttpTemplate>(material.template.clone())
+                .is_ok_and(|template| template.effect == HttpEffect::ExternalWrite);
         let verdict = SimulationVerdict {
             id: id.clone(),
             operation_id: material.operation_id.clone(),
@@ -164,13 +212,21 @@ impl Store {
             outcome,
             inspected_rows,
             sampled_limit: material.sampled_limit,
-            predicted_effect: "read_only_on_test_target",
+            predicted_effect: if external_write {
+                "external_write_on_test_target"
+            } else {
+                "read_only_on_test_target"
+            },
             risk: material.risk.clone(),
-            unknowns: vec![
-                "production_row_distribution",
-                "production_planner_cost",
-                "future_external_state",
-            ],
+            unknowns: if external_write {
+                vec!["production_external_state", "remote_commit_after_timeout"]
+            } else {
+                vec![
+                    "production_row_distribution",
+                    "production_planner_cost",
+                    "future_external_state",
+                ]
+            },
         };
         tx.execute("INSERT INTO simulation_runs(id,operation_id,revision,test_connection_id,actor_id,verdict_json) VALUES (?1,?2,?3,?4,?5,?6)", params![id,material.operation_id,material.revision,material.test_connection_id,actor.id,serde_json::to_string(&verdict).map_err(|_| StoreError::Internal)?]).map_err(|_| StoreError::Internal)?;
         tx.execute("INSERT INTO audit_events(id,correlation_id,actor_id,kind,connection_id,details_json,outcome) VALUES (?1,?2,?3,'operation_simulated',?4,?5,?6)",params![Uuid::new_v4().to_string(),id,actor.id,material.source_connection_id,serde_json::json!({"operation_id":material.operation_id,"revision":material.revision,"test_connection_id":material.test_connection_id}).to_string(),format!("{outcome:?}")]).map_err(|_| StoreError::Internal)?;

@@ -1,8 +1,8 @@
 use crate::{
     mcp,
-    operations::{OperationRecord, PolicyRecord, ReadTemplate, RequestRecord, SubmitInput},
+    operations::{OperationRecord, PolicyRecord, RequestRecord, SubmitInput},
     policy::PolicySet,
-    simulation::{SimulateInput, SimulationVerdict},
+    simulation::{SimulateInput, SimulationTarget, SimulationVerdict},
     store::{
         ConnectionRecord, HistoryRecord, IdentityRecord, PgEndpoint, Principal, Store, StoreError,
     },
@@ -26,6 +26,7 @@ use axum::{
     Json, Router,
 };
 use futures_util::stream;
+use sentry_connectors::http::HttpEndpoint;
 use sentry_domain::{ErrorCode, ErrorResponse, IdentityKind, Role, CONTRACT_VERSION};
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
@@ -295,10 +296,16 @@ async fn revoke_session(
 #[derive(Deserialize)]
 struct NewConnection {
     name: String,
-    endpoint: PgEndpoint,
+    endpoint: serde_json::Value,
     password: String,
+    #[serde(default = "default_postgres_kind")]
+    kind: String,
     #[serde(default)]
     test_target: bool,
+}
+
+fn default_postgres_kind() -> String {
+    "postgres".into()
 }
 
 async fn create_connection(
@@ -308,12 +315,28 @@ async fn create_connection(
 ) -> Result<(StatusCode, Json<ConnectionRecord>), ApiError> {
     let actor = administrator(&state, &headers).await?;
     let body = parse_body(body)?;
-    let record = run(state.store, move |store| {
-        if body.test_target {
-            store.create_test_connection(&actor, body.name, body.endpoint, body.password)
-        } else {
-            store.create_connection(&actor, body.name, body.endpoint, body.password)
+    let record = run(state.store, move |store| match body.kind.as_str() {
+        "postgres" => {
+            let endpoint: PgEndpoint =
+                serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
+            if body.test_target {
+                store.create_test_connection(&actor, body.name, endpoint, body.password)
+            } else {
+                store.create_connection(&actor, body.name, endpoint, body.password)
+            }
         }
+        "http" => {
+            let endpoint: HttpEndpoint =
+                serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
+            store.create_http_connection(
+                &actor,
+                body.name,
+                endpoint,
+                body.password,
+                body.test_target,
+            )
+        }
+        _ => Err(StoreError::Invalid),
     })
     .await?;
     Ok((StatusCode::CREATED, Json(record)))
@@ -393,7 +416,18 @@ async fn test_connection(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<TestResponse>, ApiError> {
-    administrator(&state, &headers).await?;
+    let actor = administrator(&state, &headers).await?;
+    let kind = run(state.store.clone(), {
+        let id = id.clone();
+        move |store| store.connection(&actor, &id).map(|record| record.kind)
+    })
+    .await?;
+    if kind != "postgres" {
+        return Err(ApiError {
+            status: StatusCode::NOT_IMPLEMENTED,
+            code: ErrorCode::Unavailable,
+        });
+    }
     let (endpoint, password) =
         run(state.store.clone(), move |store| store.test_material(&id)).await?;
     if !endpoint.is_loopback() {
@@ -636,7 +670,7 @@ async fn reconcile_request(
 #[derive(Deserialize)]
 struct NewOperation {
     name: String,
-    template: ReadTemplate,
+    template: serde_json::Value,
 }
 
 async fn create_operation(
@@ -648,7 +682,7 @@ async fn create_operation(
     let actor = administrator(&state, &headers).await?;
     let body = parse_body(body)?;
     let record = run(state.store, move |store| {
-        store.create_operation(&actor, &id, &body.name, body.template)
+        store.create_operation_definition(&actor, &id, &body.name, body.template)
     })
     .await?;
     Ok((StatusCode::CREATED, Json(record)))
@@ -658,12 +692,12 @@ async fn revise_operation(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    body: Result<Json<ReadTemplate>, JsonRejection>,
+    body: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Result<(StatusCode, Json<OperationRecord>), ApiError> {
     let actor = administrator(&state, &headers).await?;
     let template = parse_body(body)?;
     let record = run(state.store, move |store| {
-        store.revise_operation(&actor, &id, template)
+        store.revise_operation_definition(&actor, &id, template)
     })
     .await?;
     Ok((StatusCode::CREATED, Json(record)))
@@ -687,20 +721,35 @@ async fn simulate_operation(
         .map_err(|_| ApiError::from(StoreError::Unavailable))?
         .as_secs() as i64
         + 15;
-    let (outcome, rows) = state
-        .worker
-        .lock()
-        .await
-        .simulate_read(
-            prepared.endpoint.clone(),
-            prepared.password.clone(),
-            prepared.template.clone(),
-            prepared.parameters.clone(),
-            prepared.result_policy.clone(),
-            deadline_epoch,
-        )
-        .await
-        .map_err(|_| ApiError::from(StoreError::Unavailable))?;
+    let mut worker = state.worker.lock().await;
+    let simulated = match &prepared.target {
+        SimulationTarget::Postgres(endpoint) => {
+            worker
+                .simulate_read(
+                    endpoint.clone(),
+                    prepared.password.clone(),
+                    prepared.template.clone(),
+                    prepared.parameters.clone(),
+                    prepared.result_policy.clone(),
+                    deadline_epoch,
+                )
+                .await
+        }
+        SimulationTarget::Http(endpoint) => {
+            worker
+                .simulate_http(
+                    endpoint.clone(),
+                    prepared.password.clone(),
+                    prepared.template.clone(),
+                    prepared.parameters.clone(),
+                    prepared.result_policy.clone(),
+                    deadline_epoch,
+                )
+                .await
+        }
+    };
+    let (outcome, rows) = simulated.map_err(|_| ApiError::from(StoreError::Unavailable))?;
+    drop(worker);
     let verdict = run(state.store, move |store| {
         store.record_simulation(&actor, &prepared, outcome, rows)
     })

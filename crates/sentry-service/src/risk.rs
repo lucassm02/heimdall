@@ -1,5 +1,6 @@
 //! Deterministic advisory analysis. Authorization remains in the policy engine.
 use crate::operations::ReadTemplate;
+use sentry_connectors::http::{HttpEffect, HttpTemplate};
 use sentry_domain::transform::Transform;
 use serde::Serialize;
 
@@ -66,6 +67,49 @@ pub fn analyze(connector_kind: &str, template: &ReadTemplate) -> RiskReport {
         limitations: vec![
             "postgres_planner_cost_and_row_distribution_are_not_predicted",
             "read_only_does_not_guarantee_low_load_or_low_data_sensitivity",
+        ],
+    }
+}
+
+pub fn analyze_http(template: &HttpTemplate) -> RiskReport {
+    if !template.valid() {
+        return RiskReport {
+            version: 1,
+            capacity: "unknown",
+            scope: "unknown",
+            effect: "unknown",
+            level: "unclassified",
+            classified: false,
+            reasons: vec!["unsupported_http_template"],
+            limitations: vec!["unclassified_operations_require_explicit_policy_review"],
+        };
+    }
+    let write = template.effect == HttpEffect::ExternalWrite;
+    RiskReport {
+        version: 1,
+        capacity: if write { "write" } else { "read" },
+        scope: "fixed_http_path",
+        effect: if write {
+            "external_write"
+        } else {
+            "remote_read"
+        },
+        level: if write {
+            "high"
+        } else if template.max_response_bytes > 65_536 {
+            "medium"
+        } else {
+            "low"
+        },
+        classified: true,
+        reasons: if write {
+            vec!["remote_side_effect"]
+        } else {
+            vec!["remote_api_call"]
+        },
+        limitations: vec![
+            "remote_service_idempotency_is_not_verified",
+            "remote_cost_and_side_effects_are_not_predicted",
         ],
     }
 }
