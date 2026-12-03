@@ -17,12 +17,14 @@ Open `http://127.0.0.1:8080/console/`. The default static directory is `console/
 
 The token stays in the current browser session's storage, never in the URL. The console reads scoped connection, operation and request views; source parameters are replaced by protected-name indicators. A completed result preview calls the same inspected `/page` endpoint as an agent. The request drawer follows SSE progress with an `after` sequence cursor, and reloads durable events after reconnecting. In-app and browser notifications for approval and failure are deduplicated by request ID and state.
 
-## Desktop
+## Desktop (Windows and Linux)
 
-Install [Tauri 2 prerequisites](https://v2.tauri.app/start/prerequisites/) for the target platform, start the gateway with its console assets, then run:
+The desktop app is the self-contained product: it bundles the gateway, the worker and this console, runs the gateway for the current user and stays in the system tray. No administrator rights, WSL or Docker are needed. Install the Windows NSIS installer or the Linux `.deb`/AppImage built by the **Desktop builds** workflow (Actions tab, or the release workflow).
 
-```sh
-cargo run --manifest-path console/src-tauri/Cargo.toml
-```
+On first launch it creates the vault key and the administrator through the gateway itself (`sentry-service init-key` and `sentry-service bootstrap <token-file>`), so both land in new owner-only files: mode `0600` on Linux, a protected DACL for the user and SYSTEM on Windows. Data lives in the per-user application data directory (`%LOCALAPPDATA%\dev.sentry.gateway.console` on Windows, `~/.local/share/dev.sentry.gateway.console` on Linux), with `gateway.log` beside it. The console window opens signed in; closing it hides it to the tray, and **Sair e parar o gateway** stops both. The operator token is renewed after 30 days, before its 90-day expiry.
 
-The desktop defaults to `http://127.0.0.1:8080/console/`. Its Rust process is only a webview shell; the gateway remains the owner of jobs and persistence. The Linux compile gate is `cargo check --manifest-path console/src-tauri/Cargo.toml --locked` with WebKitGTK 4.1 development packages installed. Application bundles and code signing are part of the release spec.
+The tray polls the gateway every five seconds. Each new request awaiting approval raises a native notification with the agent, operation, connection and the agent's declared purpose; failures raise one too. Parameter values are never put in notifications, because the notification centre keeps history and can show on the lock screen. The tray menu lists pending approvals; choosing one opens the console on that request (`#request=<id>`). Approval itself stays in the console. **Iniciar com o sistema** starts the app minimised at login.
+
+The gateway listens on `127.0.0.1:8080`, so local MCP clients use `http://127.0.0.1:8080/mcp` with the operator or an agent token. On Windows the gateway confines each worker in a Job Object (committed-memory cap, 30 s of user CPU, no child processes, terminated with the gateway) in place of Unix `setrlimit`.
+
+For development, stage the two binaries as `src-tauri/binaries/sentry-{service,worker}-<target-triple>[.exe]` and run `cargo tauri dev` from `console/`. The Linux compile gate needs WebKitGTK 4.1 and the AppIndicator development packages.

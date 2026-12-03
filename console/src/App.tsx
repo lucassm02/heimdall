@@ -178,6 +178,18 @@ function App() {
       .then(([items, runs]) => { setRevisions(items); setSimulationHistory(runs) })
       .catch(() => setNotice('Falha ao carregar revisões.'))
   }, [token, editing, operations])
+  // The desktop tray opens `#request=<id>` to show that request's details.
+  useEffect(() => {
+    if (!token) return
+    const fromHash = () => {
+      const id = new URLSearchParams(window.location.hash.slice(1)).get('request')
+      if (id) { setDetail(null); setEvents([]); setPreview(null); setSelected(id) }
+    }
+    fromHash()
+    window.addEventListener('hashchange', fromHash)
+    return () => window.removeEventListener('hashchange', fromHash)
+  }, [token])
+
   useEffect(() => {
     if (!token || !selected) return
     const controller = new AbortController()
