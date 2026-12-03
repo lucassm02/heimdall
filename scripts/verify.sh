@@ -29,6 +29,9 @@ if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   if [[ -z "${SENTRY_TEST_OPENSEARCH_PORT:-}" ]]; then
     ignored_args+=(--skip elasticsearch::tests::real_opensearch)
   fi
+  if [[ -z "${SENTRY_TEST_GRAPHQL_PORT:-}" ]]; then
+    ignored_args+=(--skip graphql::)
+  fi
   cargo test -p sentry-connectors -- "${ignored_args[@]}"
 fi
 cargo build --workspace

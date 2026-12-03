@@ -3,6 +3,7 @@ use crate::operations::ReadTemplate;
 use sentry_connectors::cassandra::CassandraTemplate;
 use sentry_connectors::dynamodb::DynamoTemplate;
 use sentry_connectors::elasticsearch::ElasticsearchTemplate;
+use sentry_connectors::graphql::GraphQlTemplate;
 use sentry_connectors::http::{HttpEffect, HttpTemplate};
 use sentry_connectors::key_value::{KeyValueTemplate, Protocol};
 use sentry_connectors::mongo::MongoTemplate;
@@ -418,6 +419,38 @@ pub fn analyze_elasticsearch(template: &ElasticsearchTemplate) -> RiskReport {
             "query_cost_depends_on_index_and_shards",
             "terms_buckets_may_be_partial",
             "from_size_pagination_has_no_snapshot_consistency",
+        ],
+    }
+}
+
+pub fn analyze_graphql(template: &GraphQlTemplate) -> RiskReport {
+    if !template.valid() {
+        return RiskReport {
+            version: 1,
+            capacity: "unknown",
+            scope: "unknown",
+            effect: "unknown",
+            level: "unclassified",
+            classified: false,
+            reasons: vec!["unsupported_graphql_template"],
+            limitations: vec!["unclassified_operations_require_explicit_policy_review"],
+        };
+    }
+    RiskReport {
+        version: 1,
+        capacity: "read",
+        scope: "root_field",
+        effect: "remote_query",
+        level: if template.limit > 100 {
+            "medium"
+        } else {
+            "low"
+        },
+        classified: true,
+        reasons: vec!["bounded_generated_query"],
+        limitations: vec![
+            "resolver_side_effects_and_cost_cannot_be_verified",
+            "remote_server_must_enforce_the_requested_limit",
         ],
     }
 }

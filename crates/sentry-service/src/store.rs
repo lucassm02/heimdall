@@ -6,6 +6,7 @@ use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use sentry_connectors::cassandra::CassandraEndpoint;
 use sentry_connectors::dynamodb::DynamoEndpoint;
 use sentry_connectors::elasticsearch::ElasticsearchEndpoint;
+use sentry_connectors::graphql::GraphQlEndpoint;
 use sentry_connectors::http::HttpEndpoint;
 use sentry_connectors::key_value::KeyValueEndpoint;
 use sentry_connectors::mongo::MongoEndpoint;
@@ -485,6 +486,32 @@ impl Store {
         )
     }
 
+    pub fn create_graphql_connection(
+        &self,
+        owner: &Principal,
+        name: String,
+        endpoint: GraphQlEndpoint,
+        bearer: String,
+        test_target: bool,
+    ) -> Result<ConnectionRecord, StoreError> {
+        if !endpoint.valid() || (endpoint.bearer && (bearer.is_empty() || bearer.len() > 4096)) {
+            return Err(StoreError::Invalid);
+        }
+        let secret = if endpoint.bearer {
+            bearer
+        } else {
+            "graphql-local".into()
+        };
+        self.create_secret_connection(
+            owner,
+            name,
+            "graphql",
+            serde_json::to_value(endpoint).map_err(internal)?,
+            secret,
+            test_target,
+        )
+    }
+
     pub fn create_sqlite_connection(
         &self,
         owner: &Principal,
@@ -701,6 +728,13 @@ impl Store {
                 }
                 serde_json::to_value(parsed).map_err(internal)?
             }
+            "graphql" => {
+                let parsed: GraphQlEndpoint = serde_json::from_str(&endpoint).map_err(internal)?;
+                if !parsed.valid() {
+                    return Err(StoreError::Unavailable);
+                }
+                serde_json::to_value(parsed).map_err(internal)?
+            }
             "sqlite" => {
                 let parsed: SqliteEndpoint = serde_json::from_str(&endpoint).map_err(internal)?;
                 let root = std::env::var("SENTRY_SQLITE_ALLOWED_ROOT")
@@ -745,6 +779,7 @@ impl Store {
                 "oracle" => "oracle",
                 "cassandra" => "cassandra",
                 "dynamodb" => "dynamodb",
+                "graphql" => "graphql",
                 "sqlite" => "sqlite",
                 "mongo" => "mongo",
                 "redis" => "redis",
@@ -1070,6 +1105,30 @@ impl Store {
         let password =
             String::from_utf8(cleartext.to_vec()).map_err(|_| StoreError::Unavailable)?;
         Ok((endpoint, Zeroizing::new(password)))
+    }
+
+    pub fn graphql_material(
+        &self,
+        id: &str,
+    ) -> Result<(GraphQlEndpoint, Zeroizing<String>), StoreError> {
+        let connection = self.db.connect().map_err(internal)?;
+        let row: Option<(String, String, Vec<u8>, i64)> = connection.query_row("SELECT c.endpoint,s.id,s.encrypted_value,s.key_version FROM connections c JOIN secret_refs s ON s.id=c.secret_ref_id WHERE c.id=?1 AND c.kind='graphql' AND c.revoked_at IS NULL AND s.revoked_at IS NULL", [id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional().map_err(internal)?;
+        let Some((endpoint_json, secret_id, encrypted, key_version)) = row else {
+            return Err(StoreError::NotFound);
+        };
+        if key_version != KEY_VERSION {
+            return Err(StoreError::Unavailable);
+        }
+        let endpoint: GraphQlEndpoint = serde_json::from_str(&endpoint_json).map_err(internal)?;
+        if !endpoint.valid() {
+            return Err(StoreError::Unavailable);
+        }
+        let cleartext = self
+            .vault
+            .decrypt(&secret_id, &encrypted)
+            .map_err(|_| StoreError::Unavailable)?;
+        let bearer = String::from_utf8(cleartext.to_vec()).map_err(|_| StoreError::Unavailable)?;
+        Ok((endpoint, Zeroizing::new(bearer)))
     }
 
     pub fn history(

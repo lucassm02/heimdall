@@ -83,7 +83,7 @@ jobs:
           SENTRY_TEST_MONGO_CONTAINER: ${{ job.services.mongo.id }}
       - name: Seed key-value conformance fixtures
         run: bash scripts/key_value_fixture.sh
-      - run: 'cargo test -p sentry-connectors -- --ignored --skip mysql:: --skip oracle:: --skip cassandra:: --skip dynamodb:: --skip elasticsearch::tests::real_elasticsearch --skip elasticsearch::tests::real_opensearch'
+      - run: 'cargo test -p sentry-connectors -- --ignored --skip mysql:: --skip oracle:: --skip cassandra:: --skip dynamodb:: --skip elasticsearch::tests::real_elasticsearch --skip elasticsearch::tests::real_opensearch --skip graphql::'
       - run: cargo build --workspace
       - name: Smoke test service and persistence
         run: bash scripts/smoke.sh
@@ -412,3 +412,50 @@ jobs:
       - run: cargo test -p sentry-connectors elasticsearch::tests::real_opensearch_enforces_projection_pagination_and_aggregation -- --ignored
       - run: cargo build --workspace
       - run: bash scripts/smoke.sh
+
+  graphql:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: sentry_test
+          POSTGRES_PASSWORD: sentry_test
+          POSTGRES_DB: sentry_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sentry_test -d sentry_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      SENTRY_TEST_PG_URL: postgres://sentry_test:sentry_test@127.0.0.1:5432/sentry_test
+      SENTRY_TEST_GRAPHQL_PORT: 18084
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci && npm run build && npm run lint
+        working-directory: console
+      - run: npm ci
+        working-directory: fixtures/graphql
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - name: GraphQL conformance and API smoke
+        run: |
+          node fixtures/graphql/server.js &
+          fixture_pid=$!
+          trap 'kill "$fixture_pid" 2>/dev/null || true' EXIT
+          for i in {1..50}; do
+            if curl -fsS http://127.0.0.1:18084/health >/dev/null; then break; fi
+            sleep 0.1
+          done
+          curl -fsS http://127.0.0.1:18084/health
+          cargo test -p sentry-connectors graphql::tests::real_graphql_query_masks_and_rejects_errors -- --ignored
+          cargo build --workspace
+          bash scripts/smoke.sh

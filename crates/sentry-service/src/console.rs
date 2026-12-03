@@ -203,6 +203,14 @@ fn review_template(
                 risk::analyze_elasticsearch(&template),
             ))
         }
+        OperationTemplate::GraphQl(template) => Ok((
+            template
+                .arguments
+                .iter()
+                .map(|item| item.name.clone())
+                .collect(),
+            risk::analyze_graphql(&template),
+        )),
     }
 }
 

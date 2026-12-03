@@ -819,6 +819,29 @@ if [[ -n "${SENTRY_TEST_DYNAMODB_PORT:-}" ]]; then
   dynamodb_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$dynamodb_request_id/page?limit=10&max_bytes=4096")
   [[ "$dynamodb_revoked_status" == 404 ]]
 fi
+if [[ -n "${SENTRY_TEST_GRAPHQL_PORT:-}" ]]; then
+  graphql_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"kind\":\"graphql\",\"name\":\"Controlled GraphQL\",\"endpoint\":{\"host\":\"127.0.0.1\",\"port\":$SENTRY_TEST_GRAPHQL_PORT,\"path\":\"/graphql\",\"bearer\":true},\"password\":\"sentry-graphql-token\"}" http://127.0.0.1:18080/v1/connections)
+  graphql_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$graphql_connection")
+  [[ -n "$graphql_connection_id" && "$graphql_connection" == *'"kind":"graphql"'* ]]
+  graphql_test=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$graphql_connection_id/test)
+  [[ "$graphql_test" == '{"ok":true}' ]]
+  curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$graphql_connection_id/grants >/dev/null
+  graphql_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"GraphQL orders","template":{"root_field":"orders","limit_argument":"limit","arguments":[{"name":"customer_id","kind":"integer","max_length":null}],"fields":[{"name":"status","kind":"text"},{"name":"paid","kind":"boolean"}],"limit":10,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$graphql_connection_id/operations)
+  graphql_operation_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$graphql_operation")
+  [[ -n "$graphql_operation_id" ]]
+  graphql_unsafe_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Unsafe GraphQL","template":{"root_field":"__schema","limit_argument":"limit","arguments":[],"fields":[{"name":"status","kind":"text"}],"limit":10,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$graphql_connection_id/operations)
+  [[ "$graphql_unsafe_status" == 400 ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$graphql_operation_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$graphql_connection_id/policy >/dev/null
+  graphql_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$graphql_connection_id\",\"operation_id\":\"$graphql_operation_id\",\"revision\":1,\"parameters\":{\"customer_id\":7},\"purpose\":\"graphql smoke\",\"idempotency_key\":\"graphql-get\",\"deadline_epoch\":$(( $(date +%s) + 9 ))}"
+  graphql_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$graphql_body" http://127.0.0.1:18080/v1/requests)
+  graphql_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$graphql_request")
+  wait_http_state "$graphql_request_id" completed
+  graphql_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$graphql_request_id/page?limit=10&max_bytes=4096")
+  [[ "$graphql_page" == *'"status":"paid"'* && "$graphql_page" == *'"status":"pending"'* && "$graphql_page" == *'"paid":true'* ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$graphql_connection_id/revoke >/dev/null
+  graphql_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$graphql_request_id/page?limit=10&max_bytes=4096")
+  [[ "$graphql_revoked_status" == 404 ]]
+fi
 if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   curl --silent --max-time 3 --limit-rate 16 -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/results/$listing_request_id/stream >/dev/null &
   slow_consumer_pid=$!
