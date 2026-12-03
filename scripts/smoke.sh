@@ -2,6 +2,7 @@
 set -euo pipefail
 
 smoke_dir=$(mktemp -d)
+build_dir="${CARGO_TARGET_DIR:-$PWD/target}/debug"
 smoke_pid=''
 http_pid=''
 http_test_pid=''
@@ -39,10 +40,10 @@ db.executescript("CREATE TABLE orders(id INTEGER PRIMARY KEY, customer_id INTEGE
 db.close()
 PY
 export SENTRY_BIND='127.0.0.1:18080'
-export SENTRY_WORKER_BIN="$PWD/target/debug/sentry-worker"
+export SENTRY_WORKER_BIN="$build_dir/sentry-worker"
 export SENTRY_MASTER_KEY_B64
 SENTRY_MASTER_KEY_B64=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
-"$PWD/target/debug/sentry-service" bootstrap >"$smoke_dir/bootstrap"
+"$build_dir/sentry-service" bootstrap >"$smoke_dir/bootstrap"
 admin_token=$(sed -n 's/.* token=\([[:xdigit:]]*\)$/\1/p' "$smoke_dir/bootstrap")
 [[ ${#admin_token} -eq 64 ]]
 ln -s "$SENTRY_DATA_DIR/sentry.db" "$SENTRY_SQLITE_ALLOWED_ROOT/internal-alias.db"
@@ -58,7 +59,7 @@ source.close()
 PY
 
 start_service() {
-  "$PWD/target/debug/sentry-service" >"$smoke_dir/service.log" 2>&1 &
+  "$build_dir/sentry-service" >"$smoke_dir/service.log" 2>&1 &
   smoke_pid=$!
   for _ in {1..50}; do
     if curl --fail --silent http://127.0.0.1:18080/health/ready | grep -q '"status":"ready"'; then
@@ -79,7 +80,7 @@ python3 scripts/http_fixture.py >"$smoke_dir/http.log" 2>&1 &
 http_pid=$!
 HTTP_FIXTURE_PORT=18082 HTTP_FIXTURE_SECRET=http-test-secret python3 scripts/http_fixture.py >"$smoke_dir/http-test.log" 2>&1 &
 http_test_pid=$!
-SENTRY_ECHO_TOKEN=sentry-echo-test-secret "$PWD/target/debug/sentry-connector-echo" >"$smoke_dir/echo.log" 2>&1 &
+SENTRY_ECHO_TOKEN=sentry-echo-test-secret "$build_dir/sentry-connector-echo" >"$smoke_dir/echo.log" 2>&1 &
 echo_pid=$!
 for _ in {1..50}; do
   if curl --fail --silent http://127.0.0.1:18083/manifest | grep -q '"kind":"local_echo"'; then break; fi
@@ -196,7 +197,7 @@ if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"password\":\"$pg_password\"}" http://127.0.0.1:18080/v1/connections/$connection_id/rotate >/dev/null
   passed_test=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$connection_id/test)
   [[ "$passed_test" == '{"ok":true}' ]]
-  "$PWD/target/debug/sentry-pg-fixture" seed "$SENTRY_TEST_PG_URL"
+  "$build_dir/sentry-pg-fixture" seed "$SENTRY_TEST_PG_URL"
   reader_response=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"name\":\"Read only PostgreSQL\",\"endpoint\":{\"host\":\"$pg_host\",\"port\":$pg_port,\"database\":\"$pg_database\",\"username\":\"sentry_reader\"},\"password\":\"sentry_reader_test\"}" http://127.0.0.1:18080/v1/connections)
   reader_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$reader_response")
   curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$reader_id/grants >/dev/null
@@ -213,12 +214,12 @@ if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   [[ "$wrong_target_status" == 400 ]]
   simulation_agent_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$simulation_body" http://127.0.0.1:18080/v1/operations/$read_id/revisions/1/simulate)
   [[ "$simulation_agent_status" == 403 ]]
-  test_count_before=$("$PWD/target/debug/sentry-pg-fixture" simulation_count "${SENTRY_TEST_PG_URL%/*}/sentry_simulation")
+  test_count_before=$("$build_dir/sentry-pg-fixture" simulation_count "${SENTRY_TEST_PG_URL%/*}/sentry_simulation")
   simulation_response=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "$simulation_body" http://127.0.0.1:18080/v1/operations/$read_id/revisions/1/simulate)
   [[ "$simulation_response" == *'"outcome":"completed"'* && "$simulation_response" == *'"inspected_rows":2'* && "$simulation_response" == *'"predicted_effect":"read_only_on_test_target"'* ]]
   simulation_history=$(curl --fail --silent -H "Authorization: Bearer $admin_token" http://127.0.0.1:18080/v1/console/operations/$read_id/simulations)
   [[ "$simulation_history" == *'"inspected_rows":2'* && "$simulation_history" == *"$test_target_id"* ]]
-  test_count_after=$("$PWD/target/debug/sentry-pg-fixture" simulation_count "${SENTRY_TEST_PG_URL%/*}/sentry_simulation")
+  test_count_after=$("$build_dir/sentry-pg-fixture" simulation_count "${SENTRY_TEST_PG_URL%/*}/sentry_simulation")
   [[ "$test_count_before" == 3 && "$test_count_after" == 3 ]]
   revision_history=$(curl --fail --silent -H "Authorization: Bearer $admin_token" http://127.0.0.1:18080/v1/console/operations/$read_id/revisions)
   [[ "$revision_history" == *'"revision":1'* && "$revision_history" == *'"author_id":'* && "$revision_history" == *'"capacity":"read"'* ]]
@@ -345,7 +346,7 @@ if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   page_cursor=$(sed -n 's/.*"next_cursor":"\([^"]*\)".*/\1/p' <<<"$first_page")
   reported_tokens=$(sed -n 's/.*"tokens":\([0-9]*\).*/\1/p' <<<"$first_page")
   reported_bytes=$(sed -n 's/.*"bytes":\([0-9]*\).*/\1/p' <<<"$first_page")
-  actual_tokens=$(printf '%s' "$first_page" | "$PWD/target/debug/sentry-token-count")
+  actual_tokens=$(printf '%s' "$first_page" | "$build_dir/sentry-token-count")
   actual_bytes=$(printf '%s' "$first_page" | wc -c)
   [[ -n "$page_cursor" && "$reported_tokens" == "$actual_tokens" && "$reported_bytes" == "$actual_bytes" && "$actual_tokens" -le 600 ]]
   [[ "$first_page" == *'"partial":true'* && "$first_page" == *'"truncated":true'* ]]
@@ -367,7 +368,7 @@ if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   [[ -n "$listing_id" && -n "$group_id" && -n "$count_id" && -n "$rare_id" ]]
   aggregate_policy="{\"rules\":[{\"operation_id\":\"$listing_id\",\"revision\":1,\"class\":\"preapproved\"},{\"operation_id\":\"$group_id\",\"revision\":1,\"class\":\"preapproved\"},{\"operation_id\":\"$count_id\",\"revision\":1,\"class\":\"preapproved\"},{\"operation_id\":\"$rare_id\",\"revision\":1,\"class\":\"preapproved\"}],\"result\":{\"fields\":[{\"path\":[\"id\"],\"action\":\"allow\"},{\"path\":[\"status\"],\"action\":\"allow\"},{\"path\":[\"customer_id\"],\"action\":\"mask\"},{\"path\":[\"count\"],\"action\":\"allow\"}]}}"
   curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "$aggregate_policy" http://127.0.0.1:18080/v1/connections/$reader_id/policy >/dev/null
-  reference_totals=$("$PWD/target/debug/sentry-pg-fixture" status_totals "$SENTRY_TEST_PG_URL")
+  reference_totals=$("$build_dir/sentry-pg-fixture" status_totals "$SENTRY_TEST_PG_URL")
   [[ "$reference_totals" == *'closed=500'* && "$reference_totals" == *'open=500'* && "$reference_totals" == *'rare=1'* ]]
   transform_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$reader_id\",\"operation_id\":\"$group_id\",\"revision\":1,\"parameters\":{},\"purpose\":\"status totals\",\"idempotency_key\":\"spec05-group\",\"deadline_epoch\":$deadline_epoch}"
   group_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$transform_body" http://127.0.0.1:18080/v1/requests)
@@ -397,8 +398,8 @@ if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   wait_state "$listing_request_id" completed
   curl --fail --silent -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/results/$listing_request_id/stream >"$smoke_dir/listing.ndjson"
   [[ $(grep -o '"customer_id":"\*\*\*"' "$smoke_dir/listing.ndjson" | wc -l) == 1001 ]]
-  listing_tokens=$("$PWD/target/debug/sentry-token-count" <"$smoke_dir/listing.ndjson")
-  aggregate_tokens=$(printf '%s' "$group_page" | "$PWD/target/debug/sentry-token-count")
+  listing_tokens=$("$build_dir/sentry-token-count" <"$smoke_dir/listing.ndjson")
+  aggregate_tokens=$(printf '%s' "$group_page" | "$build_dir/sentry-token-count")
   reduction_pct=$(( 100 - aggregate_tokens * 100 / listing_tokens ))
   echo "preprocessing benchmark: tokenizer=cl100k_base listing_tokens=$listing_tokens aggregate_tokens=$aggregate_tokens reduction_pct=$reduction_pct"
   [[ "$reduction_pct" -ge 90 ]]
@@ -413,13 +414,13 @@ if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   cancel_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$slow_request")
   wait_state "$cancel_id" executing
   for _ in {1..50}; do
-    [[ $("$PWD/target/debug/sentry-pg-fixture" active "$SENTRY_TEST_PG_URL") -gt 0 ]] && break
+    [[ $("$build_dir/sentry-pg-fixture" active "$SENTRY_TEST_PG_URL") -gt 0 ]] && break
     sleep 0.1
   done
-  [[ $("$PWD/target/debug/sentry-pg-fixture" active "$SENTRY_TEST_PG_URL") -gt 0 ]]
+  [[ $("$build_dir/sentry-pg-fixture" active "$SENTRY_TEST_PG_URL") -gt 0 ]]
   curl --fail --silent -H "Authorization: Bearer $agent_token" -X POST http://127.0.0.1:18080/v1/requests/$cancel_id/cancel >/dev/null
   wait_state "$cancel_id" cancelled_confirmed
-  [[ $("$PWD/target/debug/sentry-pg-fixture" active "$SENTRY_TEST_PG_URL") == 0 ]]
+  [[ $("$build_dir/sentry-pg-fixture" active "$SENTRY_TEST_PG_URL") == 0 ]]
   reuse_body=${read_body/spec03-denied/spec03-reuse}
   reuse_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$reuse_body" http://127.0.0.1:18080/v1/requests)
   reuse_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$reuse_request")
@@ -430,7 +431,7 @@ if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   crash_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$crash_request")
   wait_state "$crash_id" executing
   for _ in {1..50}; do
-    [[ $("$PWD/target/debug/sentry-pg-fixture" active "$SENTRY_TEST_PG_URL") -gt 0 ]] && break
+    [[ $("$build_dir/sentry-pg-fixture" active "$SENTRY_TEST_PG_URL") -gt 0 ]] && break
     sleep 0.1
   done
   worker_to_kill=$(pgrep -P "$smoke_pid" -f sentry-worker | tail -n 1)
@@ -714,6 +715,29 @@ for sql_kind in mysql mariadb; do
   mysql_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$mysql_request_id/page?limit=10&max_bytes=4096")
   [[ "$mysql_revoked_status" == 404 ]]
 done
+if [[ -n "${SENTRY_TEST_ORACLE_PORT:-}" ]]; then
+  oracle_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"kind\":\"oracle\",\"name\":\"Controlled Oracle\",\"endpoint\":{\"host\":\"127.0.0.1\",\"port\":$SENTRY_TEST_ORACLE_PORT,\"service\":\"FREEPDB1\",\"schema\":\"sentry_reader\",\"username\":\"sentry_select\"},\"password\":\"SentryOracleSelect2026\"}" http://127.0.0.1:18080/v1/connections)
+  oracle_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$oracle_connection")
+  [[ -n "$oracle_connection_id" && "$oracle_connection" == *'"kind":"oracle"'* && "$oracle_connection" != *SentryOracleSelect2026* ]]
+  oracle_test=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$oracle_connection_id/test)
+  [[ "$oracle_test" == '{"ok":true}' ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$oracle_connection_id/grants >/dev/null
+  oracle_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Oracle orders","template":{"table":"orders","columns":[{"name":"id","kind":"integer"},{"name":"status","kind":"text"},{"name":"paid","kind":"boolean"}],"parameters":[{"name":"customer_id","column":"customer_id","kind":"integer"}],"limit":10,"offset":0,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$oracle_connection_id/operations)
+  oracle_operation_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$oracle_operation")
+  [[ -n "$oracle_operation_id" ]]
+  oracle_unsafe_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Unsafe Oracle","template":{"table":"orders;DROP","columns":[{"name":"id","kind":"integer"}],"parameters":[],"limit":10,"offset":0,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$oracle_connection_id/operations)
+  [[ "$oracle_unsafe_status" == 400 ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$oracle_operation_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$oracle_connection_id/policy >/dev/null
+  oracle_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$oracle_connection_id\",\"operation_id\":\"$oracle_operation_id\",\"revision\":1,\"parameters\":{\"customer_id\":7},\"purpose\":\"oracle smoke\",\"idempotency_key\":\"oracle-get\",\"deadline_epoch\":$(( $(date +%s) + 8 ))}"
+  oracle_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$oracle_body" http://127.0.0.1:18080/v1/requests)
+  oracle_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$oracle_request")
+  wait_http_state "$oracle_request_id" completed
+  oracle_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$oracle_request_id/page?limit=10&max_bytes=4096")
+  [[ "$oracle_page" == *'"status":"paid"'* && "$oracle_page" == *'"status":"pending"'* && "$oracle_page" == *'"paid":true'* ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$oracle_connection_id/revoke >/dev/null
+  oracle_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$oracle_request_id/page?limit=10&max_bytes=4096")
+  [[ "$oracle_revoked_status" == 404 ]]
+fi
 if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   curl --silent --max-time 3 --limit-rate 16 -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/results/$listing_request_id/stream >/dev/null &
   slow_consumer_pid=$!
@@ -752,14 +776,14 @@ wait "$smoke_pid" 2>/dev/null || true
 smoke_pid=''
 
 export SENTRY_BIND='invalid'
-if "$PWD/target/debug/sentry-service" >"$smoke_dir/invalid.log" 2>&1; then
+if "$build_dir/sentry-service" >"$smoke_dir/invalid.log" 2>&1; then
   echo 'invalid configuration unexpectedly started' >&2
   exit 1
 fi
 
 export SENTRY_BIND='127.0.0.1:18080'
 export SENTRY_CONFIG_VERSION='2'
-if "$PWD/target/debug/sentry-service" >"$smoke_dir/invalid-version.log" 2>&1; then
+if "$build_dir/sentry-service" >"$smoke_dir/invalid-version.log" 2>&1; then
   echo 'unsupported configuration version unexpectedly started' >&2
   exit 1
 fi

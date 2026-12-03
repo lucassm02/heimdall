@@ -153,6 +153,14 @@ fn review_template(
                 .collect(),
             risk::analyze_mysql(&template),
         )),
+        OperationTemplate::Oracle(template) => Ok((
+            template
+                .parameters
+                .iter()
+                .map(|item| item.name.clone())
+                .collect(),
+            risk::analyze_oracle(&template),
+        )),
         OperationTemplate::Sqlite(template) => Ok((
             template
                 .parameters

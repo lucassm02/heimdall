@@ -1,4 +1,5 @@
 /target/
+/.sentry-target/
 /data/
 /.env
 /.secrets/

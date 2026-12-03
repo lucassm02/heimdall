@@ -145,6 +145,7 @@ impl Store {
             }
             OperationTemplate::SqlServer(_) => return Err(StoreError::Invalid),
             OperationTemplate::MySql(_) => return Err(StoreError::Invalid),
+            OperationTemplate::Oracle(_) => return Err(StoreError::Invalid),
             OperationTemplate::Sqlite(_) => return Err(StoreError::Invalid),
             OperationTemplate::Mongo(_) => return Err(StoreError::Invalid),
             OperationTemplate::Redis(_) | OperationTemplate::Memcached(_) => {
