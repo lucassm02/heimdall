@@ -10,10 +10,14 @@ use crate::{
 use axum::{
     extract::{rejection::JsonRejection, Path, State},
     http::{header::AUTHORIZATION, HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
     routing::{get, post},
     Json, Router,
 };
+use futures_util::stream;
 use sentry_domain::{ErrorCode, ErrorResponse, IdentityKind, Role, CONTRACT_VERSION};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -36,11 +40,16 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/connections/{id}/test", post(test_connection))
         .route("/v1/connections/{id}/history", get(connection_history))
         .route("/v1/results/{id}", get(get_result_metadata))
+        .route("/v1/results/{id}/rows", get(get_result_rows))
         .route("/v1/connections/{id}/operations", post(create_operation))
         .route("/v1/operations/{id}/revisions", post(revise_operation))
         .route("/v1/connections/{id}/policy", post(set_policy))
         .route("/v1/requests", post(submit_request))
         .route("/v1/requests/{id}", get(get_request))
+        .route("/v1/requests/{id}/events", get(get_request_events))
+        .route("/v1/requests/{id}/stream", get(stream_request_events))
+        .route("/v1/requests/{id}/cancel", post(cancel_request))
+        .route("/v1/requests/{id}/reconcile", post(reconcile_request))
         .route("/v1/requests/{id}/approve", post(approve_request))
         .route("/v1/requests/{id}/deny", post(deny_request))
 }
@@ -395,6 +404,102 @@ async fn get_result_metadata(
     let actor = principal(&state, &headers).await?;
     let result = run(state.store, move |store| store.result_metadata(&actor, &id)).await?;
     Ok(Json(result))
+}
+
+async fn get_result_rows(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<crate::execution::ResultData>, ApiError> {
+    let actor = principal(&state, &headers).await?;
+    let result = run(state.store, move |store| store.result_data(&actor, &id)).await?;
+    Ok(Json(result))
+}
+
+async fn get_request_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<crate::execution::ProgressEvent>>, ApiError> {
+    let actor = principal(&state, &headers).await?;
+    let events = run(state.store, move |store| store.progress(&actor, &id)).await?;
+    Ok(Json(events))
+}
+
+async fn stream_request_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let actor = principal(&state, &headers).await?;
+    let authorized_actor = actor.clone();
+    let authorized_id = id.clone();
+    run(state.store.clone(), move |store| {
+        store.request(&authorized_actor, &authorized_id)
+    })
+    .await?;
+    let events = stream::unfold(
+        (state.store, actor, id, 0_i64),
+        |(store, actor, id, after)| async move {
+            loop {
+                let query_store = store.clone();
+                let query_actor = actor.clone();
+                let query_id = id.clone();
+                match tokio::task::spawn_blocking(move || {
+                    query_store.next_progress(&query_actor, &query_id, after)
+                })
+                .await
+                {
+                    Ok(Ok(Some(event))) => {
+                        let next = event.sequence;
+                        let data = serde_json::to_string(&event).unwrap_or_default();
+                        return Some((
+                            Ok::<_, std::convert::Infallible>(
+                                Event::default()
+                                    .event("progress")
+                                    .id(next.to_string())
+                                    .data(data),
+                            ),
+                            (store, actor, id, next),
+                        ));
+                    }
+                    Ok(Ok(None)) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+                    _ => return None,
+                }
+            }
+        },
+    );
+    Ok(Sse::new(events).keep_alive(KeepAlive::default()))
+}
+
+async fn cancel_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let actor = principal(&state, &headers).await?;
+    run(state.store, move |store| store.cancel_request(&actor, &id)).await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+#[derive(Deserialize)]
+struct ReconcileInput {
+    retry: bool,
+}
+
+async fn reconcile_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<ReconcileInput>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    let actor = administrator(&state, &headers).await?;
+    let input = parse_body(body)?;
+    run(state.store, move |store| {
+        store.reconcile_request(&actor, &id, input.retry)
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]

@@ -42,6 +42,11 @@ impl ReadTemplate {
             && !self.columns.is_empty()
             && self.columns.len() <= 20
             && self.columns.iter().all(|value| valid_identifier(value))
+            && self.columns.iter().enumerate().all(|(index, column)| {
+                self.columns[..index]
+                    .iter()
+                    .all(|earlier| earlier != column)
+            })
             && (1..=1000).contains(&self.limit)
             && self.parameters.len() <= 16
             && self.parameters.iter().all(|param| {
@@ -547,7 +552,7 @@ fn require_connection(db: &rusqlite::Connection, id: &str) -> Result<(), StoreEr
         Ok(())
     }
 }
-fn require_scope(
+pub(crate) fn require_scope(
     db: &rusqlite::Connection,
     actor: &Principal,
     id: &str,
@@ -654,7 +659,7 @@ fn queue(
         },
     )
 }
-fn snapshot_valid(
+pub(crate) fn snapshot_valid(
     db: &rusqlite::Connection,
     vault: &crate::vault::Vault,
     id: &str,

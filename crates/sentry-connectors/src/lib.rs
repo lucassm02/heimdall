@@ -1,5 +1,9 @@
-//! Connector capability descriptors. Execution and cancellation arrive in spec 03.
+//! Connector contract and PostgreSQL implementation.
+pub mod postgres;
+use sentry_domain::ReadOutcome;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::watch;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectorCapabilities {
@@ -12,6 +16,33 @@ pub struct ConnectorCapabilities {
 
 pub trait Connector {
     fn capabilities(&self) -> ConnectorCapabilities;
+    fn execute_read(
+        &self,
+        job: postgres::ReadJob,
+        cancel: watch::Receiver<bool>,
+    ) -> impl std::future::Future<Output = Result<Vec<Value>, ReadOutcome>> + Send;
+}
+
+pub struct PostgresConnector;
+
+impl Connector for PostgresConnector {
+    fn capabilities(&self) -> ConnectorCapabilities {
+        ConnectorCapabilities {
+            kind: "postgres".into(),
+            reads: true,
+            writes: false,
+            streaming: true,
+            cancellation: true,
+        }
+    }
+
+    fn execute_read(
+        &self,
+        job: postgres::ReadJob,
+        cancel: watch::Receiver<bool>,
+    ) -> impl std::future::Future<Output = Result<Vec<Value>, ReadOutcome>> + Send {
+        postgres::execute(job, cancel)
+    }
 }
 
 #[cfg(test)]

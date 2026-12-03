@@ -6,7 +6,9 @@ version.workspace = true
 
 [dependencies]
 serde.workspace = true
-
-[dev-dependencies]
+serde_json.workspace = true
+sentry-domain = { path = "../sentry-domain" }
+futures-util = "0.3"
+zeroize = "1"
 tokio.workspace = true
 tokio-postgres = "0.7"

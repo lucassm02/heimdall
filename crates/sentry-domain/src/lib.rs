@@ -99,6 +99,24 @@ pub enum WorkerCommand {
         username: String,
         password: String,
     },
+    ExecuteRead {
+        contract_version: u16,
+        correlation_id: Uuid,
+        attempt_id: Uuid,
+        host: String,
+        port: u16,
+        database: String,
+        username: String,
+        password: String,
+        template: Value,
+        parameters: Value,
+        deadline_epoch: i64,
+    },
+    Cancel {
+        contract_version: u16,
+        correlation_id: Uuid,
+        attempt_id: Uuid,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,6 +136,26 @@ pub enum WorkerEvent {
         correlation_id: Uuid,
         ok: bool,
     },
+    ReadStarted {
+        contract_version: u16,
+        correlation_id: Uuid,
+        attempt_id: Uuid,
+    },
+    ReadFinished {
+        contract_version: u16,
+        correlation_id: Uuid,
+        attempt_id: Uuid,
+        outcome: ReadOutcome,
+        rows: Vec<Value>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadOutcome {
+    Completed,
+    CancelledConfirmed,
+    Failed,
 }
 
 #[cfg(test)]

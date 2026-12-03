@@ -116,6 +116,85 @@ if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"password\":\"$pg_password\"}" http://127.0.0.1:18080/v1/connections/$connection_id/rotate >/dev/null
   passed_test=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$connection_id/test)
   [[ "$passed_test" == '{"ok":true}' ]]
+  "$PWD/target/debug/sentry-pg-fixture" seed "$SENTRY_TEST_PG_URL"
+  reader_response=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"name\":\"Read only PostgreSQL\",\"endpoint\":{\"host\":\"$pg_host\",\"port\":$pg_port,\"database\":\"$pg_database\",\"username\":\"sentry_reader\"},\"password\":\"sentry_reader_test\"}" http://127.0.0.1:18080/v1/connections)
+  reader_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$reader_response")
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$reader_id/grants >/dev/null
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$approver_id\",\"role\":\"approve\"}" http://127.0.0.1:18080/v1/connections/$reader_id/grants >/dev/null
+  read_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Read test orders","template":{"table":"sentry_test_orders","columns":["id","status"],"parameters":[{"name":"customer_id","column":"customer_id","kind":"integer","min":1,"max":1000}],"limit":10}}' http://127.0.0.1:18080/v1/connections/$reader_id/operations)
+  read_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$read_operation")
+  wait_state() {
+    local id=$1 desired=$2 body
+    for _ in {1..100}; do
+      body=$(curl --fail --silent -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/requests/$id)
+      if [[ "$body" == *"\"state\":\"$desired\""* ]]; then return 0; fi
+      sleep 0.1
+    done
+    echo "request $id did not reach $desired: $body" >&2
+    cat "$smoke_dir/service.log" >&2
+    return 1
+  }
+  read_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$reader_id\",\"operation_id\":\"$read_id\",\"revision\":1,\"parameters\":{\"customer_id\":7},\"purpose\":\"smoke\",\"idempotency_key\":\"spec03-denied\",\"deadline_epoch\":$deadline_epoch}"
+  denied_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$read_body" http://127.0.0.1:18080/v1/requests)
+  denied_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$denied_request")
+  curl --fail --silent -H "Authorization: Bearer $approver_token" -X POST http://127.0.0.1:18080/v1/requests/$denied_id/deny | grep -q '"state":"denied"'
+  denied_events=$(curl --fail --silent -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/requests/$denied_id/events)
+  [[ "$denied_events" != *job_reserved* ]]
+
+  approved_body=${read_body/spec03-denied/spec03-approved}
+  approved_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$approved_body" http://127.0.0.1:18080/v1/requests)
+  approved_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$approved_request")
+  curl --fail --silent -H "Authorization: Bearer $approver_token" -X POST http://127.0.0.1:18080/v1/requests/$approved_id/approve >/dev/null
+  wait_state "$approved_id" completed
+  approved_rows=$(curl --fail --silent -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/results/$approved_id/rows)
+  [[ "$approved_rows" == *'"id":1'* && "$approved_rows" == *'"status":"open"'* && "$approved_rows" != *customer_id* ]]
+  if grep -q '"status":"open"' "$SENTRY_DATA_DIR/sentry.db"; then
+    echo 'result row leaked into SQLite plaintext' >&2
+    exit 1
+  fi
+  streamed_events=$(curl --silent --max-time 2 -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/requests/$approved_id/stream || true)
+  [[ "$streamed_events" == *'event: progress'* && "$streamed_events" == *'"kind":"completed"'* ]]
+
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$read_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$reader_id/policy >/dev/null
+  auto_body=${read_body/spec03-denied/spec03-preapproved}
+  auto_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$auto_body" http://127.0.0.1:18080/v1/requests)
+  auto_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$auto_request")
+  wait_state "$auto_id" completed
+
+  slow_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Slow test read","template":{"table":"sentry_slow_orders","columns":["id","status"],"parameters":[],"limit":10}}' http://127.0.0.1:18080/v1/connections/$reader_id/operations)
+  slow_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$slow_operation")
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$read_id\",\"revision\":1,\"class\":\"preapproved\"},{\"operation_id\":\"$slow_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$reader_id/policy >/dev/null
+  slow_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$reader_id\",\"operation_id\":\"$slow_id\",\"revision\":1,\"parameters\":{},\"purpose\":\"smoke\",\"idempotency_key\":\"spec03-cancel\",\"deadline_epoch\":$deadline_epoch}"
+  slow_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$slow_body" http://127.0.0.1:18080/v1/requests)
+  cancel_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$slow_request")
+  wait_state "$cancel_id" executing
+  for _ in {1..50}; do
+    [[ $("$PWD/target/debug/sentry-pg-fixture" active "$SENTRY_TEST_PG_URL") -gt 0 ]] && break
+    sleep 0.1
+  done
+  [[ $("$PWD/target/debug/sentry-pg-fixture" active "$SENTRY_TEST_PG_URL") -gt 0 ]]
+  curl --fail --silent -H "Authorization: Bearer $agent_token" -X POST http://127.0.0.1:18080/v1/requests/$cancel_id/cancel >/dev/null
+  wait_state "$cancel_id" cancelled_confirmed
+  [[ $("$PWD/target/debug/sentry-pg-fixture" active "$SENTRY_TEST_PG_URL") == 0 ]]
+  reuse_body=${read_body/spec03-denied/spec03-reuse}
+  reuse_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$reuse_body" http://127.0.0.1:18080/v1/requests)
+  reuse_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$reuse_request")
+  wait_state "$reuse_id" completed
+
+  crash_body=${slow_body/spec03-cancel/spec03-worker-crash}
+  crash_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$crash_body" http://127.0.0.1:18080/v1/requests)
+  crash_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$crash_request")
+  wait_state "$crash_id" executing
+  for _ in {1..50}; do
+    [[ $("$PWD/target/debug/sentry-pg-fixture" active "$SENTRY_TEST_PG_URL") -gt 0 ]] && break
+    sleep 0.1
+  done
+  worker_to_kill=$(pgrep -P "$smoke_pid" -f sentry-worker | tail -n 1)
+  [[ -n "$worker_to_kill" ]]
+  kill -9 "$worker_to_kill"
+  wait_state "$crash_id" outcome_unknown
+  crash_events=$(curl --fail --silent -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/requests/$crash_id/events)
+  [[ "$crash_events" == *outcome_unknown* ]]
   if grep -q 'sentry-synthetic-secret-01' "$smoke_dir/service.log" "$SENTRY_DATA_DIR/sentry.db"; then
     echo 'synthetic secret leaked into logs or database' >&2
     exit 1
@@ -126,6 +205,13 @@ wait "$smoke_pid" 2>/dev/null || true
 smoke_pid=''
 start_service
 curl --fail --silent http://127.0.0.1:18080/health/live | grep -q '"status":"alive"'
+if [[ -n "${crash_id:-}" ]]; then
+  wait_state "$crash_id" outcome_unknown
+  restarted_events=$(curl --fail --silent -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/requests/$crash_id/events)
+  [[ $(grep -o '"kind":"job_reserved"' <<<"$restarted_events" | wc -l) == 1 ]]
+  curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"retry":false}' http://127.0.0.1:18080/v1/requests/$crash_id/reconcile >/dev/null
+  wait_state "$crash_id" failed
+fi
 kill "$smoke_pid"
 wait "$smoke_pid" 2>/dev/null || true
 smoke_pid=''

@@ -39,6 +39,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let worker = Arc::new(tokio::sync::Mutex::new(
         WorkerProcess::start(&config.worker_bin).await?,
     ));
+    sentry_service::execution::start_dispatchers(store.clone(), config.worker_bin.clone());
     let listener = TcpListener::bind(config.bind).await?;
     tracing::info!(address = %config.bind, "sentry service listening");
     axum::serve(

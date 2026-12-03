@@ -1,6 +1,8 @@
 //! Separate worker process. It accepts only framed commands from the gateway.
-use sentry_domain::{ErrorCode, WorkerCommand, WorkerEvent, CONTRACT_VERSION};
+use sentry_connectors::{postgres::ReadJob, Connector, PostgresConnector};
+use sentry_domain::{ErrorCode, ReadOutcome, WorkerCommand, WorkerEvent, CONTRACT_VERSION};
 use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, watch};
 use tokio::time::{timeout, Duration};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -8,26 +10,37 @@ use zeroize::{Zeroize, Zeroizing};
 async fn main() -> io::Result<()> {
     let mut lines = BufReader::new(io::stdin()).lines();
     let mut stdout = io::stdout();
-    while let Some(mut line) = lines.next_line().await? {
+    let (events_tx, mut events_rx) = mpsc::channel::<WorkerEvent>(8);
+    let mut active: Option<(uuid::Uuid, watch::Sender<bool>)> = None;
+    loop {
+        tokio::select! {
+        Some(event) = events_rx.recv() => {
+            if let WorkerEvent::ReadFinished { attempt_id, .. } = &event {
+                if active.as_ref().is_some_and(|(id, _)| id == attempt_id) { active = None; }
+            }
+            write_event(&mut stdout, &event).await?;
+        }
+        line = lines.next_line() => {
+        let Some(mut line) = line? else { break };
         let command = serde_json::from_str::<WorkerCommand>(&line);
         line.zeroize();
         let event = match command {
             Ok(WorkerCommand::Ping {
                 contract_version,
                 correlation_id,
-            }) if contract_version == CONTRACT_VERSION => WorkerEvent::Pong {
+            }) if contract_version == CONTRACT_VERSION => Some(WorkerEvent::Pong {
                 contract_version: CONTRACT_VERSION,
                 correlation_id,
-            },
-            Ok(WorkerCommand::Ping { correlation_id, .. }) => WorkerEvent::Rejected {
+            }),
+            Ok(WorkerCommand::Ping { correlation_id, .. }) => Some(WorkerEvent::Rejected {
                 contract_version: CONTRACT_VERSION,
                 correlation_id,
                 code: ErrorCode::InvalidRequest,
-            },
+            }),
             Ok(WorkerCommand::Execute {
                 contract_version,
                 request,
-            }) => WorkerEvent::Rejected {
+            }) => Some(WorkerEvent::Rejected {
                 contract_version: CONTRACT_VERSION,
                 correlation_id: request.correlation_id,
                 code: if contract_version == CONTRACT_VERSION {
@@ -35,7 +48,7 @@ async fn main() -> io::Result<()> {
                 } else {
                     ErrorCode::InvalidRequest
                 },
-            },
+            }),
             Ok(WorkerCommand::TestConnection {
                 contract_version,
                 correlation_id,
@@ -48,20 +61,55 @@ async fn main() -> io::Result<()> {
                 let password = Zeroizing::new(password);
                 let ok = contract_version == CONTRACT_VERSION
                     && test_postgres(&host, port, &database, &username, &password).await;
-                WorkerEvent::ConnectionTested {
+                Some(WorkerEvent::ConnectionTested {
                     contract_version: CONTRACT_VERSION,
                     correlation_id,
                     ok,
+                })
+            }
+            Ok(WorkerCommand::ExecuteRead { contract_version, correlation_id, attempt_id, host, port, database, username, password, template, parameters, deadline_epoch }) => {
+                if contract_version != CONTRACT_VERSION || active.is_some() {
+                    Some(WorkerEvent::Rejected { contract_version: CONTRACT_VERSION, correlation_id, code: ErrorCode::InvalidRequest })
+                } else {
+                    let (cancel_tx, cancel_rx) = watch::channel(false);
+                    active = Some((attempt_id, cancel_tx));
+                    let tx = events_tx.clone();
+                    let job = ReadJob { host, port, database, username, password: Zeroizing::new(password), template, parameters, deadline_epoch };
+                    tokio::spawn(async move {
+                        let _ = tx.send(WorkerEvent::ReadStarted { contract_version: CONTRACT_VERSION, correlation_id, attempt_id }).await;
+                        let (outcome, rows) = match PostgresConnector.execute_read(job, cancel_rx).await {
+                            Ok(rows) => (ReadOutcome::Completed, rows),
+                            Err(ReadOutcome::CancelledConfirmed) => (ReadOutcome::CancelledConfirmed, Vec::new()),
+                            Err(_) => (ReadOutcome::Failed, Vec::new()),
+                        };
+                        let _ = tx.send(WorkerEvent::ReadFinished { contract_version: CONTRACT_VERSION, correlation_id, attempt_id, outcome, rows }).await;
+                    });
+                    None
                 }
             }
-            Err(_) => continue,
+            Ok(WorkerCommand::Cancel { contract_version, correlation_id, attempt_id }) => {
+                if contract_version == CONTRACT_VERSION && active.as_ref().is_some_and(|(id, _)| *id == attempt_id) {
+                    if let Some((_, tx)) = &active { let _ = tx.send(true); }
+                    None
+                } else {
+                    Some(WorkerEvent::Rejected { contract_version: CONTRACT_VERSION, correlation_id, code: ErrorCode::InvalidRequest })
+                }
+            }
+            Err(_) => None,
         };
-        let wire = serde_json::to_vec(&event).map_err(io::Error::other)?;
-        stdout.write_all(&wire).await?;
-        stdout.write_all(b"\n").await?;
-        stdout.flush().await?;
+        if let Some(event) = event { write_event(&mut stdout, &event).await?; }
+        }
+        }
     }
     Ok(())
+}
+
+async fn write_event(stdout: &mut io::Stdout, event: &WorkerEvent) -> io::Result<()> {
+    stdout
+        .write_all(&serde_json::to_vec(event).map_err(io::Error::other)?)
+        .await?;
+    stdout.write_all(b"\n").await?;
+    stdout.flush().await
 }
 
 async fn test_postgres(

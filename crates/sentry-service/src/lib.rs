@@ -1,6 +1,7 @@
 pub mod api;
 pub mod config;
 pub mod db;
+pub mod execution;
 pub mod operations;
 pub mod policy;
 pub mod store;
