@@ -908,6 +908,31 @@ if [[ -n "${SENTRY_TEST_GRPC_PORT:-}" ]]; then
   grpc_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$grpc_request_id/page?limit=10&max_bytes=4096")
   [[ "$grpc_revoked_status" == 404 ]]
 fi
+if [[ -n "${SENTRY_TEST_MINIO_PORT:-}" ]]; then
+  for storage_kind in s3 minio; do
+    storage_connection=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"kind\":\"$storage_kind\",\"name\":\"Controlled $storage_kind\",\"endpoint\":{\"host\":\"127.0.0.1\",\"port\":$SENTRY_TEST_MINIO_PORT,\"region\":\"us-east-1\",\"access_key_id\":\"minioadmin\"},\"password\":\"minioadmin\"}" http://127.0.0.1:18080/v1/connections)
+    storage_connection_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$storage_connection")
+    [[ -n "$storage_connection_id" && "$storage_connection" == *"\"kind\":\"$storage_kind\""* ]]
+    storage_test=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$storage_connection_id/test)
+    [[ "$storage_test" == '{"ok":true}' ]]
+    curl --fail --silent --show-error --retry 3 --retry-delay 1 -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"identity_id\":\"$agent_id\",\"role\":\"execute\"}" http://127.0.0.1:18080/v1/connections/$storage_connection_id/grants >/dev/null
+    storage_operation=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Fixed object read","template":{"bucket":"sentry-fixture","key":"reports/one.txt","max_object_bytes":64,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$storage_connection_id/operations)
+    storage_operation_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$storage_operation")
+    [[ -n "$storage_operation_id" ]]
+    storage_unsafe_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d '{"name":"Unsafe object path","template":{"bucket":"sentry-fixture","key":"reports/../secret","max_object_bytes":64,"timeout_ms":5000}}' http://127.0.0.1:18080/v1/connections/$storage_connection_id/operations)
+    [[ "$storage_unsafe_status" == 400 ]]
+    curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"rules\":[{\"operation_id\":\"$storage_operation_id\",\"revision\":1,\"class\":\"preapproved\"}]}" http://127.0.0.1:18080/v1/connections/$storage_connection_id/policy >/dev/null
+    storage_body="{\"session_id\":\"$session_id\",\"connection_id\":\"$storage_connection_id\",\"operation_id\":\"$storage_operation_id\",\"revision\":1,\"parameters\":{},\"purpose\":\"storage smoke\",\"idempotency_key\":\"$storage_kind-get\",\"deadline_epoch\":$(( $(date +%s) + 9 ))}"
+    storage_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$storage_body" http://127.0.0.1:18080/v1/requests)
+    storage_request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$storage_request")
+    wait_http_state "$storage_request_id" completed
+    storage_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$storage_request_id/page?limit=10&max_bytes=4096")
+    [[ "$storage_page" == *'"content":"private fixture"'* && "$storage_page" == *'"size_bytes":15'* ]]
+    curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$storage_connection_id/revoke >/dev/null
+    storage_revoked_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$storage_request_id/page?limit=10&max_bytes=4096")
+    [[ "$storage_revoked_status" == 404 ]]
+  done
+fi
 if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   curl --silent --max-time 3 --limit-rate 16 -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/results/$listing_request_id/stream >/dev/null &
   slow_consumer_pid=$!

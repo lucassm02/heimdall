@@ -553,3 +553,52 @@ jobs:
           cargo test -p sentry-connectors grpc::tests::real_grpc_reads_masks_and_classifies_timeouts -- --ignored
           cargo build --workspace
           bash scripts/smoke.sh
+
+  s3_minio:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: sentry_test
+          POSTGRES_PASSWORD: sentry_test
+          POSTGRES_DB: sentry_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sentry_test -d sentry_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      SENTRY_TEST_PG_URL: postgres://sentry_test:sentry_test@127.0.0.1:5432/sentry_test
+      SENTRY_TEST_MINIO_PORT: 19000
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci && npm run build && npm run lint
+        working-directory: console
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - name: MinIO and S3 conformance and API smoke
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/minio" https://github.com/minio/minio/releases/download/RELEASE.2025-09-07T16-13-09Z/minio.linux-amd64.RELEASE.2025-09-07T16-13-09Z
+          echo '7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f  '"$RUNNER_TEMP/minio" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/minio"
+          mkdir -p "$RUNNER_TEMP/minio-data"
+          MINIO_ROOT_USER=minioadmin MINIO_ROOT_PASSWORD=minioadmin "$RUNNER_TEMP/minio" server "$RUNNER_TEMP/minio-data" --address 127.0.0.1:19000 >"$RUNNER_TEMP/minio.log" 2>&1 &
+          fixture_pid=$!
+          trap 'kill "$fixture_pid" 2>/dev/null || true' EXIT
+          for i in {1..50}; do
+            if curl -fsS http://127.0.0.1:19000/minio/health/live >/dev/null; then break; fi
+            sleep 0.2
+          done
+          curl -fsS http://127.0.0.1:19000/minio/health/live
+          cargo test -p sentry-connectors s3::tests::real_minio_inspects_a_fixed_object_and_enforces_size -- --ignored
+          cargo build --workspace
+          bash scripts/smoke.sh
