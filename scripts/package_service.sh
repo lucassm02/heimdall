@@ -27,9 +27,9 @@ output_dir=$(realpath "$output_dir")
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 package="sentry-$version-linux-$(uname -m)"
-mkdir -p "$stage/$package/bin" "$stage/$package/console" "$stage/$package/docs"
+mkdir -p "$stage/$package/bin" "$stage/$package/console/dist" "$stage/$package/docs"
 cp "$build_dir/sentry-service" "$build_dir/sentry-worker" "$stage/$package/bin/"
-cp -a console/dist/. "$stage/$package/console/"
+cp -a console/dist/. "$stage/$package/console/dist/"  # the service default, relative to the package root
 cp README.md LICENSE "$stage/$package/"
 cp docs/operations/release-1.0.md "$stage/$package/docs/operator-guide.md"
 cp docs/connectors/*.md "$stage/$package/docs/"
