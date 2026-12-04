@@ -54,12 +54,15 @@ jobs:
             platform: windows
             target: x86_64-pc-windows-msvc
             bundles: nsis
+            # Git Bash's MSYS perl lacks modules OpenSSL's Configure needs.
+            perl: C:\Strawberry\perl\bin\perl.exe
             outputs: console/src-tauri/target/release/bundle/nsis/*.exe
           # 22.04 keeps the AppImage compatible with older glibc.
           - os: ubuntu-22.04
             platform: linux
             target: x86_64-unknown-linux-gnu
             bundles: deb,appimage
+            perl: perl
             outputs: |
               console/src-tauri/target/release/bundle/deb/*.deb
               console/src-tauri/target/release/bundle/appimage/*.AppImage
@@ -98,6 +101,8 @@ jobs:
         working-directory: console
         run: npm ci && npm run build
       - name: Build gateway and worker
+        env:
+          OPENSSL_SRC_PERL: ${{ matrix.perl }}
         run: cargo build --release --locked -p sentry-service -p sentry-worker
       - name: Stage bundled binaries
         run: |
