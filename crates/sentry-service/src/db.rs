@@ -99,7 +99,11 @@ impl Database {
                 return Err("backup schema version mismatch".into());
             }
             drop(target);
-            fs::File::open(destination)?.sync_all()?;
+            // Windows FlushFileBuffers needs a writable handle.
+            fs::OpenOptions::new()
+                .write(true)
+                .open(destination)?
+                .sync_all()?;
             Ok(())
         })();
         if result.is_err() {
