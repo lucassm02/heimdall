@@ -4139,7 +4139,7 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "sentry-connector-echo"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "sentry-connector-sdk",
@@ -4151,7 +4151,7 @@ dependencies = [
 
 [[package]]
 name = "sentry-connector-sdk"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4162,7 +4162,7 @@ dependencies = [
 
 [[package]]
 name = "sentry-connectors"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aws-sdk-dynamodb",
  "aws-sdk-s3",
@@ -4194,7 +4194,7 @@ dependencies = [
 
 [[package]]
 name = "sentry-domain"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4203,7 +4203,7 @@ dependencies = [
 
 [[package]]
 name = "sentry-service"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "axum",
@@ -4231,7 +4231,7 @@ dependencies = [
 
 [[package]]
 name = "sentry-worker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sentry-connectors",
  "sentry-domain",
