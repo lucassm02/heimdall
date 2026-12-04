@@ -23,7 +23,7 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
     },
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use futures_util::stream;
@@ -54,7 +54,7 @@ use uuid::Uuid;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/mcp", post(mcp::handle))
-        .route("/v1/identities", post(create_identity))
+        .route("/v1/identities", get(list_agents).post(create_identity))
         .route("/v1/identities/{id}/tokens", post(issue_token))
         .route("/v1/identities/{id}/revoke", post(revoke_identity))
         .route("/v1/tokens/{id}/revoke", post(revoke_token))
@@ -64,6 +64,15 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/connections", post(create_connection))
         .route("/v1/connections/{id}", get(get_connection))
         .route("/v1/connections/{id}/grants", post(grant_connection))
+        .route("/v1/connections/{id}/settings", post(connection_settings))
+        .route(
+            "/v1/connections/{id}/variables",
+            get(list_variables).post(set_variable),
+        )
+        .route(
+            "/v1/connections/{id}/variables/{name}",
+            delete(delete_variable),
+        )
         .route("/v1/connections/{id}/rotate", post(rotate_connection))
         .route("/v1/connections/{id}/revoke", post(revoke_connection))
         .route("/v1/connections/{id}/test", post(test_connection))
@@ -293,6 +302,16 @@ struct NewIdentity {
     roles: Vec<Role>,
 }
 
+async fn list_agents(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<IdentityRecord>>, ApiError> {
+    let actor = administrator(&state, &headers).await?;
+    Ok(Json(
+        run(state.store, move |store| store.agents(&actor)).await?,
+    ))
+}
+
 async fn create_identity(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -409,6 +428,10 @@ struct NewConnection {
     kind: String,
     #[serde(default)]
     test_target: bool,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    restricted: Option<bool>,
 }
 
 fn default_postgres_kind() -> String {
@@ -421,7 +444,16 @@ async fn create_connection(
     body: Result<Json<NewConnection>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ConnectionRecord>), ApiError> {
     let actor = administrator(&state, &headers).await?;
-    let body = parse_body(body)?;
+    let mut body = parse_body(body)?;
+    let (tags, restricted) = (body.tags.take(), body.restricted);
+    if tags
+        .as_deref()
+        .is_some_and(|tags| !crate::variables::valid_tags(tags))
+    {
+        return Err(StoreError::Invalid.into());
+    }
+    let settings_actor = actor.clone();
+    let store = state.store.clone();
     let record = run(state.store, move |store| match body.kind.as_str() {
         "postgres" => {
             let endpoint: PgEndpoint =
@@ -639,7 +671,85 @@ async fn create_connection(
         _ => Err(StoreError::Invalid),
     })
     .await?;
+    let record = if tags.is_some() || restricted.is_some() {
+        run(store, move |store| {
+            store.connection_settings(&settings_actor, &record.id, tags, restricted)?;
+            store.connection(&settings_actor, &record.id)
+        })
+        .await?
+    } else {
+        record
+    };
     Ok((StatusCode::CREATED, Json(record)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettingsRequest {
+    tags: Option<Vec<String>>,
+    restricted: Option<bool>,
+}
+
+async fn connection_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<SettingsRequest>, JsonRejection>,
+) -> Result<Json<ConnectionRecord>, ApiError> {
+    let actor = administrator(&state, &headers).await?;
+    let body = parse_body(body)?;
+    let record = run(state.store, move |store| {
+        store.connection_settings(&actor, &id, body.tags, body.restricted)?;
+        store.connection(&actor, &id)
+    })
+    .await?;
+    Ok(Json(record))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VariableRequest {
+    name: String,
+    value: String,
+}
+
+async fn list_variables(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<crate::variables::VariableView>>, ApiError> {
+    let actor = principal(&state, &headers).await?;
+    Ok(Json(
+        run(state.store, move |store| store.variables(&actor, &id)).await?,
+    ))
+}
+
+async fn set_variable(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<VariableRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<crate::variables::VariableView>), ApiError> {
+    let actor = administrator(&state, &headers).await?;
+    let body = parse_body(body)?;
+    let view = run(state.store, move |store| {
+        store.set_variable(&actor, &id, &body.name, body.value)
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+async fn delete_variable(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, name)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let actor = administrator(&state, &headers).await?;
+    run(state.store, move |store| {
+        store.delete_variable(&actor, &id, &name)
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn get_connection(

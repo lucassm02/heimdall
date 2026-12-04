@@ -43,6 +43,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     vault.verify_or_initialize(&database)?;
     database.check_ready()?;
     let store = Arc::new(Store::new(database.clone(), vault));
+    if args.first().is_some_and(|arg| arg == "reset-password") {
+        store.reset_password()?;
+        println!("console password cleared: the next console visit asks for a new one");
+        return Ok(());
+    }
     match args.first().map(String::as_str) {
         Some("bootstrap") if args.len() <= 2 => {
             let issued = store

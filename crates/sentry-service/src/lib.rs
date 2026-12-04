@@ -1,4 +1,5 @@
 pub mod api;
+pub mod auth;
 pub mod config;
 pub mod console;
 pub mod control;
@@ -10,9 +11,9 @@ pub mod operations;
 pub mod paging;
 pub mod policy;
 pub mod risk;
-pub mod risk_advisor;
 pub mod simulation;
 pub mod store;
+pub mod variables;
 pub mod vault;
 #[cfg(windows)]
 pub mod winsec;

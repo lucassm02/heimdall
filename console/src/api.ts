@@ -4,7 +4,7 @@ export type HttpEndpoint = { scheme: string; host: string; port: number; base_pa
 export type SqliteEndpoint = { path: string }
 export type KeyValueEndpoint = { host: string; port: number }
 export type ElasticsearchEndpoint = { host: string; port: number; username?: string | null }
-export type Connection = { id: string; name: string; kind: string; endpoint: PgEndpoint | HttpEndpoint | SqliteEndpoint | KeyValueEndpoint | ElasticsearchEndpoint; revoked: boolean; test_target: boolean }
+export type Connection = { id: string; name: string; kind: string; endpoint: PgEndpoint | HttpEndpoint | SqliteEndpoint | KeyValueEndpoint | ElasticsearchEndpoint; revoked: boolean; test_target: boolean; restricted: boolean; tags: string[] }
 export type PgTemplate = { table: string; columns: string[]; aliases?: Record<string, string>; parameters: { name: string; column: string; kind: string; min?: number | null; max?: number | null; max_length?: number | null }[]; limit: number; max_runtime_seconds?: number; transform_version?: number; transform?: Record<string, unknown> }
 export type HttpTemplate = { method: 'get' | 'post'; path: string; headers: Record<string, string>; parameters: { name: string; kind: string; max_length?: number | null }[]; response_fields: string[]; max_request_bytes: number; max_response_bytes: number; timeout_ms: number; effect: 'read' | 'external_write'; send_idempotency_key: boolean }
 export type SqlServerTemplate = { table: string; columns: { name: string; kind: string }[]; parameters: { name: string; column: string; kind: string; max_length?: number | null }[]; limit: number; timeout_ms: number }
@@ -18,9 +18,8 @@ export type PolicyView = { version: number; policy: Policy }
 export type RiskReport = { version: number; capacity: string; scope: string; effect: string; level: string; classified: boolean; reasons: string[]; limitations: string[] }
 export type RevisionView = { operation_id: string; connection_id: string; destination: Connection['endpoint']; revision: number; author_id: string | null; created_at: string; template: Template; risk: RiskReport; changed_fields: string[] }
 export type SimulationVerdict = { id: string; operation_id: string; revision: number; test_connection_id: string; policy_version: number; outcome: string; inspected_rows: number; sampled_limit: number; predicted_effect: string; risk: RiskReport; unknowns: string[] }
-export type RequestView = { id: string; correlation_id: string; connection_id: string; connection_name: string; session_id: string; agent_id: string; agent_name: string; operation_id: string; operation_name: string; revision: number; purpose: string; state: string; decision: string; policy_version: number; created_at: string; deadline_epoch: number }
+export type RequestView = { id: string; correlation_id: string; connection_id: string; connection_name: string; session_id: string; agent_id: string; agent_name: string; operation_id: string; operation_name: string; revision: number; purpose: string; state: string; decision: string; policy_version: number; created_at: string; deadline_epoch: number; parameters: Record<string, unknown> | null }
 export type RequestDetail = RequestView & { endpoint: Connection['endpoint']; protected_parameters: string[]; rule_class: string; risk_hint: string; risk: RiskReport; decision_valid_until_epoch: number }
-export type RiskAdvice = { decision: string; advice: { status: 'disabled' | 'unavailable' | 'ready'; deterministic_level: string; model_level: string | null; confidence: number | null; reason_codes: string[]; divergent: boolean | null } }
 export type ProgressEvent = { sequence: number; id: string; kind: string; occurred_at: string; outcome: string | null }
 export type ResultPage = { version: number; rows: Record<string, unknown>[]; schema: { name: string; value_kind: string }[]; coverage: { kind: string; partial: boolean; truncated: boolean; units: string; emitted_rows: number; stored_rows: number }; next_cursor: string | null; budget: { tokenizer: string; tokens: number; estimated: boolean; bytes: number } }
 export type DispatchStatus = { suspended: boolean; generation: number; cancel_requested: number; cancelled_before_dispatch: number }
@@ -85,3 +84,7 @@ export async function followProgress(token: string, id: string, after: number, o
     }
   }
 }
+
+export type VariableView = { name: string; created_at: string }
+export type IdentityRecord = { id: string; kind: string; display_name: string; roles: string[] }
+export type IssuedToken = { id: string; identity_id: string; token: string }

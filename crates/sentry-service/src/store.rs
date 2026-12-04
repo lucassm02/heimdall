@@ -103,7 +103,11 @@ pub struct ConnectionRecord {
     pub endpoint: serde_json::Value,
     pub revoked: bool,
     pub test_target: bool,
+    pub restricted: bool,
+    pub tags: Vec<String>,
 }
+
+type ConnectionRow = (String, String, String, Option<String>, bool, bool, String);
 
 #[derive(Serialize)]
 pub struct IdentityRecord {
@@ -178,6 +182,33 @@ impl Store {
             .map(|value| parse_role(&value.map_err(internal)?))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Some(Principal { id, kind, roles }))
+    }
+
+    /// Active agent identities (one per MCP client), newest first.
+    pub fn agents(&self, actor: &Principal) -> Result<Vec<IdentityRecord>, StoreError> {
+        if !actor.has(Role::Administer) {
+            return Err(StoreError::Forbidden);
+        }
+        let connection = self.db.connect().map_err(internal)?;
+        let mut stmt = connection
+            .prepare("SELECT id, display_name FROM identities WHERE kind = 'agent' AND revoked_at IS NULL ORDER BY rowid DESC LIMIT 200")
+            .map_err(internal)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(internal)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(internal)?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, display_name)| IdentityRecord {
+                id,
+                kind: IdentityKind::Agent,
+                display_name,
+                roles: vec![Role::Execute],
+            })
+            .collect())
     }
 
     pub fn create_identity(
@@ -360,6 +391,8 @@ impl Store {
             endpoint: serde_json::to_value(endpoint).map_err(internal)?,
             revoked: false,
             test_target,
+            restricted: false,
+            tags: Vec::new(),
         })
     }
 
@@ -828,20 +861,23 @@ impl Store {
             endpoint,
             revoked: false,
             test_target,
+            restricted: false,
+            tags: Vec::new(),
         })
     }
 
     pub fn connection(&self, actor: &Principal, id: &str) -> Result<ConnectionRecord, StoreError> {
         let connection = self.db.connect().map_err(internal)?;
-        let row: Option<(String, String, String, Option<String>, bool)> = connection
+        let row: Option<ConnectionRow> = connection
             .query_row(
-                "SELECT name, kind, endpoint, revoked_at, test_target FROM connections WHERE id = ?1",
+                "SELECT name, kind, endpoint, revoked_at, test_target, restricted, tags_json FROM connections WHERE id = ?1",
                 [id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
             )
             .optional()
             .map_err(internal)?;
-        let Some((name, kind, endpoint, revoked_at, test_target)) = row else {
+        let Some((name, kind, endpoint, revoked_at, test_target, restricted, tags_json)) = row
+        else {
             return Err(StoreError::NotFound);
         };
         if revoked_at.is_some()
@@ -1022,6 +1058,8 @@ impl Store {
             endpoint,
             revoked: false,
             test_target,
+            restricted,
+            tags: serde_json::from_str(&tags_json).map_err(internal)?,
         })
     }
 
@@ -1038,7 +1076,7 @@ impl Store {
             return Ok(false);
         }
         let connection = self.db.connect().map_err(internal)?;
-        let count: i64 = connection.query_row("SELECT count(*) FROM connection_grants g JOIN connections c ON c.id = g.connection_id WHERE g.connection_id = ?1 AND g.identity_id = ?2 AND g.role = ?3 AND c.revoked_at IS NULL", params![connection_id, actor.id, role_name(role)], |row| row.get(0)).map_err(internal)?;
+        let count: i64 = connection.query_row("SELECT count(*) FROM connections c WHERE c.id = ?1 AND c.revoked_at IS NULL AND ((c.restricted = 0 AND c.test_target = 0) OR EXISTS(SELECT 1 FROM connection_grants g WHERE g.connection_id = c.id AND g.identity_id = ?2 AND g.role = ?3))", params![connection_id, actor.id, role_name(role)], |row| row.get(0)).map_err(internal)?;
         Ok(count > 0)
     }
 
@@ -1176,6 +1214,7 @@ impl Store {
             [secret],
         )
         .map_err(internal)?;
+        tx.execute("UPDATE secret_refs SET revoked_at = CURRENT_TIMESTAMP WHERE revoked_at IS NULL AND id IN (SELECT secret_ref_id FROM connection_variables WHERE connection_id = ?1)", [id]).map_err(internal)?;
         record_connection_event(&tx, &actor.id, id, "connection_revoked")?;
         tx.commit().map_err(internal)?;
         Ok(())
@@ -1562,10 +1601,19 @@ fn insert_token(
     connection: &rusqlite::Connection,
     identity_id: &str,
 ) -> Result<IssuedToken, StoreError> {
+    insert_token_for(connection, identity_id, "+90 days")
+}
+
+/// Issue a token for `identity_id` that expires after `lifetime` (an SQLite modifier).
+pub(crate) fn insert_token_for(
+    connection: &rusqlite::Connection,
+    identity_id: &str,
+    lifetime: &str,
+) -> Result<IssuedToken, StoreError> {
     let id = Uuid::new_v4().to_string();
     let value = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let hash = Sha256::digest(value.as_bytes());
-    connection.execute("INSERT INTO auth_tokens(id, identity_id, token_hash, expires_at) VALUES (?1, ?2, ?3, datetime('now', '+90 days'))", params![id, identity_id, hash.as_slice()]).map_err(internal)?;
+    connection.execute("INSERT INTO auth_tokens(id, identity_id, token_hash, expires_at) VALUES (?1, ?2, ?3, datetime('now', ?4))", params![id, identity_id, hash.as_slice(), lifetime]).map_err(internal)?;
     Ok(IssuedToken {
         id,
         identity_id: identity_id.to_owned(),
@@ -1650,13 +1698,18 @@ mod tests {
         store
             .grant(&admin, &connection.id, &agent_a.id, Role::Execute)
             .unwrap();
+        // Open connections need only the role; grants isolate restricted ones.
+        assert!(store.connection(&b, &connection.id).is_ok());
+        store
+            .connection_settings(&admin, &connection.id, None, Some(true))
+            .unwrap();
         let result_id = Uuid::new_v4().to_string();
         {
             let sql = db.connect().unwrap();
             sql.execute("INSERT INTO result_metadata(id, connection_id, summary_json) VALUES (?1, ?2, '{}')", params![result_id, connection.id]).unwrap();
         }
         assert!(store.connection(&a, &connection.id).is_ok());
-        assert_eq!(store.history(&a, &connection.id).unwrap().len(), 2);
+        assert_eq!(store.history(&a, &connection.id).unwrap().len(), 3);
         assert_eq!(store.result_metadata(&a, &result_id).unwrap().id, result_id);
         assert!(matches!(
             store.connection(&b, &connection.id),

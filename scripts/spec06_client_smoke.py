@@ -15,6 +15,7 @@ def pending(agent_token: str, approver_token: str, request_id: str, body: str) -
     rest = SentryClient(BASE, agent_token)
     mcp = SentryMCPClient(BASE, agent_token)
     assert [tool["name"] for tool in mcp.list_tools()] == [
+        "sentry_list_connections", "sentry_list_operations", "sentry_open_session",
         "sentry_submit_request", "sentry_get_request", "sentry_get_events",
         "sentry_get_result_page", "sentry_cancel_request",
     ]

@@ -403,7 +403,8 @@ impl Store {
             .vault
             .decrypt(&request_id, &encrypted_payload)
             .map_err(|_| StoreError::Unavailable)?;
-        let parameters = serde_json::from_slice(&parameters).map_err(internal)?;
+        let parameters: Value = serde_json::from_slice(&parameters).map_err(internal)?;
+        let parameters = crate::variables::resolve(&tx, &self.vault, &connection_id, &parameters)?;
         let policy: crate::policy::PolicySet =
             serde_json::from_str(&policy_json).map_err(internal)?;
         if !policy.valid() {

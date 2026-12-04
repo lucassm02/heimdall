@@ -743,7 +743,11 @@ impl Store {
         }
         let definition_value: Value = serde_json::from_str(&definition).map_err(internal)?;
         let template = OperationTemplate::parse(&kind, &definition_value)?;
-        if !template.accepts(&input.parameters) {
+        // Variable references are checked and evaluated with their values, but the stored
+        // payload keeps the reference so neither the console nor the agent sees the value.
+        let resolved =
+            crate::variables::resolve(&tx, &self.vault, &input.connection_id, &input.parameters)?;
+        if !template.accepts(&resolved) {
             return Err(StoreError::Invalid);
         }
         if input.deadline_epoch > now + template.max_runtime_seconds() {
@@ -754,13 +758,8 @@ impl Store {
         if !policy.valid() {
             return Err(StoreError::Unavailable);
         }
-        let mut evaluated = policy::evaluate(
-            &policy,
-            &input.operation_id,
-            input.revision,
-            &input.parameters,
-            now,
-        );
+        let mut evaluated =
+            policy::evaluate(&policy, &input.operation_id, input.revision, &resolved, now);
         let single_use = evaluated.decision == Decision::Authorized
             && policy.rules.iter().any(|rule| {
                 rule.operation_id == input.operation_id
@@ -1004,7 +1003,7 @@ pub(crate) fn require_scope(
     if !actor.has(role) {
         return Err(StoreError::NotFound);
     }
-    let count:i64=db.query_row("SELECT count(*) FROM identities i JOIN identity_roles r ON r.identity_id=i.id JOIN connection_grants g ON g.identity_id=i.id AND g.role=r.role WHERE i.id=?1 AND i.revoked_at IS NULL AND r.role=?2 AND g.connection_id=?3",params![actor.id,match role{Role::Execute=>"execute",Role::Approve=>"approve",Role::Administer=>"administer"},id],|row|row.get(0)).map_err(internal)?;
+    let count:i64=db.query_row("SELECT count(*) FROM identities i JOIN identity_roles r ON r.identity_id=i.id JOIN connections c ON c.id=?3 WHERE i.id=?1 AND i.revoked_at IS NULL AND r.role=?2 AND ((c.restricted=0 AND c.test_target=0) OR EXISTS(SELECT 1 FROM connection_grants g WHERE g.identity_id=i.id AND g.role=r.role AND g.connection_id=c.id))",params![actor.id,match role{Role::Execute=>"execute",Role::Approve=>"approve",Role::Administer=>"administer"},id],|row|row.get(0)).map_err(internal)?;
     if count > 0 {
         Ok(())
     } else {
@@ -1153,12 +1152,12 @@ pub(crate) fn snapshot_valid(
         return Ok(false);
     }
     if matches!(state.as_str(), "queued" | "executing") && decision_actor != agent_id {
-        let approver_active:i64=db.query_row("SELECT count(*) FROM identities i JOIN identity_roles r ON r.identity_id=i.id WHERE i.id=?1 AND i.kind='operator' AND i.revoked_at IS NULL AND ((r.role='administer') OR (r.role='approve' AND EXISTS(SELECT 1 FROM connection_grants g WHERE g.identity_id=i.id AND g.connection_id=?2 AND g.role='approve')))",params![decision_actor,connection_id],|row|row.get(0)).map_err(internal)?;
+        let approver_active:i64=db.query_row("SELECT count(*) FROM identities i JOIN identity_roles r ON r.identity_id=i.id WHERE i.id=?1 AND i.kind='operator' AND i.revoked_at IS NULL AND ((r.role='administer') OR (r.role='approve' AND (EXISTS(SELECT 1 FROM connections c WHERE c.id=?2 AND c.restricted=0 AND c.test_target=0) OR EXISTS(SELECT 1 FROM connection_grants g WHERE g.identity_id=i.id AND g.connection_id=?2 AND g.role='approve'))))",params![decision_actor,connection_id],|row|row.get(0)).map_err(internal)?;
         if approver_active == 0 {
             return Ok(false);
         }
     }
-    let scope:i64=db.query_row("SELECT count(*) FROM sessions s JOIN identities i ON i.id=s.agent_id JOIN identity_roles ir ON ir.identity_id=i.id AND ir.role='execute' JOIN connection_grants g ON g.identity_id=i.id AND g.role='execute' JOIN connections c ON c.id=g.connection_id WHERE s.id=?1 AND g.connection_id=?2 AND s.revoked_at IS NULL AND s.expires_at>CURRENT_TIMESTAMP AND i.revoked_at IS NULL AND c.revoked_at IS NULL",params![session_id,connection_id],|row|row.get(0)).map_err(internal)?;
+    let scope:i64=db.query_row("SELECT count(*) FROM sessions s JOIN identities i ON i.id=s.agent_id JOIN identity_roles ir ON ir.identity_id=i.id AND ir.role='execute' JOIN connections c ON c.id=?2 WHERE s.id=?1 AND ((c.restricted=0 AND c.test_target=0) OR EXISTS(SELECT 1 FROM connection_grants g WHERE g.identity_id=i.id AND g.role='execute' AND g.connection_id=c.id)) AND s.revoked_at IS NULL AND s.expires_at>CURRENT_TIMESTAMP AND i.revoked_at IS NULL AND c.revoked_at IS NULL",params![session_id,connection_id],|row|row.get(0)).map_err(internal)?;
     if scope == 0 {
         return Ok(false);
     }

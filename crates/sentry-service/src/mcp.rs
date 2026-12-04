@@ -55,7 +55,10 @@ fn known_arguments(arguments: &Value, names: &[&str]) -> bool {
 
 fn tools_list() -> Value {
     json!({"tools":[
-        {"name":"sentry_submit_request","description":"Submit an approved operation intent. Returns its durable request ID immediately; use sentry_get_request to follow approval or execution.","inputSchema":{"type":"object","required":["session_id","connection_id","operation_id","revision","parameters","purpose","idempotency_key","deadline_epoch"],"properties":{"session_id":{"type":"string"},"connection_id":{"type":"string"},"operation_id":{"type":"string"},"revision":{"type":"integer"},"parameters":{"type":"object"},"purpose":{"type":"string"},"idempotency_key":{"type":"string"},"deadline_epoch":{"type":"integer"}},"additionalProperties":false}},
+        {"name":"sentry_list_connections","description":"List the connections this token may use: id, name, kind, non-secret endpoint, tags and the names of the connection's variables. Credentials and variable values are never returned. Pick the connection yourself (for example the one tagged staging rather than production).","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+        {"name":"sentry_list_operations","description":"List the operations of one connection with their current revision and template, including each parameter's name, type and limits. Requests can only run these operations.","inputSchema":{"type":"object","required":["connection_id"],"properties":{"connection_id":{"type":"string"}},"additionalProperties":false}},
+        {"name":"sentry_open_session","description":"Open a session for this agent run. Pass its id to sentry_submit_request.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+        {"name":"sentry_submit_request","description":"Submit a request to run one operation. Describe in purpose exactly what you are doing and why: the operator approves from that text and the parameter values. To use a connection variable without seeing it, pass {\"$var\": \"NAME\"} as the parameter value. Returns the request ID immediately; use sentry_get_request to follow approval or execution.","inputSchema":{"type":"object","required":["session_id","connection_id","operation_id","revision","parameters","purpose","idempotency_key","deadline_epoch"],"properties":{"session_id":{"type":"string"},"connection_id":{"type":"string"},"operation_id":{"type":"string"},"revision":{"type":"integer"},"parameters":{"type":"object"},"purpose":{"type":"string"},"idempotency_key":{"type":"string"},"deadline_epoch":{"type":"integer"}},"additionalProperties":false}},
         {"name":"sentry_get_request","description":"Read the current state of a previously submitted request, including one awaiting operator approval.","inputSchema":{"type":"object","required":["request_id"],"properties":{"request_id":{"type":"string"}},"additionalProperties":false}},
         {"name":"sentry_get_events","description":"Read the durable progress and decision history after reconnecting.","inputSchema":{"type":"object","required":["request_id"],"properties":{"request_id":{"type":"string"}},"additionalProperties":false}},
         {"name":"sentry_get_result_page","description":"Read a completed, inspected result page with an opaque cursor and an optional exact cl100k_base token budget.","inputSchema":{"type":"object","required":["request_id"],"properties":{"request_id":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100},"cursor":{"type":"string"},"tokenizer":{"type":"string"},"max_tokens":{"type":"integer"},"max_bytes":{"type":"integer"}},"additionalProperties":false}},
@@ -116,6 +119,47 @@ async fn call_tool(
                 store.submit_request(&actor, input).and_then(|record| {
                     serde_json::to_value(record).map_err(|_| StoreError::Internal)
                 })
+            })
+            .await
+        }
+        "sentry_list_connections" => {
+            if !known_arguments(&arguments, &[]) {
+                return Err(StoreError::Invalid);
+            }
+            run(store, move |store| {
+                let mut listed = Vec::new();
+                for connection in store.usable_connections(&actor)? {
+                    let variables: Vec<String> = store
+                        .variables(&actor, &connection.id)?
+                        .into_iter()
+                        .map(|variable| variable.name)
+                        .collect();
+                    listed.push(json!({"id":connection.id,"name":connection.name,"kind":connection.kind,"endpoint":connection.endpoint,"tags":connection.tags,"variables":variables}));
+                }
+                Ok(json!({ "connections": listed }))
+            })
+            .await
+        }
+        "sentry_list_operations" => {
+            if !known_arguments(&arguments, &["connection_id"]) {
+                return Err(StoreError::Invalid);
+            }
+            let id = arguments
+                .get("connection_id")
+                .and_then(Value::as_str)
+                .ok_or(StoreError::Invalid)?
+                .to_owned();
+            run(store, move |store| {
+                Ok(json!({ "operations": store.operations_of(&actor, &id)? }))
+            })
+            .await
+        }
+        "sentry_open_session" => {
+            if !known_arguments(&arguments, &[]) {
+                return Err(StoreError::Invalid);
+            }
+            run(store, move |store| {
+                Ok(json!({ "session_id": store.create_session(&actor)? }))
             })
             .await
         }
@@ -269,7 +313,10 @@ pub async fn handle(
             };
             if !matches!(
                 name,
-                "sentry_submit_request"
+                "sentry_list_connections"
+                    | "sentry_list_operations"
+                    | "sentry_open_session"
+                    | "sentry_submit_request"
                     | "sentry_get_request"
                     | "sentry_get_events"
                     | "sentry_get_result_page"

@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_foundation.sql"),
     include_str!("../migrations/0002_identity_vault.sql"),
@@ -14,6 +14,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0005_result_inspection.sql"),
     include_str!("../migrations/0006_catalog.sql"),
     include_str!("../migrations/0007_control.sql"),
+    include_str!("../migrations/0008_connection_variables.sql"),
 ];
 
 #[derive(Debug, Clone)]

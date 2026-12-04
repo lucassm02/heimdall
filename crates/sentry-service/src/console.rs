@@ -4,7 +4,6 @@ use crate::{
     operations::{OperationTemplate, RequestRecord},
     policy::PolicySet,
     risk::{self, RiskReport},
-    risk_advisor::{self, AdvisorMetadata},
     store::{ConnectionRecord, Principal, Store, StoreError},
     AppState,
 };
@@ -12,7 +11,7 @@ use axum::{
     extract::{rejection::QueryRejection, Path, Query, State},
     http::{header::CACHE_CONTROL, HeaderMap},
     response::IntoResponse,
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use rusqlite::{params, OptionalExtension};
@@ -29,10 +28,10 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/console/operations/{id}/simulations", get(simulations))
         .route("/v1/console/requests", get(requests))
         .route("/v1/console/requests/{id}", get(request_detail))
-        .route(
-            "/v1/console/requests/{id}/risk-advice",
-            get(request_risk_advice),
-        )
+        .route("/v1/console/auth", get(auth_state))
+        .route("/v1/console/login", post(login))
+        .route("/v1/console/logout", post(logout))
+        .route("/v1/console/password", post(change_password))
 }
 
 #[derive(Serialize)]
@@ -97,6 +96,32 @@ pub struct RequestView {
     policy_version: i64,
     created_at: String,
     deadline_epoch: i64,
+    /// Parameter values as the agent sent them; variable references stay `{"$var": NAME}`.
+    parameters: serde_json::Value,
+}
+
+type DetailRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    i64,
+    Vec<u8>,
+);
+
+/// Decrypted request parameters for the operator. Purged payloads show as null.
+fn shown_parameters(vault: &crate::vault::Vault, id: &str, payload: &[u8]) -> serde_json::Value {
+    vault
+        .decrypt(id, payload)
+        .ok()
+        .and_then(|clear| serde_json::from_slice(&clear).ok())
+        .unwrap_or(serde_json::Value::Null)
 }
 
 #[derive(Serialize)]
@@ -109,12 +134,6 @@ pub struct RequestDetail {
     risk_hint: &'static str,
     risk: RiskReport,
     decision_valid_until_epoch: i64,
-}
-
-#[derive(Serialize)]
-struct AdvisoryView {
-    decision: String,
-    advice: risk_advisor::Advisory,
 }
 
 fn operator(actor: &Principal) -> Result<(), StoreError> {
@@ -271,7 +290,7 @@ impl Store {
     ) -> Result<Vec<ConnectionRecord>, StoreError> {
         operator(actor)?;
         let db = self.db.connect().map_err(|_| StoreError::Internal)?;
-        let mut stmt = db.prepare("SELECT c.id FROM connections c WHERE c.revoked_at IS NULL AND (?1=1 OR EXISTS(SELECT 1 FROM connection_grants g WHERE g.connection_id=c.id AND g.identity_id=?2 AND g.role='approve')) ORDER BY c.name,c.id LIMIT 100").map_err(|_| StoreError::Internal)?;
+        let mut stmt = db.prepare("SELECT c.id FROM connections c WHERE c.revoked_at IS NULL AND (?1=1 OR (c.restricted=0 AND c.test_target=0) OR EXISTS(SELECT 1 FROM connection_grants g WHERE g.connection_id=c.id AND g.identity_id=?2 AND g.role='approve')) ORDER BY c.name,c.id LIMIT 100").map_err(|_| StoreError::Internal)?;
         let ids = stmt
             .query_map(params![actor.has(Role::Administer), actor.id], |row| {
                 row.get::<_, String>(0)
@@ -288,6 +307,15 @@ impl Store {
         connection_id: &str,
     ) -> Result<Vec<OperationView>, StoreError> {
         operator(actor)?;
+        self.operations_of(actor, connection_id)
+    }
+
+    /// Current operations of a connection the actor may use or approve (agents included).
+    pub fn operations_of(
+        &self,
+        actor: &Principal,
+        connection_id: &str,
+    ) -> Result<Vec<OperationView>, StoreError> {
         self.connection(actor, connection_id)?;
         let db = self.db.connect().map_err(|_| StoreError::Internal)?;
         let mut stmt = db.prepare("SELECT o.id,o.name,o.current_revision,r.definition_json FROM operations o JOIN operation_revisions r ON r.operation_id=o.id AND r.revision=o.current_revision WHERE o.connection_id=?1 ORDER BY o.name,o.id LIMIT 100").map_err(|_| StoreError::Internal)?;
@@ -451,7 +479,7 @@ impl Store {
             return Err(StoreError::Invalid);
         }
         let db = self.db.connect().map_err(|_| StoreError::Internal)?;
-        let mut stmt=db.prepare("SELECT r.id,r.correlation_id,r.connection_id,c.name,r.session_id,s.agent_id,i.display_name,r.operation_id,o.name,r.revision,r.purpose,r.state,d.decision,d.policy_version,r.created_at,r.deadline_epoch FROM requests r JOIN sessions s ON s.id=r.session_id JOIN identities i ON i.id=s.agent_id JOIN operations o ON o.id=r.operation_id JOIN connections c ON c.id=r.connection_id JOIN decisions d ON d.request_id=r.id WHERE c.revoked_at IS NULL AND (?1=1 OR EXISTS(SELECT 1 FROM connection_grants g WHERE g.connection_id=r.connection_id AND g.identity_id=?2 AND g.role='approve')) AND (?3 IS NULL OR r.state=?3) AND (?4 IS NULL OR r.connection_id=?4) AND (?5 IS NULL OR s.agent_id=?5) AND (?6 IS NULL OR r.session_id=?6) ORDER BY r.created_at DESC,r.rowid DESC LIMIT ?7").map_err(|_|StoreError::Internal)?;
+        let mut stmt=db.prepare("SELECT r.id,r.correlation_id,r.connection_id,c.name,r.session_id,s.agent_id,i.display_name,r.operation_id,o.name,r.revision,r.purpose,r.state,d.decision,d.policy_version,r.created_at,r.deadline_epoch,r.protected_payload FROM requests r JOIN sessions s ON s.id=r.session_id JOIN identities i ON i.id=s.agent_id JOIN operations o ON o.id=r.operation_id JOIN connections c ON c.id=r.connection_id JOIN decisions d ON d.request_id=r.id WHERE c.revoked_at IS NULL AND (?1=1 OR (c.restricted=0 AND c.test_target=0) OR EXISTS(SELECT 1 FROM connection_grants g WHERE g.connection_id=r.connection_id AND g.identity_id=?2 AND g.role='approve')) AND (?3 IS NULL OR r.state=?3) AND (?4 IS NULL OR r.connection_id=?4) AND (?5 IS NULL OR s.agent_id=?5) AND (?6 IS NULL OR r.session_id=?6) ORDER BY r.created_at DESC,r.rowid DESC LIMIT ?7").map_err(|_|StoreError::Internal)?;
         let rows = stmt
             .query_map(
                 params![
@@ -481,6 +509,11 @@ impl Store {
                         policy_version: row.get(13)?,
                         created_at: row.get(14)?,
                         deadline_epoch: row.get(15)?,
+                        parameters: shown_parameters(
+                            &self.vault,
+                            &row.get::<_, String>(0)?,
+                            &row.get::<_, Vec<u8>>(16)?,
+                        ),
                     })
                 },
             )
@@ -497,7 +530,7 @@ impl Store {
         operator(actor)?;
         let _: RequestRecord = self.request(actor, id)?;
         let db = self.db.connect().map_err(|_| StoreError::Internal)?;
-        let row: (String,String,String,String,String,String,String,String,String,i64,i64)=db.query_row("SELECT r.correlation_id,r.connection_id,c.name,r.session_id,s.agent_id,i.display_name,r.operation_id,o.name,r.purpose,r.revision,r.deadline_epoch FROM requests r JOIN connections c ON c.id=r.connection_id JOIN sessions s ON s.id=r.session_id JOIN identities i ON i.id=s.agent_id JOIN operations o ON o.id=r.operation_id WHERE r.id=?1",[id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?,row.get(8)?,row.get(9)?,row.get(10)?))).map_err(|_|StoreError::Internal)?;
+        let row: DetailRow=db.query_row("SELECT r.correlation_id,r.connection_id,c.name,r.session_id,s.agent_id,i.display_name,r.operation_id,o.name,r.purpose,r.revision,r.deadline_epoch,r.protected_payload FROM requests r JOIN connections c ON c.id=r.connection_id JOIN sessions s ON s.id=r.session_id JOIN identities i ON i.id=s.agent_id JOIN operations o ON o.id=r.operation_id WHERE r.id=?1",[id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?,row.get(8)?,row.get(9)?,row.get(10)?,row.get(11)?))).map_err(|_|StoreError::Internal)?;
         let (
             correlation_id,
             connection_id,
@@ -510,6 +543,7 @@ impl Store {
             purpose,
             revision,
             deadline_epoch,
+            payload,
         ) = row;
         let (state,created_at,decision,policy_version,valid_until,definition,endpoint_json,policy_json,kind):(String,String,String,i64,i64,String,String,String,String)=db.query_row("SELECT r.state,r.created_at,d.decision,d.policy_version,d.valid_until_epoch,rev.definition_json,c.endpoint,p.rules_json,c.kind FROM requests r JOIN decisions d ON d.request_id=r.id JOIN operation_revisions rev ON rev.operation_id=r.operation_id AND rev.revision=r.revision JOIN connections c ON c.id=r.connection_id JOIN policies p ON p.id=d.policy_id AND p.version=d.policy_version WHERE r.id=?1",[id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?,row.get(8)?))).map_err(|_|StoreError::Internal)?;
         let template: serde_json::Value =
@@ -561,6 +595,7 @@ impl Store {
                 policy_version,
                 created_at,
                 deadline_epoch,
+                parameters: shown_parameters(&self.vault, id, &payload),
             },
             endpoint: serde_json::from_str(&endpoint_json).map_err(|_| StoreError::Internal)?,
             protected_parameters,
@@ -673,33 +708,80 @@ async fn request_detail(
     Ok(([(CACHE_CONTROL, "no-store")], Json(record)))
 }
 
-async fn request_risk_advice(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<impl IntoResponse, ApiError> {
-    let actor = principal(&state, &headers).await?;
-    let (metadata, decision) = run(state.store, move |store| {
-        let detail = store.console_request_detail(&actor, &id)?;
-        let connection = store.connection(&actor, &detail.request.connection_id)?;
-        let report = detail.risk;
-        Ok((
-            AdvisorMetadata {
-                contract_version: 1,
-                connector_kind: connection.kind.to_owned(),
-                deterministic_level: report.level.to_owned(),
-                capacity: report.capacity.to_owned(),
-                scope: report.scope.to_owned(),
-                effect: report.effect.to_owned(),
-                reason_codes: report.reasons.into_iter().map(str::to_owned).collect(),
-            },
-            detail.request.decision,
-        ))
-    })
-    .await?;
-    let advice = risk_advisor::advise(metadata).await;
+#[derive(Serialize)]
+struct AuthState {
+    password_set: bool,
+}
+
+async fn auth_state(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    let password_set = run(state.store, |store| store.password_set()).await?;
     Ok((
         [(CACHE_CONTROL, "no-store")],
-        Json(AdvisoryView { decision, advice }),
+        Json(AuthState { password_set }),
     ))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoginRequest {
+    password: String,
+}
+
+#[derive(Serialize)]
+struct LoginResponse {
+    token: String,
+}
+
+async fn login(
+    State(state): State<AppState>,
+    Json(body): Json<LoginRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    match run(state.store, move |store| store.login(body.password)).await {
+        Ok(issued) => Ok((
+            [(CACHE_CONTROL, "no-store")],
+            Json(LoginResponse {
+                token: issued.value,
+            }),
+        )),
+        Err(error) => {
+            // ponytail: a fixed delay per failed attempt; add a lockout if the console is ever exposed beyond localhost.
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            Err(error)
+        }
+    }
+}
+
+async fn logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<axum::http::StatusCode, ApiError> {
+    principal(&state, &headers).await?;
+    let token = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .unwrap_or_default()
+        .to_owned();
+    run(state.store, move |store| store.logout(&token)).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasswordChange {
+    current_password: Option<String>,
+    new_password: String,
+}
+
+async fn change_password(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<PasswordChange>,
+) -> Result<axum::http::StatusCode, ApiError> {
+    let actor = principal(&state, &headers).await?;
+    run(state.store, move |store| {
+        store.set_password(&actor, body.current_password, body.new_password)
+    })
+    .await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
 }
