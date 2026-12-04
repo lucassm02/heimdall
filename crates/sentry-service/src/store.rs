@@ -195,7 +195,9 @@ impl Store {
         }
         let id = Uuid::new_v4().to_string();
         let mut connection = self.db.connect().map_err(internal)?;
-        let tx = connection.transaction().map_err(internal)?;
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(crate::metrics::sqlite_error)?;
         tx.execute(
             "INSERT INTO identities(id, kind, display_name) VALUES (?1, ?2, ?3)",
             params![id, kind_name(kind), display_name],

@@ -494,7 +494,7 @@ impl Store {
         // Reads precede the write; see Immediate note in store.rs grant().
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(internal)?;
+            .map_err(crate::metrics::sqlite_error)?;
         require_scope(&tx, actor, connection_id, Role::Administer)?;
         let kind: String = tx
             .query_row(
@@ -1224,6 +1224,19 @@ mod tests {
             transform: Transform::Rows,
         }
     }
+    fn retry_busy<T>(mut action: impl FnMut() -> Result<T, StoreError>) -> T {
+        for _ in 0..20 {
+            match action() {
+                Ok(value) => return value,
+                Err(StoreError::StorageBusy) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
+                Err(error) => panic!("unexpected storage error: {error:?}"),
+            }
+        }
+        panic!("storage did not recover after bounded retries")
+    }
+
     fn fixture() -> Fixture {
         let root = tempfile::tempdir().unwrap();
         let db = Arc::new(Database::initialize(root.path().join("data")).unwrap());
@@ -1382,18 +1395,6 @@ mod tests {
     }
     #[test]
     fn concurrent_decisions_cancellations_and_heartbeats_report_storage_latency() {
-        fn retry_busy<T>(mut action: impl FnMut() -> Result<T, StoreError>) -> T {
-            for _ in 0..20 {
-                match action() {
-                    Ok(value) => return value,
-                    Err(StoreError::StorageBusy) => {
-                        std::thread::sleep(std::time::Duration::from_millis(10))
-                    }
-                    Err(error) => panic!("unexpected control error: {error:?}"),
-                }
-            }
-            panic!("storage did not recover after bounded retries")
-        }
         let f = fixture();
         let mut requests = Vec::new();
         for index in 1..=8 {
@@ -1659,16 +1660,11 @@ mod tests {
     }
 
     #[test]
-    // ponytail: on the Windows runner the IMMEDIATE writers still exceed the 1 s busy
-    // timeout for an undiagnosed reason (errors are mapped to Internal); the deferred-upgrade
-    // bug this guards is SQLite-level and stays covered on Linux. Diagnose before enabling.
-    #[cfg_attr(
-        windows,
-        ignore = "lock wait on the Windows runner is under investigation"
-    )]
     fn operation_creation_survives_concurrent_writers() {
         // Reads precede the write in create_operation; a deferred transaction fails
-        // immediately with SQLITE_BUSY_SNAPSHOT when another writer commits in between.
+        // immediately with SQLITE_BUSY_SNAPSHOT when another writer commits in between,
+        // which surfaces as Internal. StorageBusy is a lock wait over the busy timeout
+        // (seen on the slower Windows runner) and is the retryable outcome callers get.
         let f = fixture();
         let barrier = Arc::new(Barrier::new(5));
         let writer = {
@@ -1676,13 +1672,13 @@ mod tests {
             thread::spawn(move || {
                 barrier.wait();
                 for i in 0..40 {
-                    store
-                        .create_identity(
+                    retry_busy(|| {
+                        store.create_identity(
                             IdentityKind::Agent,
                             format!("noise-{i}"),
                             vec![Role::Execute],
                         )
-                        .unwrap();
+                    });
                 }
             })
         };
@@ -1697,9 +1693,9 @@ mod tests {
                 thread::spawn(move || {
                     barrier.wait();
                     for i in 0..10 {
-                        store
-                            .create_operation(&admin, &id, &format!("op-{n}-{i}"), template())
-                            .unwrap();
+                        retry_busy(|| {
+                            store.create_operation(&admin, &id, &format!("op-{n}-{i}"), template())
+                        });
                     }
                 })
             })
