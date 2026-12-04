@@ -1,9 +1,10 @@
 name: CI
+# Manual only: the suite is expensive. Run it from the Actions tab before merging
+# or releasing.
 on:
-  push:
-  pull_request:
+  workflow_dispatch:
 
-# A newer push to the same branch supersedes older runs.
+# A newer run on the same ref supersedes older runs.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true

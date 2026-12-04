@@ -1,20 +1,9 @@
 name: Desktop builds
 # Windows installer (NSIS, per-user) and Linux packages (.deb, AppImage) with the
-# gateway, worker and console bundled. Run it from the Actions tab, or let the
-# release workflow call it.
+# gateway, worker and console bundled. Manual only: run it from the Actions tab,
+# or let the release workflow call it.
 on:
   workflow_dispatch:
-  # Also run when the desktop app or the Windows port changes, so the build is
-  # exercised before the workflow reaches the default branch.
-  push:
-    paths:
-      - 'console/**'
-      - 'crates/sentry-service/src/winsec.rs'
-      - 'crates/sentry-service/src/worker.rs'
-      - 'crates/sentry-service/Cargo.toml'
-      - 'crates/sentry-connectors/Cargo.toml'
-      - 'Cargo.lock'
-      - '.github/workflows/desktop.yml'
   workflow_call:
     inputs:
       version:
