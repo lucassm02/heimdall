@@ -32,6 +32,8 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/console/login", post(login))
         .route("/v1/console/logout", post(logout))
         .route("/v1/console/password", post(change_password))
+        .route("/v1/console/protection", post(set_protection))
+        .route("/v1/console/wipe", post(wipe))
 }
 
 #[derive(Serialize)]
@@ -708,17 +710,9 @@ async fn request_detail(
     Ok(([(CACHE_CONTROL, "no-store")], Json(record)))
 }
 
-#[derive(Serialize)]
-struct AuthState {
-    password_set: bool,
-}
-
 async fn auth_state(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
-    let password_set = run(state.store, |store| store.password_set()).await?;
-    Ok((
-        [(CACHE_CONTROL, "no-store")],
-        Json(AuthState { password_set }),
-    ))
+    let sign_in = run(state.store, |store| store.sign_in_state()).await?;
+    Ok(([(CACHE_CONTROL, "no-store")], Json(sign_in)))
 }
 
 #[derive(serde::Deserialize)]
@@ -743,8 +737,9 @@ async fn login(
                 token: issued.value,
             }),
         )),
+        // A wrong password (403) or locked sign-in (429) answers after a second; the
+        // lockout and the optional wipe live in Store::login.
         Err(error) => {
-            // ponytail: a fixed delay per failed attempt; add a lockout if the console is ever exposed beyond localhost.
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             Err(error)
         }
@@ -771,6 +766,8 @@ async fn logout(
 struct PasswordChange {
     current_password: Option<String>,
     new_password: String,
+    #[serde(default)]
+    hint: Option<String>,
 }
 
 async fn change_password(
@@ -780,7 +777,46 @@ async fn change_password(
 ) -> Result<axum::http::StatusCode, ApiError> {
     let actor = principal(&state, &headers).await?;
     run(state.store, move |store| {
-        store.set_password(&actor, body.current_password, body.new_password)
+        store.set_password(&actor, body.current_password, body.new_password, body.hint)
+    })
+    .await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Protection {
+    password: String,
+    wipe_after: Option<i64>,
+}
+
+async fn set_protection(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Protection>,
+) -> Result<axum::http::StatusCode, ApiError> {
+    let actor = principal(&state, &headers).await?;
+    run(state.store, move |store| {
+        store.set_wipe_after(&actor, body.password, body.wipe_after)
+    })
+    .await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WipeRequest {
+    password: String,
+}
+
+async fn wipe(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<WipeRequest>,
+) -> Result<axum::http::StatusCode, ApiError> {
+    let actor = principal(&state, &headers).await?;
+    run(state.store, move |store| {
+        store.wipe_with_password(&actor, body.password)
     })
     .await?;
     Ok(axum::http::StatusCode::NO_CONTENT)

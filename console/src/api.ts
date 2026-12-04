@@ -25,6 +25,11 @@ export type ResultPage = { version: number; rows: Record<string, unknown>[]; sch
 export type DispatchStatus = { suspended: boolean; generation: number; cancel_requested: number; cancelled_before_dispatch: number }
 export type MetricsReport = { samples: { name: string; count: number; p95_ms: number; max_ms: number }[]; wal_bytes: number; sample_limit: number }
 
+/** Public sign-in state: lockout and the optional erase-after-failures threshold. */
+export type SignInState = { password_set: boolean; retry_after: number | null; failed_attempts: number; wipe_after: number | null; hint: string | null }
+
+export const signInState = () => fetch('/v1/console/auth', { cache: 'no-store' }).then(response => response.json() as Promise<SignInState>)
+
 export class ApiFailure extends Error {
   status: number
   code: string

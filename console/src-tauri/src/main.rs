@@ -468,12 +468,19 @@ fn show_console(app: &AppHandle, request: Option<&str>) {
     // Window creation must not block the tray thread.
     let _ = app.clone().run_on_main_thread(move || {
         if let Ok(window) = WebviewWindowBuilder::new(&app, "main", WebviewUrl::External(url))
-            .title("Sentry · Console de operações")
+            .title("Sentry")
             .inner_size(1380.0, 900.0)
             .min_inner_size(900.0, 650.0)
+            // Dark frame and no white flash before the console paints (console --bg).
+            .theme(Some(tauri::Theme::Dark))
+            .background_color(tauri::window::Color(14, 17, 22, 255))
             .initialization_script(&script)
             .build()
         {
+            #[cfg(windows)]
+            if let Ok(hwnd) = window.hwnd() {
+                paint_title_bar(hwnd.0);
+            }
             let hide = window.clone();
             window.on_window_event(move |event| {
                 if let WindowEvent::CloseRequested { api, .. } = event {
@@ -483,4 +490,29 @@ fn show_console(app: &AppHandle, request: Option<&str>) {
             });
         }
     });
+}
+
+/// Windows 11: paint the native title bar in the console's rail colors, keeping the system
+/// buttons, snap layouts and border resizing. Windows 10 ignores these and stays dark.
+#[cfg(windows)]
+fn paint_title_bar(hwnd: *mut std::ffi::c_void) {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
+    };
+    // COLORREF is 0x00BBGGRR: rail #0a0c10, ink #e3e6eb, line #222833.
+    for (attribute, color) in [
+        (DWMWA_CAPTION_COLOR, 0x0010_0c0a_u32),
+        (DWMWA_TEXT_COLOR, 0x00eb_e6e3),
+        (DWMWA_BORDER_COLOR, 0x0033_2822),
+    ] {
+        // SAFETY: a live window handle and a 4-byte COLORREF, as DwmSetWindowAttribute expects.
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                attribute as u32,
+                (&raw const color).cast(),
+                size_of::<u32>() as u32,
+            );
+        }
+    }
 }

@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { api, post, type DispatchStatus, type IdentityRecord, type IssuedToken } from './api'
+import { api, post, signInState, type DispatchStatus, type IdentityRecord, type IssuedToken } from './api'
 import { short } from './format'
 import { Copy, Snippet } from './ui'
 
@@ -50,15 +50,19 @@ export function McpSetup({ agentToken }: { agentToken?: string }) {
   </div>
 }
 
-type Props = { token: string; admin: boolean; openGuide: () => void; notify: (message: string) => void }
+type Props = { token: string; admin: boolean; openGuide: () => void; notify: (message: string) => void; sessionEnded: (message: string) => void }
 
-export function Settings({ token, admin, openGuide, notify }: Props) {
+export function Settings({ token, admin, openGuide, notify, sessionEnded }: Props) {
   const [clients, setClients] = useState<IdentityRecord[]>([])
   const [fresh, setFresh] = useState<{ client: IdentityRecord; secret: string } | null>(null)
   const [creating, setCreating] = useState(false)
   const [dispatch, setDispatch] = useState<DispatchStatus | null>(null)
   const [permission, setPermission] = useState(typeof Notification === 'undefined' ? 'unsupported' : Notification.permission)
-  const [passwords, setPasswords] = useState({ current: '', next: '', confirm: '' })
+  const [passwords, setPasswords] = useState({ current: '', next: '', confirm: '', hint: '' })
+  const [wipeAfter, setWipeAfter] = useState<number | null>(null)
+  const [protection, setProtection] = useState({ enabled: false, limit: 10, password: '' })
+  const [erase, setErase] = useState({ password: '', confirm: '' })
+  useEffect(() => { signInState().then(state => { setWipeAfter(state.wipe_after); setPasswords(current => ({ ...current, hint: state.hint ?? '' })); setProtection(current => ({ ...current, enabled: state.wipe_after !== null, limit: state.wipe_after ?? 10 })) }).catch(() => {}) }, [])
   const load = () => { if (admin) api<IdentityRecord[]>(token, '/v1/identities').then(setClients).catch(() => setClients([])) }
   useEffect(load, [token, admin]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (admin) api<DispatchStatus>(token, '/v1/control/dispatch').then(setDispatch).catch(() => setDispatch(null)) }, [token, admin])
@@ -71,8 +75,21 @@ export function Settings({ token, admin, openGuide, notify }: Props) {
   const changePassword = async (event: FormEvent) => {
     event.preventDefault()
     if (passwords.next !== passwords.confirm) { notify('As senhas novas não conferem.'); return }
-    try { await post(token, '/v1/console/password', { current_password: passwords.current, new_password: passwords.next }); setPasswords({ current: '', next: '', confirm: '' }); notify('Senha alterada.') }
-    catch { notify('Senha atual incorreta ou senha nova com menos de 8 caracteres.') }
+    if (passwords.next === passwords.current) { notify('A nova senha precisa ser diferente da atual.'); return }
+    try { await post(token, '/v1/console/password', { current_password: passwords.current, new_password: passwords.next, hint: passwords.hint }); sessionEnded('Senha alterada. Entre com a nova senha.') }
+    catch { notify('Senha atual incorreta, senha nova com menos de 8 caracteres ou dica que contém a senha.') }
+  }
+  const saveProtection = async (event: FormEvent) => {
+    event.preventDefault()
+    const limit = protection.enabled ? protection.limit : null
+    try { await post(token, '/v1/console/protection', { password: protection.password, wipe_after: limit }); setWipeAfter(limit); setProtection({ ...protection, password: '' }); notify(limit === null ? 'Proteção desligada.' : `Proteção ligada: ${limit} senhas erradas seguidas apagam tudo.`) }
+    catch { notify('Senha incorreta ou limite fora de 5 a 100.') }
+  }
+  const eraseAll = async (event: FormEvent) => {
+    event.preventDefault()
+    if (erase.confirm !== 'APAGAR') { notify('Digite APAGAR para confirmar.'); return }
+    try { await post(token, '/v1/console/wipe', { password: erase.password }); sessionEnded('Todos os dados foram apagados. Crie uma senha nova para começar de novo.') }
+    catch { setErase({ ...erase, password: '' }); notify('Senha incorreta. Nada foi apagado.') }
   }
   const toggleDispatch = async () => {
     if (!dispatch) return
@@ -105,10 +122,34 @@ export function Settings({ token, admin, openGuide, notify }: Props) {
           <label className="field span-2"><span>Senha atual</span><input type="password" autoComplete="current-password" required value={passwords.current} onChange={event => setPasswords({ ...passwords, current: event.target.value })} /></label>
           <label className="field"><span>Nova senha</span><input type="password" autoComplete="new-password" minLength={8} required value={passwords.next} onChange={event => setPasswords({ ...passwords, next: event.target.value })} /></label>
           <label className="field"><span>Confirme a nova senha</span><input type="password" autoComplete="new-password" minLength={8} required value={passwords.confirm} onChange={event => setPasswords({ ...passwords, confirm: event.target.value })} /></label>
+          <div className="span-2"><label className="field"><span>Dica da senha <span className="muted">(opcional)</span></span><input maxLength={100} autoComplete="off" value={passwords.hint} onChange={event => setPasswords({ ...passwords, hint: event.target.value })} /><small className="hint">Aparece na tela de login para qualquer pessoa. Não escreva a senha nem parte dela.</small></label></div>
         </div>
         <div className="actions"><button className="button">Alterar senha</button></div>
       </form>
+      <p className="hint">Ao alterar, todas as sessões abertas são encerradas e você entra de novo com a senha nova.</p>
     </section>
+
+    {admin && <section className="block" aria-labelledby="s-protection"><div className="block-head"><h2 id="s-protection">Proteção contra tentativas</h2><p>Depois de 5 senhas erradas seguidas, o login espera 1, 2, 4… até 60 minutos entre tentativas. Opcionalmente, o Sentry apaga todos os dados ao chegar a um limite.</p></div>
+      <form className="form" onSubmit={event => void saveProtection(event)}>
+        <label className="check"><input type="checkbox" checked={protection.enabled} onChange={event => setProtection({ ...protection, enabled: event.target.checked })} /> Apagar todos os dados após senhas erradas seguidas</label>
+        <div className="grid-2">
+          {protection.enabled && <label className="field"><span>Senhas erradas seguidas</span><input type="number" min={5} max={100} required value={protection.limit} onChange={event => setProtection({ ...protection, limit: Number(event.target.value) })} /></label>}
+          <label className="field"><span>Sua senha</span><input type="password" autoComplete="current-password" required value={protection.password} onChange={event => setProtection({ ...protection, password: event.target.value })} /></label>
+        </div>
+        <div className="actions"><button className="button" disabled={(wipeAfter === null && !protection.enabled) || (wipeAfter === protection.limit && protection.enabled)}>Salvar proteção</button></div>
+      </form>
+      <p className="hint">{wipeAfter === null ? 'Hoje: desligada.' : `Hoje: ${wipeAfter} senhas erradas seguidas apagam tudo.`} Quem tiver acesso à porta do console pode disparar o apagamento errando a senha de propósito.</p>
+    </section>}
+
+    {admin && <section className="block danger-zone" aria-labelledby="s-erase"><div className="block-head"><h2 id="s-erase">Apagar todos os dados</h2><p>Remove conexões, senhas e variáveis do cofre, operações, pedidos, resultados, histórico e tokens de acesso. Não dá para desfazer. O Sentry volta à primeira abertura e pede uma senha nova.</p></div>
+      <form className="form" onSubmit={event => void eraseAll(event)}>
+        <div className="grid-2">
+          <label className="field"><span>Sua senha</span><input type="password" autoComplete="current-password" required value={erase.password} onChange={event => setErase({ ...erase, password: event.target.value })} /></label>
+          <label className="field"><span>Digite APAGAR</span><input autoComplete="off" required value={erase.confirm} onChange={event => setErase({ ...erase, confirm: event.target.value })} /></label>
+        </div>
+        <div className="actions"><button className="button danger" disabled={erase.confirm !== 'APAGAR'}>Apagar tudo</button></div>
+      </form>
+    </section>}
 
     {permission !== 'unsupported' && <section className="block" aria-labelledby="s-notify"><div className="block-head"><h2 id="s-notify">Avisos no navegador</h2><p>No app desktop os avisos chegam pela bandeja.</p></div>
       <button className="button" disabled={permission === 'granted'} onClick={async () => setPermission(await Notification.requestPermission())}>{permission === 'granted' ? 'Avisos ativos' : 'Ativar avisos'}</button>

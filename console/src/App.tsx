@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
-import { api, post, requestQuery, type Connection, type OperatorProfile, type RequestView } from './api'
+import { api, post, requestQuery, signInState, type Connection, type OperatorProfile, type RequestView } from './api'
 import { Connections } from './Connections'
 import { Onboarding } from './Onboarding'
 import { RequestDrawer } from './RequestDrawer'
@@ -37,13 +37,19 @@ function App() {
 
   const notify = useCallback((message: string) => setToast(message), [])
   useEffect(() => { if (!toast) return; const timer = window.setTimeout(() => setToast(''), 4500); return () => window.clearTimeout(timer) }, [toast])
-  useEffect(() => { fetch('/v1/console/auth', { cache: 'no-store' }).then(response => response.json()).then((state: { password_set: boolean }) => setPasswordSet(state.password_set)).catch(() => setPasswordSet(true)) }, [])
+  const checkPassword = useCallback(() => { signInState().then(state => setPasswordSet(state.password_set)).catch(() => setPasswordSet(true)) }, [])
+  useEffect(checkPassword, [checkPassword])
 
   const signIn = (value: string) => { sessionStorage.setItem(SESSION, value); setToken(value) }
   const signOut = useCallback(() => {
     if (token) void post(token, '/v1/console/logout').catch(() => {})
     sessionStorage.removeItem(SESSION); setToken(''); setProfile(null); setSelected(null); setRows([]); setPending([])
   }, [token])
+  // The server already ended the session (password changed or data erased).
+  const sessionEnded = useCallback((message: string) => {
+    sessionStorage.removeItem(SESSION); setToken(''); setProfile(null); setSelected(null); setRows([]); setPending([]); setConnections([])
+    checkPassword(); notify(message)
+  }, [checkPassword, notify])
 
   // Live queue: poll every 2 s while the window is visible, at once when it regains focus.
   const refresh = useCallback(async () => {
@@ -98,7 +104,7 @@ function App() {
   const finishGuide = () => { storage.set('sentry_onboarded', '1'); setGuide(false) }
 
   if (passwordSet === null || (token && !profile)) return <div className="login" aria-busy="true" />
-  if (!token) return passwordSet ? <Login signIn={signIn} /> : <CreatePassword signIn={value => { setPasswordSet(true); signIn(value) }} />
+  if (!token) return passwordSet ? <Login signIn={signIn} wiped={() => setPasswordSet(false)} /> : <CreatePassword signIn={value => { setPasswordSet(true); signIn(value) }} />
 
   const nav: { id: View; title: string; count?: number }[] = [
     { id: 'requests', title: 'Pedidos', count: pending.length },
@@ -116,7 +122,7 @@ function App() {
     <main className="main">
       {view === 'requests' && <Requests token={token} rows={rows} pending={pending} connections={connections} updatedAt={updatedAt} offline={offline} canDecide={canDecide} open={setSelected} refresh={poke} notify={notify} setup={() => setGuide(true)} />}
       {view === 'connections' && <Connections token={token} admin={admin} connections={connections} setConnections={setConnections} notify={notify} creating={creatingConnection} setCreating={setCreatingConnection} />}
-      {view === 'settings' && <Settings token={token} admin={admin} openGuide={() => setGuide(true)} notify={notify} />}
+      {view === 'settings' && <Settings token={token} admin={admin} openGuide={() => setGuide(true)} notify={notify} sessionEnded={sessionEnded} />}
     </main>
     {selected && <RequestDrawer key={selected} token={token} id={selected} connections={connections} canDecide={canDecide} close={closeRequest} changed={poke} notify={notify} />}
     {guide && <Onboarding token={token} connections={connections} added={record => setConnections(current => [...current, record])} finish={finishGuide} />}
@@ -130,14 +136,32 @@ async function signInWith(password: string) {
   return (await response.json() as { token: string }).token
 }
 
-function Login({ signIn }: { signIn: (token: string) => void }) {
+const minutes = (seconds: number) => Math.max(1, Math.ceil(seconds / 60))
+
+function Login({ signIn, wiped }: { signIn: (token: string) => void; wiped: () => void }) {
   const [password, setPassword] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [hint, setHint] = useState<string | null>(null)
+  const [showHint, setShowHint] = useState(false)
+  // Explain the lockout and warn before the erase threshold, from the server's count.
+  const explain = useCallback(async (wrong: boolean) => {
+    const state = await signInState().catch(() => null)
+    if (!state) { if (wrong) setError('Senha incorreta.'); return }
+    if (!state.password_set) { wiped(); return }
+    setHint(state.hint)
+    const left = state.wipe_after === null ? null : state.wipe_after - state.failed_attempts
+    const parts = [
+      state.retry_after ? `Muitas tentativas. Tente de novo em ${minutes(state.retry_after)} min.` : wrong ? 'Senha incorreta.' : '',
+      left !== null && state.failed_attempts > 0 && left <= 3 ? `Mais ${left} ${left === 1 ? 'tentativa errada apaga' : 'tentativas erradas apagam'} todos os dados do Sentry.` : '',
+    ]
+    setError(parts.filter(Boolean).join(' '))
+  }, [wiped])
+  useEffect(() => { void explain(false) }, [explain])
   const submit = async (event: FormEvent) => {
     event.preventDefault(); setBusy(true); setError('')
     try { signIn(await signInWith(password)) }
-    catch { setError('Senha incorreta.'); setPassword('') }
+    catch { setPassword(''); await explain(true) }
     finally { setBusy(false) }
   }
   return <div className="login">
@@ -146,6 +170,7 @@ function Login({ signIn }: { signIn: (token: string) => void }) {
       <label className="field"><span>Senha</span><input type="password" autoComplete="current-password" value={password} onChange={event => setPassword(event.target.value)} required autoFocus /></label>
       <button className="button primary" type="submit" disabled={busy}>{busy ? 'Entrando…' : 'Entrar'}</button>
       {error && <p role="alert" className="form-error">{error}</p>}
+      {hint && (showHint ? <p className="hint">Dica: {hint}</p> : <button type="button" className="link hint" onClick={() => setShowHint(true)}>Mostrar dica</button>)}
       <details className="help"><summary>Esqueci a senha</summary><p>Feche o app Sentry e rode <code>sentry-service reset-password</code> com a mesma pasta de dados. Ao abrir o app de novo, ele pede uma senha nova. Suas conexões e variáveis continuam salvas.</p></details>
     </form>
   </div>
@@ -155,14 +180,15 @@ function CreatePassword({ signIn }: { signIn: (token: string) => void }) {
   const bootstrap = sessionStorage.getItem('sentry_operator_token') ?? ''
   const [password, setPassword] = useState('')
   const [confirm, setConfirm] = useState('')
+  const [hint, setHint] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (password !== confirm) { setError('As senhas não conferem.'); return }
     setBusy(true); setError('')
-    try { await post(bootstrap, '/v1/console/password', { new_password: password }); signIn(await signInWith(password)) }
-    catch { setError('Não foi possível salvar a senha. Use pelo menos 8 caracteres.') }
+    try { await post(bootstrap, '/v1/console/password', { new_password: password, hint }); signIn(await signInWith(password)) }
+    catch { setError('Não foi possível salvar a senha. Use pelo menos 8 caracteres e uma dica que não contenha a senha.') }
     finally { setBusy(false) }
   }
   return <div className="login">
@@ -172,6 +198,7 @@ function CreatePassword({ signIn }: { signIn: (token: string) => void }) {
         <p className="muted">Crie a senha que protege o console e o cofre deste computador.</p>
         <label className="field"><span>Senha</span><input type="password" autoComplete="new-password" minLength={8} value={password} onChange={event => setPassword(event.target.value)} required autoFocus /></label>
         <label className="field"><span>Confirme a senha</span><input type="password" autoComplete="new-password" minLength={8} value={confirm} onChange={event => setConfirm(event.target.value)} required /></label>
+        <label className="field"><span>Dica da senha <span className="muted">(opcional)</span></span><input maxLength={100} autoComplete="off" value={hint} onChange={event => setHint(event.target.value)} /><small className="hint">Aparece na tela de login para qualquer pessoa. Não escreva a senha nem parte dela.</small></label>
         <button className="button primary" type="submit" disabled={busy}>{busy ? 'Salvando…' : 'Criar senha'}</button>
         {error && <p role="alert" className="form-error">{error}</p>}
       </> : <p className="muted">Abra o console pelo app Sentry deste computador para criar a senha.</p>}
