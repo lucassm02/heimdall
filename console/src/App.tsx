@@ -5,6 +5,7 @@ import { Onboarding } from './Onboarding'
 import { RequestDrawer } from './RequestDrawer'
 import { Requests } from './Requests'
 import { Settings } from './Settings'
+import { Icon } from './ui'
 import './App.css'
 
 type View = 'requests' | 'connections' | 'settings'
@@ -16,6 +17,8 @@ const storage = {
 // `sentry_operator_token`, used only to create the first password.
 const SESSION = 'sentry_session'
 const POLL_MS = 2000
+const RAIL = 'sentry_rail'
+const SHORTCUT = /Mac|iPhone|iPad/.test(navigator.userAgent) ? '⌘B' : 'Ctrl B'
 
 function App() {
   const [token, setToken] = useState(() => sessionStorage.getItem(SESSION) ?? '')
@@ -31,6 +34,13 @@ function App() {
   const [guide, setGuide] = useState(false)
   const [creatingConnection, setCreatingConnection] = useState(false)
   const [toast, setToast] = useState('')
+  const [collapsed, setCollapsed] = useState(() => storage.get(RAIL) === 'collapsed')
+  const toggleRail = useCallback(() => setCollapsed(current => { storage.set(RAIL, current ? 'expanded' : 'collapsed'); return !current }), [])
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => { if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'b') { event.preventDefault(); toggleRail() } }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [toggleRail])
   const seen = useRef(new Set<string>())
   const admin = profile?.roles.includes('administer') ?? false
   const canDecide = admin || (profile?.roles.includes('approve') ?? false)
@@ -106,18 +116,19 @@ function App() {
   if (passwordSet === null || (token && !profile)) return <div className="login" aria-busy="true" />
   if (!token) return passwordSet ? <Login signIn={signIn} wiped={() => setPasswordSet(false)} /> : <CreatePassword signIn={value => { setPasswordSet(true); signIn(value) }} />
 
-  const nav: { id: View; title: string; count?: number }[] = [
-    { id: 'requests', title: 'Pedidos', count: pending.length },
-    { id: 'connections', title: 'Conexões' },
-    { id: 'settings', title: 'Configurações' },
+  const nav: { id: View; title: string; icon: 'inbox' | 'plug' | 'settings'; count?: number }[] = [
+    { id: 'requests', title: 'Pedidos', icon: 'inbox', count: pending.length },
+    { id: 'connections', title: 'Conexões', icon: 'plug' },
+    { id: 'settings', title: 'Configurações', icon: 'settings' },
   ]
-  return <div className="shell">
+  return <div className={`shell ${collapsed ? 'collapsed' : ''}`}>
     <aside className="rail">
-      <div className="brand"><img src="/console/favicon.svg" alt="" width="22" height="22" /><span>Sentry</span></div>
-      <nav aria-label="Navegação principal">{nav.map(item => <button key={item.id} className={`nav ${view === item.id ? 'active' : ''}`} aria-current={view === item.id ? 'page' : undefined} onClick={() => setView(item.id)}>
-        <span>{item.title}</span>{item.count ? <span className="nav-count" aria-label={`${item.count} aguardando`}>{item.count}</span> : null}
+      <div className="brand"><img src="/console/favicon.svg" alt="" width="22" height="22" /><span className="nav-label">Sentry</span></div>
+      <nav aria-label="Navegação principal">{nav.map(item => <button key={item.id} className={`nav ${view === item.id ? 'active' : ''}`} data-tip={item.count ? `${item.title} · ${item.count} aguardando` : item.title} aria-current={view === item.id ? 'page' : undefined} onClick={() => setView(item.id)}>
+        <Icon name={item.icon} /><span className="nav-label">{item.title}</span>{item.count ? <span className="nav-count" aria-label={`${item.count} aguardando`}>{item.count}</span> : null}
       </button>)}</nav>
-      <button className="nav nav-quiet" onClick={signOut}>Sair</button>
+      <button className="nav nav-toggle" data-tip={`Expandir menu (${SHORTCUT})`} aria-expanded={!collapsed} onClick={toggleRail}><Icon name={collapsed ? 'expand' : 'collapse'} /><span className="nav-label">{collapsed ? 'Expandir menu' : 'Recolher menu'}</span><kbd className="nav-kbd">{SHORTCUT}</kbd></button>
+      <button className="nav" data-tip="Sair" onClick={signOut}><Icon name="logout" /><span className="nav-label">Sair</span></button>
     </aside>
     <main className="main">
       {view === 'requests' && <Requests token={token} rows={rows} pending={pending} connections={connections} updatedAt={updatedAt} offline={offline} canDecide={canDecide} open={setSelected} refresh={poke} notify={notify} setup={() => setGuide(true)} />}
