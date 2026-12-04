@@ -19,7 +19,7 @@ The token stays in the current browser session's storage, never in the URL. The 
 
 ## Desktop (Windows and Linux)
 
-The desktop app is the self-contained product: it bundles the gateway, the worker and this console, runs the gateway for the current user and stays in the system tray. No administrator rights, WSL or Docker are needed. Install the Windows NSIS installer or the Linux `.deb`/AppImage built by the **Desktop builds** workflow (Actions tab, or the release workflow).
+The desktop app is the self-contained product: it bundles the gateway, the worker and this console, runs the gateway for the current user and stays in the system tray. No WSL or Docker is needed. Install the Windows MSI (it asks for administrator rights once, to install for all users; each user keeps their own data) or the Linux `.deb`/AppImage built by the **Desktop builds** workflow (Actions tab, or the release workflow).
 
 On first launch it creates the vault key and the administrator through the gateway itself (`sentry-service init-key` and `sentry-service bootstrap <token-file>`), so both land in new owner-only files: mode `0600` on Linux, a protected DACL for the user and SYSTEM on Windows. Data lives in the per-user application data directory (`%LOCALAPPDATA%\dev.sentry.gateway.console` on Windows, `~/.local/share/dev.sentry.gateway.console` on Linux), with `gateway.log` beside it. On first launch the console asks for a password, which then protects the console and the vault; afterwards it opens on the sign-in screen. Closing the window hides it to the tray, and **Sair e parar o gateway** stops both. The tray keeps using the administrator token in `operator.token` to watch for approvals. The operator token is renewed after 30 days, before its 90-day expiry.
 
