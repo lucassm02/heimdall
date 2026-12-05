@@ -106,10 +106,9 @@ async fn main() -> io::Result<()> {
                             Err(sentry_connectors::command::CommandError::Cancelled) => (Vec::new(), cancelled),
                             Err(sentry_connectors::command::CommandError::Failed(error)) => (vec![serde_json::json!({ "error": redact(error, &secret) })], ReadOutcome::Completed),
                         };
-                        let mut sequence = 0u32;
                         let mut row_count = 0u64;
-                        for batch in command_batches(rows) {
-                            sequence += 1;
+                        for (index, batch) in command_batches(rows).into_iter().enumerate() {
+                            let sequence = index as u32 + 1;
                             row_count += batch.len() as u64;
                             if tx.send(WorkerEvent::ReadBatch { contract_version: CONTRACT_VERSION, correlation_id, attempt_id, sequence, rows: batch }).await.is_err() { break; }
                         }

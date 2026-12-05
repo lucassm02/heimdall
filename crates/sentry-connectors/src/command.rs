@@ -221,7 +221,16 @@ pub async fn run(job: CommandJob, mut cancel: watch::Receiver<bool>) -> Rows {
     let deadline = Instant::now() + Duration::from_secs((job.deadline_epoch - now) as u64);
     tokio::select! {
         result = timeout_at(deadline, dispatch(job, deadline)) => result.unwrap_or_else(|_| fail("Tempo esgotado.")),
-        _ = async { loop { if *cancel.borrow_and_update() { break; } if cancel.changed().await.is_err() { std::future::pending::<()>().await } } } => Err(CommandError::Cancelled),
+        _ = async {
+            loop {
+                if *cancel.borrow_and_update() {
+                    break;
+                }
+                if cancel.changed().await.is_err() {
+                    std::future::pending::<()>().await
+                }
+            }
+        } => Err(CommandError::Cancelled),
     }
 }
 

@@ -145,7 +145,7 @@ async fn call_tool(
                         .into_iter()
                         .map(|variable| variable.name)
                         .collect();
-                    let command_fields = sentry_connectors::command::describe(&connection.kind);
+                    let command_fields = sentry_connectors::command::describe(connection.kind);
                     listed.push(json!({"id":connection.id,"name":connection.name,"kind":connection.kind,"endpoint":connection.endpoint,"tags":connection.tags,"variables":variables,"command_fields":command_fields}));
                 }
                 Ok(json!({ "connections": listed }))
