@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Sentry",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "identifier": "dev.sentry.gateway.console",
   "build": {
     "frontendDist": "http://127.0.0.1:47821/console/"
@@ -12,6 +12,8 @@
   },
   "bundle": {
     "active": true,
+    "publisher": "Santo Código",
+    "copyright": "© 2026 Santo Código",
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.ico"],
     "externalBin": ["binaries/sentry-service", "binaries/sentry-worker"],
     "resources": {"../dist/": "console/"},

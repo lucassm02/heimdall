@@ -3,6 +3,7 @@ name = "sentry-connector-echo"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
+authors.workspace = true
 
 [dependencies]
 axum = "0.8"

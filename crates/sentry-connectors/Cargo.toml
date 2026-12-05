@@ -3,6 +3,7 @@ name = "sentry-connectors"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
+authors.workspace = true
 
 [dependencies]
 serde.workspace = true

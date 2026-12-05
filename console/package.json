@@ -1,7 +1,8 @@
 {
   "name": "console",
   "private": true,
-  "version": "0.4.0",
+  "version": "0.4.1",
+  "author": "Santo Código",
   "type": "module",
   "scripts": {
     "dev": "vite",

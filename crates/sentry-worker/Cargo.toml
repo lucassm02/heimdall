@@ -3,6 +3,7 @@ name = "sentry-worker"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
+authors.workspace = true
 
 [dependencies]
 sentry-domain = { path = "../sentry-domain" }

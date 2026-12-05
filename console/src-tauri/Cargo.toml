@@ -1,6 +1,7 @@
 [package]
 name = "sentry-console"
-version = "0.4.0"
+version = "0.4.1"
+authors = ["Santo Código"]
 edition = "2021"
 license = "Apache-2.0"
 build = "build.rs"
