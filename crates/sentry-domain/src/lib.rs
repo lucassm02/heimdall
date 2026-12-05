@@ -105,6 +105,19 @@ pub enum WorkerCommand {
         endpoint: Value,
         password: String,
     },
+    /// A free-form command the operator approved, or allowed for good.
+    RunCommand {
+        contract_version: u16,
+        correlation_id: Uuid,
+        attempt_id: Uuid,
+        kind: String,
+        endpoint: Value,
+        password: String,
+        command: Value,
+        deadline_epoch: i64,
+        #[serde(default)]
+        sqlite_root: Option<(String, String)>,
+    },
     ExecuteRead {
         contract_version: u16,
         correlation_id: Uuid,

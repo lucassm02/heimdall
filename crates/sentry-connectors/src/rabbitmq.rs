@@ -40,7 +40,7 @@ impl RabbitEndpoint {
                 .all(|c| c.is_ascii_alphanumeric() || c == b'_')
     }
 
-    fn url(&self, password: &str) -> Option<String> {
+    pub(crate) fn url(&self, password: &str) -> Option<String> {
         if !self.valid() || password.is_empty() || password.len() > 4096 {
             return None;
         }

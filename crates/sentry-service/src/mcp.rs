@@ -1,6 +1,6 @@
 //! Stateless Streamable HTTP tools for the declared MCP 2025-11-25 revision.
 use crate::{
-    operations::SubmitInput,
+    operations::{CommandInput, SubmitInput},
     paging::PageQuery,
     store::{Principal, Store, StoreError},
     AppState,
@@ -55,8 +55,9 @@ fn known_arguments(arguments: &Value, names: &[&str]) -> bool {
 
 fn tools_list() -> Value {
     json!({"tools":[
-        {"name":"sentry_list_connections","description":"List the connections this token may use: id, name, kind, non-secret endpoint, tags and the names of the connection's variables. Credentials and variable values are never returned. Pick the connection yourself (for example the one tagged staging rather than production).","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
-        {"name":"sentry_list_operations","description":"List the operations of one connection with their current revision and template, including each parameter's name, type and limits. Requests can only run these operations.","inputSchema":{"type":"object","required":["connection_id"],"properties":{"connection_id":{"type":"string"}},"additionalProperties":false}},
+        {"name":"sentry_list_connections","description":"List the connections this token may use: id, name, kind, non-secret endpoint, tags, the names of the connection's variables and the fields of a command for sentry_run_command. Credentials and variable values are never returned. Pick the connection yourself (for example the one tagged staging rather than production).","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+        {"name":"sentry_run_command","description":"Run any command you write yourself on a connection: SQL (statement), HTTP/REST (method, path, body, headers), GraphQL, SOAP, gRPC, MongoDB (command document), Redis (args), Memcached, DynamoDB/SQS (action + payload), S3/MinIO (method, path), SFTP (action: list|read|write|delete|mkdir|rmdir|rename|stat), RabbitMQ (action: publish|get), Kafka (action: produce|consume). sentry_list_connections shows the exact command fields of each connection. Reads and writes are both allowed. A command the operator has not allowed before waits for approval in the Sentry panel; one allowed for good runs at once. Either way it is recorded and the operator can cancel it. Returns the request ID; follow it with sentry_get_request and read rows with sentry_get_result_page. A failed command completes with one row {\"error\": text}.","inputSchema":{"type":"object","required":["connection_id","command","purpose"],"properties":{"connection_id":{"type":"string"},"command":{"type":"object","description":"Fields as listed for the connection's kind, e.g. {\"statement\": \"SELECT 1\"}."},"purpose":{"type":"string","description":"Up to 200 characters: what you are doing and why. The operator decides from this."},"session_id":{"type":"string"},"idempotency_key":{"type":"string"},"deadline_epoch":{"type":"integer"}},"additionalProperties":false}},
+        {"name":"sentry_list_operations","description":"List the operations of one connection with their current revision and template, including each parameter's name, type and limits. Prefer sentry_run_command for anything these do not cover.","inputSchema":{"type":"object","required":["connection_id"],"properties":{"connection_id":{"type":"string"}},"additionalProperties":false}},
         {"name":"sentry_open_session","description":"Open a session for this agent run. Pass its id to sentry_submit_request.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {"name":"sentry_submit_request","description":"Submit a request to run one operation. Describe in purpose exactly what you are doing and why: the operator approves from that text and the parameter values. To use a connection variable without seeing it, pass {\"$var\": \"NAME\"} as the parameter value. Returns the request ID immediately; use sentry_get_request to follow approval or execution.","inputSchema":{"type":"object","required":["session_id","connection_id","operation_id","revision","parameters","purpose","idempotency_key","deadline_epoch"],"properties":{"session_id":{"type":"string"},"connection_id":{"type":"string"},"operation_id":{"type":"string"},"revision":{"type":"integer"},"parameters":{"type":"object"},"purpose":{"type":"string"},"idempotency_key":{"type":"string"},"deadline_epoch":{"type":"integer"}},"additionalProperties":false}},
         {"name":"sentry_get_request","description":"Read the current state of a previously submitted request, including one awaiting operator approval.","inputSchema":{"type":"object","required":["request_id"],"properties":{"request_id":{"type":"string"}},"additionalProperties":false}},
@@ -122,6 +123,16 @@ async fn call_tool(
             })
             .await
         }
+        "sentry_run_command" => {
+            let input: CommandInput =
+                serde_json::from_value(arguments).map_err(|_| StoreError::Invalid)?;
+            run(store, move |store| {
+                store.submit_command(&actor, input).and_then(|record| {
+                    serde_json::to_value(record).map_err(|_| StoreError::Internal)
+                })
+            })
+            .await
+        }
         "sentry_list_connections" => {
             if !known_arguments(&arguments, &[]) {
                 return Err(StoreError::Invalid);
@@ -134,7 +145,8 @@ async fn call_tool(
                         .into_iter()
                         .map(|variable| variable.name)
                         .collect();
-                    listed.push(json!({"id":connection.id,"name":connection.name,"kind":connection.kind,"endpoint":connection.endpoint,"tags":connection.tags,"variables":variables}));
+                    let command_fields = sentry_connectors::command::describe(&connection.kind);
+                    listed.push(json!({"id":connection.id,"name":connection.name,"kind":connection.kind,"endpoint":connection.endpoint,"tags":connection.tags,"variables":variables,"command_fields":command_fields}));
                 }
                 Ok(json!({ "connections": listed }))
             })
@@ -287,18 +299,8 @@ pub async fn handle(
             .into_response();
     }
     let result = match method {
+        // Any requested version gets ours back; the client decides whether to go on.
         "initialize" => {
-            if body
-                .pointer("/params/protocolVersion")
-                .and_then(Value::as_str)
-                != Some(PROTOCOL_VERSION)
-            {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(rpc_error(id, -32602, "unsupported protocol version")),
-                )
-                    .into_response();
-            }
             json!({"protocolVersion":PROTOCOL_VERSION,"capabilities":{"tools":{}},"serverInfo":{"name":"sentry","version":env!("CARGO_PKG_VERSION")}})
         }
         "ping" => json!({}),
@@ -314,6 +316,7 @@ pub async fn handle(
             if !matches!(
                 name,
                 "sentry_list_connections"
+                    | "sentry_run_command"
                     | "sentry_list_operations"
                     | "sentry_open_session"
                     | "sentry_submit_request"

@@ -90,7 +90,7 @@ fn safe_segments(value: &str) -> bool {
         && !value.bytes().any(|c| c < 0x20 || c == 0x7f || c == b'\\')
 }
 
-fn connect(
+pub(crate) fn connect(
     endpoint: &SftpEndpoint,
     private_key: &str,
     timeout_ms: u64,

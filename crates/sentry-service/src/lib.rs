@@ -12,12 +12,14 @@ pub mod paging;
 pub mod policy;
 pub mod risk;
 pub mod simulation;
+pub mod stdio;
 pub mod store;
 pub mod variables;
 pub mod vault;
 #[cfg(windows)]
 pub mod winsec;
 pub mod worker;
+pub mod wsl;
 
 use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::get, Json, Router};
 use serde::Serialize;

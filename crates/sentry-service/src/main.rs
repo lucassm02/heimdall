@@ -8,6 +8,10 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // stdout carries protocol messages only, so this mode skips logging setup.
+    if std::env::args().nth(1).as_deref() == Some("mcp-stdio") {
+        return sentry_service::stdio::bridge().await;
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),

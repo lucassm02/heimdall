@@ -1,5 +1,6 @@
 //! Connector contract and verified destination implementations.
 pub mod cassandra;
+pub mod command;
 pub mod dynamodb;
 pub mod elasticsearch;
 pub mod graphql;

@@ -125,7 +125,7 @@ fn plan(endpoint: &CassandraEndpoint, template: &CassandraTemplate) -> Option<St
     ))
 }
 
-async fn connect(
+pub(crate) async fn connect(
     endpoint: &CassandraEndpoint,
     password: &str,
 ) -> Result<scylla::client::session::Session, ReadOutcome> {

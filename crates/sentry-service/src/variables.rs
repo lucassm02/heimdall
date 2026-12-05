@@ -59,11 +59,24 @@ pub(crate) fn resolve(
     let Some(object) = parameters.as_object() else {
         return Ok(parameters.clone());
     };
-    let mut resolved = object.clone();
-    for value in resolved.values_mut() {
-        let Some(name) = reference(value) else {
-            continue;
-        };
+    let mut resolved = Value::Object(object.clone());
+    substitute(db, vault, connection_id, &mut resolved, 0)?;
+    Ok(resolved)
+}
+
+/// Replaces every `{"$var": NAME}` inside `value`, at any depth (a free-form command may
+/// carry one in a header or a document).
+fn substitute(
+    db: &rusqlite::Connection,
+    vault: &Vault,
+    connection_id: &str,
+    value: &mut Value,
+    depth: usize,
+) -> Result<(), StoreError> {
+    if depth > 16 {
+        return Err(StoreError::Invalid);
+    }
+    if let Some(name) = reference(value) {
         let row: Option<(String, Vec<u8>, i64)> = db
             .query_row(
                 "SELECT s.id,s.encrypted_value,s.key_version FROM connection_variables v JOIN secret_refs s ON s.id=v.secret_ref_id AND s.revoked_at IS NULL WHERE v.connection_id=?1 AND v.name=?2",
@@ -81,8 +94,22 @@ pub(crate) fn resolve(
             .map_err(|_| StoreError::Unavailable)?;
         let text = String::from_utf8(clear.to_vec()).map_err(|_| StoreError::Unavailable)?;
         *value = Value::String(text);
+        return Ok(());
     }
-    Ok(Value::Object(resolved))
+    match value {
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                substitute(db, vault, connection_id, item, depth + 1)?;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                substitute(db, vault, connection_id, item, depth + 1)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 impl Store {

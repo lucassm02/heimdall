@@ -21,6 +21,8 @@ const translations: Record<string, string> = {
   remote_side_effect: 'tem efeito no destino', local_file_read: 'lê arquivo local', fixed_key_prefix: 'prefixo de chave fixo',
   bounded_key_lookup: 'busca de chaves com limite', fixed_http_path: 'caminho HTTP fixo', remote_api_call: 'chamada a API externa',
   unclassified_operations_require_explicit_policy_review: 'operação não classificada: revise a política',
+  free_command: 'comando escrito pelo agente: pode ler ou alterar o que a conta da conexão alcança',
+  command_rule_saved: 'Regra de comando salva', command_rule_deleted: 'Regra de comando removida',
 }
 export const label = (value: string) => translations[value] ?? value.replaceAll('_', ' ')
 export const short = (value: string) => value.length > 16 ? `${value.slice(0, 8)}…${value.slice(-4)}` : value

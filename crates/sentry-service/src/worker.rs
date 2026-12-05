@@ -53,6 +53,26 @@ pub async fn run_read(binary: &Path, store: Arc<Store>, job: ReservedJob) -> io:
         }
     });
     let mut command = match &job.target {
+        JobTarget::Command {
+            kind,
+            endpoint,
+            sqlite_root,
+        } => WorkerCommand::RunCommand {
+            contract_version: CONTRACT_VERSION,
+            correlation_id: job.correlation_id,
+            attempt_id: job.attempt_id,
+            kind: kind.clone(),
+            endpoint: endpoint.clone(),
+            password: job.password.to_string(),
+            command: job.parameters.clone(),
+            deadline_epoch: job.deadline_epoch,
+            sqlite_root: sqlite_root.as_ref().map(|(root, db)| {
+                (
+                    root.to_string_lossy().into_owned(),
+                    db.to_string_lossy().into_owned(),
+                )
+            }),
+        },
         JobTarget::Postgres { endpoint, template } => WorkerCommand::ExecuteRead {
             contract_version: CONTRACT_VERSION,
             correlation_id: job.correlation_id,

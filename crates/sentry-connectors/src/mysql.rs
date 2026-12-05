@@ -174,7 +174,10 @@ pub async fn connect(endpoint: &MySqlEndpoint, password: &str) -> Result<Conn, R
         .map_err(|_| ReadOutcome::Failed)
 }
 
-async fn connect_detailed(endpoint: &MySqlEndpoint, password: &str) -> Result<Conn, String> {
+pub(crate) async fn connect_detailed(
+    endpoint: &MySqlEndpoint,
+    password: &str,
+) -> Result<Conn, String> {
     if !endpoint.valid() {
         return Err("Campos da conexão inválidos.".into());
     }

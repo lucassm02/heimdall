@@ -157,6 +157,7 @@ impl Store {
             OperationTemplate::Sqs(_) => return Err(StoreError::Invalid),
             OperationTemplate::RabbitMq(_) => return Err(StoreError::Invalid),
             OperationTemplate::Kafka(_) => return Err(StoreError::Invalid),
+            OperationTemplate::Command(_) => return Err(StoreError::Invalid),
             OperationTemplate::DynamoDb(_) => return Err(StoreError::Invalid),
             OperationTemplate::Sqlite(_) => return Err(StoreError::Invalid),
             OperationTemplate::Mongo(_) => return Err(StoreError::Invalid),

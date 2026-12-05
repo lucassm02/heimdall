@@ -1,7 +1,7 @@
 //! Operator-scoped read models for the web and desktop console.
 use crate::{
     api::{principal, run, ApiError},
-    operations::{OperationTemplate, RequestRecord},
+    operations::{command_operation_id, OperationTemplate, RequestRecord},
     policy::PolicySet,
     risk::{self, RiskReport},
     store::{ConnectionRecord, Principal, Store, StoreError},
@@ -26,6 +26,14 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/console/connections/{id}/policy", get(policy))
         .route("/v1/console/operations/{id}/revisions", get(revisions))
         .route("/v1/console/operations/{id}/simulations", get(simulations))
+        .route(
+            "/v1/console/connections/{id}/commands",
+            get(command_rules).post(add_command_rule),
+        )
+        .route(
+            "/v1/console/commands/{id}",
+            axum::routing::delete(delete_command_rule),
+        )
         .route("/v1/console/requests", get(requests))
         .route("/v1/console/requests/{id}", get(request_detail))
         .route("/v1/console/auth", get(auth_state))
@@ -100,6 +108,8 @@ pub struct RequestView {
     deadline_epoch: i64,
     /// Parameter values as the agent sent them; variable references stay `{"$var": NAME}`.
     parameters: serde_json::Value,
+    /// True for a free-form command the agent wrote itself.
+    command: bool,
 }
 
 type DetailRow = (
@@ -153,6 +163,7 @@ fn review_template(
     definition: &serde_json::Value,
 ) -> Result<(Vec<String>, RiskReport), StoreError> {
     match OperationTemplate::parse(kind, definition).map_err(|_| StoreError::Internal)? {
+        OperationTemplate::Command(_) => Ok((vec![], risk::analyze_command())),
         OperationTemplate::Postgres(template) => Ok((
             template
                 .parameters
@@ -320,7 +331,7 @@ impl Store {
     ) -> Result<Vec<OperationView>, StoreError> {
         self.connection(actor, connection_id)?;
         let db = self.db.connect().map_err(|_| StoreError::Internal)?;
-        let mut stmt = db.prepare("SELECT o.id,o.name,o.current_revision,r.definition_json FROM operations o JOIN operation_revisions r ON r.operation_id=o.id AND r.revision=o.current_revision WHERE o.connection_id=?1 ORDER BY o.name,o.id LIMIT 100").map_err(|_| StoreError::Internal)?;
+        let mut stmt = db.prepare("SELECT o.id,o.name,o.current_revision,r.definition_json FROM operations o JOIN operation_revisions r ON r.operation_id=o.id AND r.revision=o.current_revision WHERE o.connection_id=?1 AND r.definition_json<>'{\"command\":true}' ORDER BY o.name,o.id LIMIT 100").map_err(|_| StoreError::Internal)?;
         let rows = stmt
             .query_map([connection_id], |row| {
                 Ok((
@@ -516,6 +527,8 @@ impl Store {
                             &row.get::<_, String>(0)?,
                             &row.get::<_, Vec<u8>>(16)?,
                         ),
+                        command: row.get::<_, String>(7)?
+                            == command_operation_id(&row.get::<_, String>(2)?),
                     })
                 },
             )
@@ -579,6 +592,7 @@ impl Store {
         } else {
             "authorized"
         };
+        let command = operation_id == command_operation_id(&connection_id);
         Ok(RequestDetail {
             request: RequestView {
                 id: id.into(),
@@ -598,6 +612,7 @@ impl Store {
                 created_at,
                 deadline_epoch,
                 parameters: shown_parameters(&self.vault, id, &payload),
+                command,
             },
             endpoint: serde_json::from_str(&endpoint_json).map_err(|_| StoreError::Internal)?,
             protected_parameters,
@@ -655,6 +670,53 @@ async fn policy(
     let actor = principal(&state, &headers).await?;
     let record = run(state.store, move |store| store.console_policy(&actor, &id)).await?;
     Ok(([(CACHE_CONTROL, "no-store")], Json(record)))
+}
+
+async fn command_rules(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let actor = principal(&state, &headers).await?;
+    let rules = run(state.store, move |store| store.command_rules(&actor, &id)).await?;
+    Ok(([(CACHE_CONTROL, "no-store")], Json(rules)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewCommandRule {
+    command: serde_json::Value,
+    decision: String,
+    #[serde(default)]
+    note: String,
+}
+
+async fn add_command_rule(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<NewCommandRule>, axum::extract::rejection::JsonRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    let actor = principal(&state, &headers).await?;
+    let Json(rule) = body.map_err(|_| ApiError::invalid())?;
+    run(state.store, move |store| {
+        store.add_command_rule(&actor, &id, &rule.command, &rule.decision, rule.note.trim())
+    })
+    .await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+async fn delete_command_rule(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let actor = principal(&state, &headers).await?;
+    run(state.store, move |store| {
+        store.delete_command_rule(&actor, &id)
+    })
+    .await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
 async fn revisions(

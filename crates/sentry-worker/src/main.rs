@@ -84,6 +84,40 @@ async fn main() -> io::Result<()> {
                     error: result.err().map(|error| redact(error, &secret)),
                 })
             }
+            Ok(WorkerCommand::RunCommand { contract_version, correlation_id, attempt_id, kind, endpoint, password, command, deadline_epoch, sqlite_root }) => {
+                if contract_version != CONTRACT_VERSION || active.is_some() {
+                    Some(WorkerEvent::Rejected { contract_version: CONTRACT_VERSION, correlation_id, code: ErrorCode::InvalidRequest })
+                } else {
+                    let (cancel_tx, cancel_rx) = watch::channel(false);
+                    active = Some((attempt_id, cancel_tx));
+                    let tx = events_tx.clone();
+                    tokio::spawn(async move {
+                        let _ = tx.send(WorkerEvent::ReadStarted { contract_version: CONTRACT_VERSION, correlation_id, attempt_id }).await;
+                        let secret = Zeroizing::new(password);
+                        // SQLite runs inside this process, which the gateway ends on cancel.
+                        let cancelled = if kind == "sqlite" { ReadOutcome::CancelledConfirmed } else { ReadOutcome::CancelledLocal };
+                        let job = sentry_connectors::command::CommandJob {
+                            kind, endpoint, secret: secret.clone(), command, deadline_epoch,
+                            sqlite_root: sqlite_root.map(|(root, db)| (root.into(), db.into())),
+                        };
+                        // A failed command still completes: the agent reads the error as its result.
+                        let (rows, outcome) = match sentry_connectors::command::run(job, cancel_rx).await {
+                            Ok(rows) => (rows, ReadOutcome::Completed),
+                            Err(sentry_connectors::command::CommandError::Cancelled) => (Vec::new(), cancelled),
+                            Err(sentry_connectors::command::CommandError::Failed(error)) => (vec![serde_json::json!({ "error": redact(error, &secret) })], ReadOutcome::Completed),
+                        };
+                        let mut sequence = 0u32;
+                        let mut row_count = 0u64;
+                        for batch in command_batches(rows) {
+                            sequence += 1;
+                            row_count += batch.len() as u64;
+                            if tx.send(WorkerEvent::ReadBatch { contract_version: CONTRACT_VERSION, correlation_id, attempt_id, sequence, rows: batch }).await.is_err() { break; }
+                        }
+                        let _ = tx.send(WorkerEvent::ReadFinished { contract_version: CONTRACT_VERSION, correlation_id, attempt_id, outcome, row_count }).await;
+                    });
+                    None
+                }
+            }
             Ok(WorkerCommand::ExecuteRead { contract_version, correlation_id, attempt_id, host, port, database, username, password, template, parameters, deadline_epoch, result_policy }) => {
                 if contract_version != CONTRACT_VERSION || active.is_some() {
                     Some(WorkerEvent::Rejected { contract_version: CONTRACT_VERSION, correlation_id, code: ErrorCode::InvalidRequest })
@@ -723,6 +757,42 @@ async fn main() -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Splits rows into batches the gateway accepts; a row too large for one batch is replaced
+/// by a note saying so.
+fn command_batches(rows: Vec<serde_json::Value>) -> Vec<Vec<serde_json::Value>> {
+    use sentry_domain::inspector::{MAX_BATCH_BYTES, MAX_RESULT_BYTES};
+    let mut batches = Vec::new();
+    let mut batch = Vec::new();
+    let mut size = 2usize;
+    let mut total = 2usize;
+    for row in rows {
+        let mut bytes = serde_json::to_vec(&row)
+            .map(|b| b.len())
+            .unwrap_or(usize::MAX);
+        let row = if bytes + 2 > MAX_BATCH_BYTES {
+            let note = serde_json::json!({ "error": "Linha grande demais para o resultado; selecione menos colunas." });
+            bytes = 80;
+            note
+        } else {
+            row
+        };
+        if total + bytes + 1 > MAX_RESULT_BYTES {
+            break;
+        }
+        if size + bytes + 1 > MAX_BATCH_BYTES && !batch.is_empty() {
+            batches.push(std::mem::take(&mut batch));
+            size = 2;
+        }
+        size += bytes + 1;
+        total += bytes + 1;
+        batch.push(row);
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
 }
 
 async fn write_event(stdout: &mut io::Stdout, event: &WorkerEvent) -> io::Result<()> {

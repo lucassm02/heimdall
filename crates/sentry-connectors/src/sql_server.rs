@@ -217,7 +217,7 @@ pub async fn test_connection(endpoint: &SqlServerEndpoint, password: &str) -> Re
         .ok_or_else(|| "O servidor não devolveu linhas para SELECT 1.".into())
 }
 
-async fn connect_detailed(
+pub(crate) async fn connect_detailed(
     endpoint: &SqlServerEndpoint,
     password: &str,
 ) -> Result<SqlClient, String> {

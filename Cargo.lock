@@ -4164,9 +4164,13 @@ dependencies = [
 name = "sentry-connectors"
 version = "0.4.1"
 dependencies = [
+ "aws-credential-types",
  "aws-sdk-dynamodb",
  "aws-sdk-s3",
  "aws-sdk-sqs",
+ "aws-sigv4",
+ "base64 0.22.1",
+ "bytes",
  "futures-util",
  "lapin",
  "mongodb",
@@ -4212,6 +4216,7 @@ dependencies = [
  "futures-util",
  "ipnet",
  "libc",
+ "reqwest",
  "rusqlite",
  "sentry-connectors",
  "sentry-domain",

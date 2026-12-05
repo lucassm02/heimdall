@@ -37,7 +37,7 @@ export function McpSetup({ agentToken }: { agentToken?: string }) {
     <div className="mcp-options"><div className="segmented" role="radiogroup" aria-label="Cliente">{([['claude', 'Claude Code'], ['codex', 'Codex'], ['other', 'Outros clientes']] as const).map(([id, title]) => <button key={id} role="radio" aria-checked={client === id} className={client === id ? 'on' : ''} onClick={() => setClient(id)}>{title}</button>)}</div>
     <div className="segmented" role="radiogroup" aria-label="Onde está o gateway">{([['local', 'Neste computador'], ['remote', 'Em outro endereço']] as const).map(([id, title]) => <button key={id} role="radio" aria-checked={where === id} className={where === id ? 'on' : ''} onClick={() => setWhere(id)}>{title}</button>)}</div></div>
     {where === 'local'
-      ? <p className="hint">O gateway escuta em {gateway()}. Cliente no WSL em modo NAT? Libere "Qualquer máquina da rede" em Acesso pela rede e troque 127.0.0.1 pelo IP do Windows, que o WSL mostra com: ip route show default | cut -d" " -f3. Com networkingMode=mirrored no .wslconfig, 127.0.0.1 já funciona.</p>
+      ? <p className="hint">O gateway escuta em {gateway()}. Agente rodando no WSL? Ligue Compatibilidade com WSL, mais abaixo: ela conecta pelo próprio WSL, sem rede nem firewall.</p>
       : <label className="field"><span>Endereço público do gateway</span><input value={remote} onChange={event => setRemote(event.target.value)} /><small>O gateway só escuta em 127.0.0.1. Para outra máquina, publique-o atrás de um proxy HTTPS (Caddy, Tailscale Serve) e use esse endereço.</small></label>}
     {client === 'claude' && <Snippet title="Terminal" text={`claude mcp add --transport http --scope user sentry ${url} --header "Authorization: Bearer ${secret}"`} note="--scope user deixa o Sentry disponível em todos os projetos. Confira com claude mcp list." />}
     {client === 'codex' && <>
@@ -48,6 +48,47 @@ export function McpSetup({ agentToken }: { agentToken?: string }) {
     {client === 'other' && <Snippet title="Clientes que só aceitam stdio (Claude Desktop, Cursor e outros)" text={JSON.stringify({ mcpServers: { sentry: { command: 'npx', args: ['-y', 'mcp-remote', url, '--header', 'Authorization:${SENTRY_AUTH}'], env: { SENTRY_AUTH: `Bearer ${secret}` } } } }, null, 2)} note="O mcp-remote faz a ponte entre stdio e o endpoint HTTP do Sentry. Precisa de Node.js." />}
     {!agentToken && <p className="hint">Troque {placeholder} por um token de acesso. Crie um token acima para ele já vir preenchido.</p>}
   </div>
+}
+
+type Wsl = { enabled: boolean; installable: boolean; executable: string }
+/** C:\Program Files\Sentry\x.exe → /mnt/c/Program Files/Sentry/x.exe */
+const wslPath = (path: string) => path.replace(/^([A-Za-z]):\\/, (_, drive: string) => `/mnt/${drive.toLowerCase()}/`).replaceAll('\\', '/')
+
+/** Opt-in: lets agents inside WSL reach Sentry through WSL interop (stdio), with no network. */
+function WslCompat({ token, agentToken, notify }: { token: string; agentToken?: string; notify: (message: string) => void }) {
+  const [wsl, setWsl] = useState<Wsl | null>(null)
+  const [secret, setSecret] = useState(agentToken ?? '')
+  const [installing, setInstalling] = useState(false)
+  const [output, setOutput] = useState<{ ok: boolean; text: string } | null>(null)
+  useEffect(() => { api<Wsl>(token, '/v1/control/wsl').then(setWsl).catch(() => setWsl(null)) }, [token])
+  if (!wsl) return null
+  const toggle = async (enabled: boolean) => {
+    try { setWsl(await post<Wsl>(token, '/v1/control/wsl', { enabled })); setOutput(null) }
+    catch { notify('Não foi possível salvar a compatibilidade com WSL.') }
+  }
+  const install = async (event: FormEvent) => {
+    event.preventDefault()
+    setInstalling(true); setOutput(null)
+    try { const result = await post<{ ok: boolean; output: string }>(token, '/v1/control/wsl/install', { token: secret.trim() }); setOutput({ ok: result.ok, text: result.output.trim() }); notify(result.ok ? 'Sentry registrado no WSL.' : 'O WSL respondeu com erro. Veja a saída.') }
+    catch { setOutput({ ok: false, text: 'Não deu certo. Confira se o token é de um agente ativo e se o WSL está instalado.' }) }
+    finally { setInstalling(false) }
+  }
+  const exe = wslPath(wsl.executable || 'C:\\Program Files\\Sentry\\sentry-service.exe')
+  const shown = secret.trim() || placeholder
+  return <section className="block" aria-labelledby="s-wsl"><div className="block-head"><h2 id="s-wsl">Compatibilidade com WSL</h2><p>Para agentes (Claude Code, Codex) que rodam dentro do WSL. Eles abrem o Sentry do Windows pelo próprio WSL e conversam por stdio: não precisa de rede, firewall nem modo mirrored.</p></div>
+    <label className="check"><input type="checkbox" checked={wsl.enabled} onChange={event => void toggle(event.target.checked)} /> Habilitar compatibilidade com WSL</label>
+    {wsl.enabled && <>
+      <form className="form" onSubmit={event => void install(event)}>
+        <label className="field"><span>Token do agente</span><input required type="password" autoComplete="off" spellCheck={false} placeholder="Cole um token de acesso ou crie um acima" value={secret} onChange={event => setSecret(event.target.value)} /><small>O token vai para o WSL por variável de ambiente, nunca pela linha de comando.</small></label>
+        {wsl.installable
+          ? <div className="actions"><button className="button primary" disabled={installing || !secret.trim()}>{installing ? 'Configurando…' : 'Configurar no WSL'}</button><p className="hint">Usa o wsl.exe para registrar o Sentry no Claude Code e no Codex da distribuição padrão.</p></div>
+          : <p className="hint">A configuração automática roda no Sentry para Windows. Aqui, use os comandos abaixo dentro do WSL.</p>}
+      </form>
+      {output && <pre className={`preview ${output.ok ? '' : 'form-error'}`}>{output.text || (output.ok ? 'Pronto.' : 'Sem saída.')}</pre>}
+      <Snippet title="Claude Code no WSL (manual)" text={`claude mcp add --scope user sentry -e WSLENV=SENTRY_MCP_TOKEN -e SENTRY_MCP_TOKEN=${shown} -- "${exe}" mcp-stdio`} note="Confira com claude mcp list. O Sentry precisa estar aberto no Windows." />
+      <Snippet title="Codex no WSL (manual)" text={`codex mcp add sentry --env WSLENV=SENTRY_MCP_TOKEN --env SENTRY_MCP_TOKEN=${shown} -- "${exe}" mcp-stdio`} />
+    </>}
+  </section>
 }
 
 type Network = { saved: 'local' | 'network'; active: 'local' | 'network'; configurable: boolean; restartable: boolean; allowlist: { enabled: boolean; entries: string[] } }
@@ -167,6 +208,7 @@ export function Settings({ token, admin, openGuide, notify, sessionEnded }: Prop
       <McpSetup agentToken={fresh?.secret} />
     </section>
 
+    {admin && <WslCompat key={fresh?.secret} token={token} agentToken={fresh?.secret} notify={notify} />}
     {admin && <NetworkAccess token={token} notify={notify} />}
 
     <section className="block" aria-labelledby="s-password"><div className="block-head"><h2 id="s-password">Senha</h2><p>Protege o console e o cofre deste computador.</p></div>

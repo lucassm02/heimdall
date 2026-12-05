@@ -172,7 +172,7 @@ fn connect(endpoint: &OracleEndpoint, password: &str) -> Result<oracledb::Connec
     connect_detailed(endpoint, password).map_err(|_| ReadOutcome::Failed)
 }
 
-fn connect_detailed(
+pub(crate) fn connect_detailed(
     endpoint: &OracleEndpoint,
     password: &str,
 ) -> Result<oracledb::Connection, String> {

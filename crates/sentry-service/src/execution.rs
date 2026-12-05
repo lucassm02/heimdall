@@ -140,6 +140,12 @@ pub enum JobTarget {
         endpoint: ElasticsearchEndpoint,
         template: ElasticsearchTemplate,
     },
+    /// A free-form command; the worker checks the endpoint for its kind.
+    Command {
+        kind: String,
+        endpoint: Value,
+        sqlite_root: Option<(PathBuf, PathBuf)>,
+    },
 }
 
 type JobMaterialRow = (
@@ -350,6 +356,14 @@ impl Store {
                 endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
                 template,
             },
+            OperationTemplate::Command(kind) => JobTarget::Command {
+                sqlite_root: std::env::var("SENTRY_SQLITE_ALLOWED_ROOT")
+                    .ok()
+                    .filter(|_| kind == "sqlite")
+                    .map(|root| (PathBuf::from(root), self.db.path().to_path_buf())),
+                kind,
+                endpoint: serde_json::from_str(&endpoint_json).map_err(internal)?,
+            },
         };
         let allowed_target = match &target {
             JobTarget::Postgres { endpoint, .. } => endpoint.valid(),
@@ -376,6 +390,7 @@ impl Store {
             JobTarget::Mongo { endpoint, .. } => endpoint.valid(),
             JobTarget::KeyValue { endpoint, .. } => endpoint.valid(),
             JobTarget::Elasticsearch { endpoint, .. } => endpoint.valid(),
+            JobTarget::Command { .. } => true,
         };
         if !allowed_target {
             tx.execute(
@@ -589,7 +604,15 @@ impl Store {
             return Ok(false);
         };
         let value: Value = serde_json::from_str(&definition).map_err(internal)?;
-        let (columns, aliases, limit) = match OperationTemplate::parse(&kind, &value)? {
+        let template = OperationTemplate::parse(&kind, &value)?;
+        let free = matches!(template, OperationTemplate::Command(_));
+        let (columns, aliases, limit) = match template {
+            // The operator approved this exact command; its rows are kept as they came.
+            OperationTemplate::Command(_) => (
+                Vec::new(),
+                BTreeMap::new(),
+                sentry_connectors::command::MAX_ROWS,
+            ),
             OperationTemplate::Postgres(template) => {
                 (template.columns, template.aliases, template.limit as usize)
             }
@@ -667,9 +690,10 @@ impl Store {
             serde_json::from_str(&policy_json).map_err(internal)?;
         let inspect_started = Instant::now();
         if !policy.valid()
-            || rows
-                .iter()
-                .any(|row| !policy.result.validate_safe(row, &columns, &aliases))
+            || (!free
+                && rows
+                    .iter()
+                    .any(|row| !policy.result.validate_safe(row, &columns, &aliases)))
         {
             return Err(StoreError::Invalid);
         }
@@ -896,6 +920,7 @@ impl Store {
                 OperationTemplate::Sqs(_) => ("complete", false, "messages", 1),
                 OperationTemplate::RabbitMq(_) => ("complete", false, "messages", 1),
                 OperationTemplate::Kafka(_) => ("complete", false, "messages", 1),
+                OperationTemplate::Command(_) => ("complete", false, "command", 1),
                 OperationTemplate::Sqlite(template) => (
                     if safe_rows < template.limit as i64 {
                         "complete"

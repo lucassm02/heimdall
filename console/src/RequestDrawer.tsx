@@ -3,6 +3,7 @@ import { api, followProgress, post, type Connection, type ProgressEvent, type Re
 import { connectorName } from './connectors'
 import { command, date, destination, label, relative, short } from './format'
 import { Badge, CommandView, Parameters } from './ui'
+import { commandSummary, commandText } from './commands'
 
 const cancellation = (kind?: string) => kind === 'postgres' || kind === 'sql_server'
   ? 'O banco confirma a interrupção.'
@@ -50,7 +51,7 @@ export function RequestDrawer({ token, id, connections, canDecide, close, change
     return () => controller.abort()
   }, [token, id, changed, notify])
 
-  const operation = detail?.operation_id
+  const operation = detail && !detail.command ? detail.operation_id : undefined
   const revisionNumber = detail?.revision
   useEffect(() => {
     if (!operation) return
@@ -59,6 +60,7 @@ export function RequestDrawer({ token, id, connections, canDecide, close, change
       .catch(() => setRevision(null))
   }, [token, operation, revisionNumber])
 
+  const title = detail ? (detail.command ? commandSummary(detail.parameters) : detail.operation_name) : ''
   const act = async (path: string, message: string) => {
     setBusy(true)
     try { await post(token, `/v1/requests/${id}/${path}`); notify(message) }
@@ -69,16 +71,18 @@ export function RequestDrawer({ token, id, connections, canDecide, close, change
   return <div className="scrim" onMouseDown={close}>
     <aside className="drawer" role="dialog" aria-modal="true" aria-label="Detalhes do pedido" onMouseDown={event => event.stopPropagation()}>
       <header className="drawer-head">
-        <div>{detail && <Badge state={detail.state} />}<h2>{detail?.operation_name ?? 'Carregando…'}</h2>{detail && <p className="muted">{detail.agent_name} · {relative(detail.created_at)}</p>}</div>
+        <div>{detail && <Badge state={detail.state} />}<h2>{detail ? (detail.command ? `Comando em ${detail.connection_name}` : detail.operation_name) : 'Carregando…'}</h2>{detail && <p className="muted">{detail.agent_name} · {relative(detail.created_at)}</p>}</div>
         <button className="close" onClick={close} aria-label="Fechar detalhes">×</button>
       </header>
       {detail && <div className="drawer-body">
         {detail.purpose && <blockquote className="purpose">{detail.purpose}</blockquote>}
-        <CommandView value={command(kind, revision?.template)} loading={revision === undefined} />
-        <Parameters values={detail.parameters} />
+        {detail.command ? <CommandView value={commandText(detail.parameters)} /> : <>
+          <CommandView value={command(kind, revision?.template)} loading={revision === undefined} />
+          <Parameters values={detail.parameters} />
+        </>}
         {detail.state === 'awaiting_approval' && canDecide && <div className="decision-bar">
           <p>Decisão válida até {date(detail.decision_valid_until_epoch)}.</p>
-          <div className="actions"><button className="button approve" disabled={busy} onClick={() => void act('approve', `Aprovado: ${detail.operation_name}`)}>Aprovar</button><button className="button deny" disabled={busy} onClick={() => void act('deny', `Recusado: ${detail.operation_name}`)}>Recusar</button></div>
+          <div className="actions"><button className="button approve" disabled={busy} onClick={() => void act('approve', `Aprovado: ${title}`)}>Aprovar</button>{detail.command && <button className="button" disabled={busy} title="Aprova agora e não pergunta mais por este comando exato" onClick={() => void act('approve?always=true', 'Permitido sempre. Esse comando não vai mais pedir aprovação.')}>Permitir sempre</button>}<button className="button deny" disabled={busy} onClick={() => void act('deny', `Recusado: ${title}`)}>Recusar</button>{detail.command && <button className="button ghost" disabled={busy} title="Recusa e bloqueia este comando exato daqui em diante" onClick={() => void act('deny?always=true', 'Bloqueado sempre.')}>Bloquear sempre</button>}</div>
         </div>}
         {['queued', 'executing'].includes(detail.state) && <div className="decision-bar">
           <p>Executando. {cancellation(kind)}</p>
@@ -89,8 +93,8 @@ export function RequestDrawer({ token, id, connections, canDecide, close, change
         <dl className="detail-grid">
           <Detail title="Conexão" value={`${connectorName(kind ?? '')} · ${destination(detail.endpoint)}`} />
           <Detail title="Risco" value={label(detail.risk.level)} />
-          <Detail title="Regra da política" value={label(detail.rule_class)} />
-          <Detail title="Revisão da operação" value={`${detail.revision} · política v${detail.policy_version}`} />
+          {!detail.command && <Detail title="Regra da política" value={label(detail.rule_class)} />}
+          {!detail.command && <Detail title="Revisão da operação" value={`${detail.revision} · política v${detail.policy_version}`} />}
           <Detail title="Sessão do agente" value={short(detail.session_id)} />
         </dl>
         {detail.risk.reasons.length > 0 && <section className="detail-section"><h3>Por que este risco</h3><ul className="reasons">{detail.risk.reasons.map(reason => <li key={reason}>{label(reason)}</li>)}</ul></section>}

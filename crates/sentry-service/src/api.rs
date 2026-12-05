@@ -110,6 +110,7 @@ pub fn control_routes() -> Router<AppState> {
         .route("/v1/control/metrics", get(control_metrics))
         .route("/v1/control/network", get(network_status).post(set_network))
         .route("/v1/control/network/allowlist", post(set_allowlist))
+        .merge(crate::wsl::routes())
         .route("/v1/control/restart", post(restart))
 }
 
@@ -313,17 +314,20 @@ impl ApiError {
             code: ErrorCode::Forbidden,
         }
     }
-    fn invalid() -> Self {
+    pub(crate) fn invalid() -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
             code: ErrorCode::InvalidRequest,
         }
     }
-    fn internal() -> Self {
+    pub(crate) fn internal() -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             code: ErrorCode::Internal,
         }
+    }
+    pub(crate) fn conflict() -> Self {
+        StoreError::Conflict.into()
     }
 }
 
@@ -417,7 +421,10 @@ pub(crate) async fn principal(
         .ok_or_else(ApiError::unauthorized)
 }
 
-async fn administrator(state: &AppState, headers: &HeaderMap) -> Result<Principal, ApiError> {
+pub(crate) async fn administrator(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Principal, ApiError> {
     let actor = principal(state, headers).await?;
     if actor.kind != IdentityKind::Operator || !actor.has(Role::Administer) {
         return Err(ApiError::forbidden());
@@ -1371,14 +1378,23 @@ async fn get_request(
     Ok(Json(record))
 }
 
+/// `?always=true` keeps the decision for this exact command on its connection.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Remember {
+    #[serde(default)]
+    always: bool,
+}
+
 async fn approve_request(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(choice): Query<Remember>,
 ) -> Result<Json<RequestRecord>, ApiError> {
     let actor = principal(&state, &headers).await?;
     let record = run(state.store, move |store| {
-        store.decide_request(&actor, &id, true)
+        store.decide_request_remembering(&actor, &id, true, choice.always)
     })
     .await?;
     Ok(Json(record))
@@ -1388,10 +1404,11 @@ async fn deny_request(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(choice): Query<Remember>,
 ) -> Result<Json<RequestRecord>, ApiError> {
     let actor = principal(&state, &headers).await?;
     let record = run(state.store, move |store| {
-        store.decide_request(&actor, &id, false)
+        store.decide_request_remembering(&actor, &id, false, choice.always)
     })
     .await?;
     Ok(Json(record))

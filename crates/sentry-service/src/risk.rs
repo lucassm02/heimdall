@@ -33,6 +33,20 @@ pub struct RiskReport {
     pub limitations: Vec<&'static str>,
 }
 
+/// A free-form command can read or change anything the connection's account reaches.
+pub fn analyze_command() -> RiskReport {
+    RiskReport {
+        version: 1,
+        capacity: "unbounded",
+        scope: "free_command",
+        effect: "unknown",
+        level: "high",
+        classified: false,
+        reasons: vec!["free_command"],
+        limitations: vec!["command_text_only"],
+    }
+}
+
 pub fn analyze_kafka(template: &KafkaTemplate) -> RiskReport {
     if !template.valid() {
         return RiskReport {

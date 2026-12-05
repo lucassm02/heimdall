@@ -92,10 +92,36 @@ pub enum OperationTemplate {
     Sqs(SqsTemplate),
     RabbitMq(RabbitTemplate),
     Kafka(KafkaTemplate),
+    /// The connection's free-form command: any command of this kind, approved one by one.
+    Command(String),
 }
+
+/// Stored definition of a connection's free-form command operation.
+pub fn command_definition() -> Value {
+    serde_json::json!({ "command": true })
+}
+
+/// The free-form command operation of a connection always has this id.
+pub fn command_operation_id(connection_id: &str) -> String {
+    let hash = digest(format!("command:{connection_id}").as_bytes());
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hash[0..8],
+        &hash[8..12],
+        &hash[12..16],
+        &hash[16..20],
+        &hash[20..32]
+    )
+}
+
+/// Maximum time a free-form command may wait for approval and run.
+const COMMAND_MAX_SECONDS: i64 = 86_400;
 
 impl OperationTemplate {
     pub fn parse(kind: &str, value: &Value) -> Result<Self, StoreError> {
+        if *value == command_definition() {
+            return Ok(Self::Command(kind.to_owned()));
+        }
         match kind {
             "postgres" => {
                 let template: ReadTemplate =
@@ -293,6 +319,7 @@ impl OperationTemplate {
             Self::Sqs(value) => value.accepts(parameters),
             Self::RabbitMq(value) => value.accepts(parameters),
             Self::Kafka(value) => value.accepts(parameters),
+            Self::Command(kind) => sentry_connectors::command::valid(kind, parameters),
         }
     }
 
@@ -320,6 +347,7 @@ impl OperationTemplate {
             Self::Sqs(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
             Self::RabbitMq(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
             Self::Kafka(value) => (value.timeout_ms.div_ceil(1000) + 5) as i64,
+            Self::Command(_) => COMMAND_MAX_SECONDS,
         }
     }
 }
@@ -435,6 +463,28 @@ pub struct SubmitInput {
     pub purpose: String,
     pub idempotency_key: String,
     pub deadline_epoch: i64,
+}
+
+/// What an agent sends to run a command it wrote itself.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandInput {
+    pub session_id: Option<String>,
+    pub connection_id: String,
+    pub command: Value,
+    pub purpose: String,
+    pub idempotency_key: Option<String>,
+    pub deadline_epoch: Option<i64>,
+}
+
+#[derive(Serialize)]
+pub struct CommandRule {
+    pub id: String,
+    pub connection_id: String,
+    pub command: Value,
+    pub decision: String,
+    pub note: String,
+    pub created_at: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -758,9 +808,14 @@ impl Store {
         if !policy.valid() {
             return Err(StoreError::Unavailable);
         }
-        let mut evaluated =
-            policy::evaluate(&policy, &input.operation_id, input.revision, &resolved, now);
-        let single_use = evaluated.decision == Decision::Authorized
+        let is_command = matches!(template, OperationTemplate::Command(_));
+        let mut evaluated = if is_command {
+            command_decision(&tx, &input.connection_id, &input.parameters)?
+        } else {
+            policy::evaluate(&policy, &input.operation_id, input.revision, &resolved, now)
+        };
+        let single_use = !is_command
+            && evaluated.decision == Decision::Authorized
             && policy.rules.iter().any(|rule| {
                 rule.operation_id == input.operation_id
                     && rule.revision == Some(input.revision)
@@ -884,6 +939,18 @@ impl Store {
         id: &str,
         approve: bool,
     ) -> Result<RequestRecord, StoreError> {
+        self.decide_request_remembering(actor, id, approve, false)
+    }
+
+    /// Decides one request; with `remember`, the exact command is allowed (or blocked) for
+    /// good on its connection, and later requests with it skip the approval step.
+    pub fn decide_request_remembering(
+        &self,
+        actor: &Principal,
+        id: &str,
+        approve: bool,
+        remember: bool,
+    ) -> Result<RequestRecord, StoreError> {
         if actor.kind != IdentityKind::Operator
             || (!actor.has(Role::Approve) && !actor.has(Role::Administer))
         {
@@ -905,6 +972,38 @@ impl Store {
         require_scope(&tx, actor, &record.connection_id, Role::Approve)?;
         if !snapshot_valid(&tx, &self.vault, id)? {
             return Err(StoreError::Conflict);
+        }
+        if remember {
+            let operation_id: String = tx
+                .query_row(
+                    "SELECT operation_id FROM requests WHERE id=?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .map_err(internal)?;
+            if operation_id != command_operation_id(&record.connection_id) {
+                return Err(StoreError::Invalid);
+            }
+            let payload: Vec<u8> = tx
+                .query_row(
+                    "SELECT protected_payload FROM requests WHERE id=?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .map_err(internal)?;
+            let clear = self
+                .vault
+                .decrypt(id, &payload)
+                .map_err(|_| StoreError::Unavailable)?;
+            let command: Value = serde_json::from_slice(&clear).map_err(internal)?;
+            save_command_rule(
+                &tx,
+                actor,
+                &record.connection_id,
+                &command,
+                if approve { "allow" } else { "deny" },
+                "",
+            )?;
         }
         let decision = if approve { "authorized" } else { "denied" };
         let state = if approve { "queued" } else { "denied" };
@@ -952,6 +1051,179 @@ impl Store {
             reason: "operator_decision".into(),
             ..record
         })
+    }
+
+    /// Runs a command the agent wrote itself. It waits for the operator unless the exact
+    /// command was allowed for good; it shows in the history and can be cancelled either way.
+    pub fn submit_command(
+        &self,
+        actor: &Principal,
+        input: CommandInput,
+    ) -> Result<RequestRecord, StoreError> {
+        // The command's shape is checked after variables resolve, in submit_request.
+        self.ensure_command_operation(actor, &input.connection_id)?;
+        let command = sentry_connectors::command::canonical(&input.command);
+        let session_id = match input.session_id {
+            Some(id) => id,
+            None => self.create_session(actor)?,
+        };
+        self.submit_request(
+            actor,
+            SubmitInput {
+                session_id,
+                connection_id: input.connection_id.clone(),
+                operation_id: command_operation_id(&input.connection_id),
+                revision: 1,
+                parameters: command,
+                purpose: input.purpose,
+                idempotency_key: input
+                    .idempotency_key
+                    .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                deadline_epoch: input
+                    .deadline_epoch
+                    .unwrap_or_else(|| epoch() + COMMAND_MAX_SECONDS - 60),
+            },
+        )
+    }
+
+    /// Creates the connection's command operation the first time it is used.
+    fn ensure_command_operation(
+        &self,
+        actor: &Principal,
+        connection_id: &str,
+    ) -> Result<(), StoreError> {
+        if actor.kind != IdentityKind::Agent || !actor.has(Role::Execute) {
+            return Err(StoreError::Forbidden);
+        }
+        let mut db = self.db.connect().map_err(internal)?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(crate::metrics::sqlite_error)?;
+        require_scope(&tx, actor, connection_id, Role::Execute)?;
+        let live: i64 = tx
+            .query_row(
+                "SELECT count(*) FROM connections WHERE id=?1 AND revoked_at IS NULL",
+                [connection_id],
+                |row| row.get(0),
+            )
+            .map_err(internal)?;
+        if live == 0 {
+            return Err(StoreError::NotFound);
+        }
+        let id = command_operation_id(connection_id);
+        let definition = serde_json::to_string(&command_definition()).map_err(internal)?;
+        let created = tx
+            .execute(
+                "INSERT OR IGNORE INTO operations(id,connection_id,name) VALUES (?1,?2,'Comando livre')",
+                params![id, connection_id],
+            )
+            .map_err(internal)?;
+        if created == 1 {
+            tx.execute("INSERT INTO operation_revisions(operation_id,revision,definition_json,definition_hash,author_id) VALUES (?1,1,?2,?3,?4)", params![id, definition, digest(definition.as_bytes()), actor.id]).map_err(internal)?;
+        }
+        tx.commit().map_err(internal)
+    }
+
+    pub fn command_rules(
+        &self,
+        actor: &Principal,
+        connection_id: &str,
+    ) -> Result<Vec<CommandRule>, StoreError> {
+        if actor.kind != IdentityKind::Operator {
+            return Err(StoreError::Forbidden);
+        }
+        let db = self.db.connect().map_err(internal)?;
+        require_scope(&db, actor, connection_id, Role::Approve)?;
+        let mut statement = db
+            .prepare("SELECT id,connection_id,command_json,decision,note,created_at FROM command_rules WHERE connection_id=?1 ORDER BY created_at DESC,id")
+            .map_err(internal)?;
+        let rows = statement
+            .query_map([connection_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })
+            .map_err(internal)?;
+        rows.map(|row| {
+            let (id, connection_id, command, decision, note, created_at) = row.map_err(internal)?;
+            Ok(CommandRule {
+                id,
+                connection_id,
+                command: serde_json::from_str(&command).map_err(internal)?,
+                decision,
+                note,
+                created_at,
+            })
+        })
+        .collect()
+    }
+
+    pub fn add_command_rule(
+        &self,
+        actor: &Principal,
+        connection_id: &str,
+        command: &Value,
+        decision: &str,
+        note: &str,
+    ) -> Result<(), StoreError> {
+        if actor.kind != IdentityKind::Operator || !actor.has(Role::Administer) {
+            return Err(StoreError::Forbidden);
+        }
+        let mut db = self.db.connect().map_err(internal)?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(internal)?;
+        require_scope(&tx, actor, connection_id, Role::Administer)?;
+        let kind: String = tx
+            .query_row(
+                "SELECT kind FROM connections WHERE id=?1 AND revoked_at IS NULL",
+                [connection_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(internal)?
+            .ok_or(StoreError::NotFound)?;
+        let command = sentry_connectors::command::canonical(command);
+        if !sentry_connectors::command::valid(&kind, &command) {
+            return Err(StoreError::Invalid);
+        }
+        save_command_rule(&tx, actor, connection_id, &command, decision, note)?;
+        tx.commit().map_err(internal)
+    }
+
+    pub fn delete_command_rule(&self, actor: &Principal, id: &str) -> Result<(), StoreError> {
+        if actor.kind != IdentityKind::Operator || !actor.has(Role::Administer) {
+            return Err(StoreError::Forbidden);
+        }
+        let mut db = self.db.connect().map_err(internal)?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(internal)?;
+        let connection_id: String = tx
+            .query_row(
+                "SELECT connection_id FROM command_rules WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(internal)?
+            .ok_or(StoreError::NotFound)?;
+        require_scope(&tx, actor, &connection_id, Role::Administer)?;
+        tx.execute("DELETE FROM command_rules WHERE id=?1", [id])
+            .map_err(internal)?;
+        audit(
+            &tx,
+            &connection_id,
+            &actor.id,
+            "command_rule_deleted",
+            AuditMeta::new("deleted"),
+        )?;
+        tx.commit().map_err(internal)
     }
 
     pub fn dispatch_valid(&self, id: &str) -> Result<bool, StoreError> {
@@ -1010,6 +1282,75 @@ pub(crate) fn require_scope(
         Err(StoreError::NotFound)
     }
 }
+/// A saved rule for this exact command decides it; any other command waits for the operator.
+fn command_decision(
+    db: &rusqlite::Connection,
+    connection_id: &str,
+    command: &Value,
+) -> Result<policy::Evaluation, StoreError> {
+    let hash = command_hash(command)?;
+    let rule: Option<String> = db
+        .query_row(
+            "SELECT decision FROM command_rules WHERE connection_id=?1 AND command_hash=?2",
+            params![connection_id, hash],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    Ok(match rule.as_deref() {
+        Some("allow") => policy::Evaluation {
+            decision: Decision::Authorized,
+            reason: "command_allowed",
+            valid_until_epoch: None,
+        },
+        Some(_) => policy::Evaluation {
+            decision: Decision::Denied,
+            reason: "command_blocked",
+            valid_until_epoch: None,
+        },
+        None => policy::Evaluation {
+            decision: Decision::AwaitingApproval,
+            reason: "command_new",
+            valid_until_epoch: None,
+        },
+    })
+}
+
+fn command_hash(command: &Value) -> Result<String, StoreError> {
+    let canonical = sentry_connectors::command::canonical(command);
+    Ok(digest(&serde_json::to_vec(&canonical).map_err(internal)?))
+}
+
+fn save_command_rule(
+    tx: &rusqlite::Connection,
+    actor: &Principal,
+    connection_id: &str,
+    command: &Value,
+    decision: &str,
+    note: &str,
+) -> Result<(), StoreError> {
+    if !matches!(decision, "allow" | "deny") || note.len() > 200 {
+        return Err(StoreError::Invalid);
+    }
+    let canonical = sentry_connectors::command::canonical(command);
+    let json = serde_json::to_string(&canonical).map_err(internal)?;
+    if json.len() > 16_384 {
+        return Err(StoreError::TooLarge);
+    }
+    tx.execute(
+        "INSERT INTO command_rules(id,connection_id,command_hash,command_json,decision,note,created_by) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(connection_id,command_hash) DO UPDATE SET decision=excluded.decision,note=CASE WHEN excluded.note='' THEN command_rules.note ELSE excluded.note END",
+        params![Uuid::new_v4().to_string(), connection_id, command_hash(command)?, json, decision, note, actor.id],
+    )
+    .map_err(internal)?;
+    audit(
+        tx,
+        connection_id,
+        &actor.id,
+        "command_rule_saved",
+        AuditMeta::new(if decision == "allow" { "allow" } else { "deny" }),
+    )
+}
+
 fn latest_policy(
     db: &rusqlite::Connection,
     connection_id: &str,

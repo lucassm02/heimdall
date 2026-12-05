@@ -1,8 +1,9 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { api, post, type Connection, type IdentityRecord, type Operation, type PolicyView, type VariableView } from './api'
+import { api, post, type Connection, type IdentityRecord, type VariableView } from './api'
 import { connectorName, connectors, type ConnectorSpec, type FieldSpec } from './connectors'
-import { command, destination } from './format'
-import { CommandView, Empty, Modal } from './ui'
+import { CommandRules } from './commands'
+import { destination } from './format'
+import { Empty, Modal } from './ui'
 
 const parseTags = (text: string) => [...new Set(text.split(',').map(tag => tag.trim().toLowerCase()).filter(Boolean))]
 
@@ -109,14 +110,10 @@ export function CreateConnection({ token, close, created }: { token: string; clo
 }
 
 type PanelProps = { token: string; admin: boolean; connection: Connection; close: () => void; notify: (message: string) => void; changed: (record: Connection) => void; revoked: () => void }
-type Tab = 'operations' | 'variables' | 'access' | 'policy'
+type Tab = 'commands' | 'variables' | 'access'
 
 function ConnectionPanel({ token, admin, connection, close, notify, changed, revoked }: PanelProps) {
-  const [tab, setTab] = useState<Tab>('operations')
-  const [operations, setOperations] = useState<Operation[]>([])
-  const [policy, setPolicy] = useState<PolicyView | null>(null)
-  const [policyText, setPolicyText] = useState('')
-  const [editing, setEditing] = useState<{ id: string | null; name: string; template: string } | null>(null)
+  const [tab, setTab] = useState<Tab>('commands')
   const [variables, setVariables] = useState<VariableView[]>([])
   const [variable, setVariable] = useState({ name: '', value: '' })
   const [clients, setClients] = useState<IdentityRecord[]>([])
@@ -126,8 +123,7 @@ function ConnectionPanel({ token, admin, connection, close, notify, changed, rev
   const [tested, setTested] = useState<TestResult | null>(null)
 
   const load = async () => {
-    const [items, rules, names] = await Promise.all([api<Operation[]>(token, `/v1/console/connections/${connection.id}/operations`), api<PolicyView>(token, `/v1/console/connections/${connection.id}/policy`), api<VariableView[]>(token, `/v1/connections/${connection.id}/variables`)])
-    setOperations(items); setPolicy(rules); setPolicyText(JSON.stringify(rules.policy, null, 2)); setVariables(names)
+    setVariables(await api<VariableView[]>(token, `/v1/connections/${connection.id}/variables`))
   }
   useEffect(() => { void load().catch(() => notify('Não foi possível carregar a conexão.')) }, [connection.id]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (admin && tab === 'access') api<IdentityRecord[]>(token, '/v1/identities').then(setClients).catch(() => setClients([])) }, [admin, tab, token])
@@ -143,12 +139,6 @@ function ConnectionPanel({ token, admin, connection, close, notify, changed, rev
     finally { setBusy(false) }
   }
   const settings = (body: { tags?: string[]; restricted?: boolean }, message: string) => run(async () => { changed(await post<Connection>(token, `/v1/connections/${connection.id}/settings`, body)); return message }, 'Não foi possível salvar.')
-  const saveOperation = (event: FormEvent) => { event.preventDefault(); if (!editing) return; void run(async () => {
-    const template = JSON.parse(editing.template)
-    if (editing.id) { const record = await post<{ revision: number }>(token, `/v1/operations/${editing.id}/revisions`, template); await load(); setEditing(null); return `Revisão ${record.revision} criada. Novos pedidos passam de novo pela política.` }
-    await post(token, `/v1/connections/${connection.id}/operations`, { name: editing.name, template }); await load(); setEditing(null)
-    return 'Operação criada. Publique a política para definir quando ela pode executar.'
-  }, 'O gateway recusou o template. Confira o JSON e os campos permitidos.') }
   const saveVariable = (event: FormEvent) => { event.preventDefault(); void run(async () => {
     await post(token, `/v1/connections/${connection.id}/variables`, variable); setVariable({ name: '', value: '' }); await load()
     return `Variável salva: ${variable.name}`
@@ -157,7 +147,7 @@ function ConnectionPanel({ token, admin, connection, close, notify, changed, rev
     await api(token, `/v1/connections/${connection.id}/variables/${encodeURIComponent(name)}`, { method: 'DELETE' }); await load(); return `Variável apagada: ${name}`
   }, 'Não foi possível apagar a variável.') }
 
-  const tabs: [Tab, string][] = [['operations', 'Operações'], ['variables', 'Variáveis'], ['access', 'Acesso'], ['policy', 'Política']]
+  const tabs: [Tab, string][] = [['commands', 'Comandos'], ['variables', 'Variáveis'], ['access', 'Acesso']]
   return <div className="scrim" onMouseDown={close}>
     <aside className="drawer drawer-wide" role="dialog" aria-modal="true" aria-label={connection.name} onMouseDown={event => event.stopPropagation()}>
       <header className="drawer-head"><div>
@@ -167,25 +157,9 @@ function ConnectionPanel({ token, admin, connection, close, notify, changed, rev
       </div><button className="close" onClick={close} aria-label="Fechar">×</button></header>
       <div className="tabs tabs-inline" role="tablist">{tabs.map(([id, title]) => <button key={id} role="tab" aria-selected={tab === id} className={`tab ${tab === id ? 'active' : ''}`} onClick={() => setTab(id)}>{title}</button>)}</div>
       <div className="drawer-body">
-        {tab === 'operations' && <>
-          <p className="muted">Uma operação é a única forma de o agente usar esta conexão: consulta fixa, parâmetros tipados e limite de linhas.</p>
-          {operations.map(item => <article key={item.id} className="operation">
-            <header><h3>{item.name}</h3><span className="tag">revisão {item.current_revision}</span></header>
-            <CommandView value={command(connection.kind, item.template)} />
-            {admin && <button className="button ghost small" onClick={() => setEditing({ id: item.id, name: item.name, template: JSON.stringify(item.template, null, 2) })}>Criar nova revisão</button>}
-          </article>)}
-          {!operations.length && <p className="muted">Nenhuma operação ainda.</p>}
-          {admin && !editing && <button className="button primary" onClick={() => setEditing({ id: null, name: '', template: JSON.stringify(example(connection.kind), null, 2) })}>Nova operação</button>}
-          {editing && <form className="form editor" onSubmit={saveOperation}>
-            <h3>{editing.id ? `Nova revisão de ${editing.name}` : 'Nova operação'}</h3>
-            {!editing.id && <label className="field"><span>Nome</span><input required value={editing.name} placeholder="Ler pedidos do cliente" onChange={event => setEditing({ ...editing, name: event.target.value })} /></label>}
-            <label className="field"><span>Template (JSON)</span><textarea className="code" rows={12} spellCheck={false} value={editing.template} onChange={event => setEditing({ ...editing, template: event.target.value })} /></label>
-            {(() => { try { return <CommandView value={command(connection.kind, JSON.parse(editing.template))} /> } catch { return <p className="form-error">JSON inválido.</p> } })()}
-            <div className="actions"><button className="button primary" disabled={busy}>{editing.id ? 'Criar revisão' : 'Criar operação'}</button><button type="button" className="button ghost" onClick={() => setEditing(null)}>Descartar</button></div>
-          </form>}
-        </>}
+        {tab === 'commands' && <CommandRules token={token} admin={admin} connection={connection} notify={notify} />}
         {tab === 'variables' && <>
-          <p className="muted">Credenciais e valores sensíveis desta conexão. O agente vê só o nome e os usa passando <code>{'{"$var": "NOME"}'}</code> como valor de um parâmetro; o valor vai direto para a execução.</p>
+          <p className="muted">Credenciais e valores sensíveis desta conexão. O agente vê só o nome e os usa passando <code>{'{"$var": "NOME"}'}</code> em qualquer campo de um comando (num cabeçalho, por exemplo); o valor vai direto para a execução.</p>
           {variables.length > 0 ? <ul className="rows">{variables.map(item => <li key={item.name} className="row"><span className="row-what"><strong><code>{item.name}</code></strong><span className="muted">valor oculto</span></span>{admin && <button className="button ghost small" onClick={() => removeVariable(item.name)}>Apagar</button>}</li>)}</ul> : <p className="muted">Nenhuma variável.</p>}
           {admin && <form className="form" onSubmit={saveVariable}>
             <div className="grid-2">
@@ -210,24 +184,9 @@ function ConnectionPanel({ token, admin, connection, close, notify, changed, rev
           {admin && <section className="detail-section danger-zone"><h3>Remover conexão</h3><p className="muted">Revoga a credencial e as variáveis. O histórico continua auditável.</p>
             <button className="button danger" disabled={busy} onClick={() => { if (window.confirm(`Remover a conexão ${connection.name}? Isso não pode ser desfeito.`)) void run(async () => { await post(token, `/v1/connections/${connection.id}/revoke`); revoked(); return `Conexão removida: ${connection.name}` }, 'Não foi possível remover a conexão.') }}>Remover conexão</button></section>}
         </>}
-        {tab === 'policy' && <>
-          <p className="muted">Regras que decidem o que roda sozinho, o que espera sua aprovação e quais campos do resultado voltam ao agente. Versão atual: v{policy?.version ?? '—'}.</p>
-          <textarea aria-label="Política JSON" className="code" rows={16} spellCheck={false} value={policyText} readOnly={!admin} onChange={event => setPolicyText(event.target.value)} />
-          {admin && <div className="actions"><button className="button primary" disabled={busy} onClick={() => void run(async () => { const record = await post<{ version: number }>(token, `/v1/connections/${connection.id}/policy`, JSON.parse(policyText)); await load(); return `Política v${record.version} publicada.` }, 'O gateway recusou a política. Confira regras e revisões.')}>Publicar política</button></div>}
-        </>}
       </div>
     </aside>
   </div>
 }
 
-function example(kind: string): unknown {
-  const typed = { table: 'orders', columns: [{ name: 'id', kind: 'integer' }, { name: 'status', kind: 'text' }], parameters: [{ name: 'customer_id', column: 'customer_id', kind: 'integer' }], limit: 100, timeout_ms: 5000 }
-  if (kind === 'postgres') return { table: 'orders', columns: ['id', 'status'], parameters: [{ name: 'customer_id', column: 'customer_id', kind: 'integer', min: 1, max: 1000000 }], limit: 100, transform_version: 1, transform: { kind: 'rows' } }
-  if (['sql_server', 'sqlite', 'mysql', 'mariadb', 'oracle'].includes(kind)) return typed
-  if (kind === 'mongo') return { collection: 'orders', columns: [{ name: 'status', kind: 'text' }], parameters: [{ name: 'customer_id', field: 'customer_id', kind: 'integer' }], limit: 100, timeout_ms: 5000 }
-  if (kind === 'redis' || kind === 'memcached') return { command: kind === 'redis' ? 'mget' : 'get', key_prefix: 'orders:', max_keys: 8, max_value_bytes: 4096, timeout_ms: 1000 }
-  if (kind === 'elasticsearch' || kind === 'opensearch') return { index: 'orders', fields: [{ name: 'status', kind: 'text' }], parameters: [{ name: 'customer_id', field: 'customer_id', kind: 'integer' }], from: 0, size: 20, timeout_ms: 3000 }
-  if (kind === 'http') return { method: 'get', path: '/items', headers: {}, parameters: [], response_fields: ['status'], max_request_bytes: 1024, max_response_bytes: 4096, timeout_ms: 1000, effect: 'read', send_idempotency_key: false }
-  return {}
-}
 
