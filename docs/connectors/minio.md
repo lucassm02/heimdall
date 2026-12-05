@@ -4,7 +4,7 @@ Version under test: Sentry workspace `0.1.0`, AWS SDK for Rust `aws-sdk-s3` `1.1
 
 | Capability | Supported subset |
 | --- | --- |
-| Destination | Explicit loopback host and port, region, and path-style S3 API |
+| Destination | Explicit host and port, region, and path-style S3 API |
 | Authentication | MinIO access key ID in connection metadata; secret key encrypted in the vault; SigV4 |
 | Operation | Approved `GetObject` for one literal bucket and key; no caller-selected path |
 | Result | One UTF-8 row with `content`, `key`, and `size_bytes`, inspected before delivery |

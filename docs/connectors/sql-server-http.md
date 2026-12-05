@@ -4,7 +4,8 @@ Version tested: Sentry workspace `0.1.0` on 2026-12-03, `mssql` 3.0.0, `reqwest`
 
 | Capability | SQL Server | HTTP REST |
 | --- | --- | --- |
-| Destination | Explicit loopback host and port, database and SQL login | Explicit IPv4/IPv6 literal, port and safe base path |
+| Destination | Explicit host and port, database and SQL login | Explicit IPv4/IPv6 literal, port and safe base path |
+| Transport security | `encryption`: `required` (default), `strict` (TDS 8), `on`, `off` (login only) or `not_supported`; `trust_server_certificate` skips certificate validation (unset trusts only on loopback); `read_only` sends ApplicationIntent=ReadOnly | Scheme `http` or `https` |
 | Authentication | SQL login with encrypted password in the Sentry vault | Bearer token in the Sentry vault |
 | Authorized operations | Bounded `SELECT TOP` on one `dbo` table with typed equality filters | GET as read; POST as declared external write; fixed safe path and static `x-` headers |
 | Result | Streamed rows, typed integer/text/boolean fields, shared inspector, encrypted pages | One JSON object with exact approved response fields, shared inspector, encrypted page |

@@ -17,18 +17,7 @@ use crate::{
     execution::{JobTarget, ReservedJob},
     store::Store,
 };
-use sentry_connectors::cassandra::CassandraEndpoint;
-use sentry_connectors::dynamodb::DynamoEndpoint;
-use sentry_connectors::graphql::GraphQlEndpoint;
 use sentry_connectors::http::HttpEndpoint;
-use sentry_connectors::kafka::KafkaEndpoint;
-use sentry_connectors::mysql::MySqlEndpoint;
-use sentry_connectors::oracle::OracleEndpoint;
-use sentry_connectors::rabbitmq::RabbitEndpoint;
-use sentry_connectors::s3::S3Endpoint;
-use sentry_connectors::sftp::SftpEndpoint;
-use sentry_connectors::sql_server::SqlServerEndpoint;
-use sentry_connectors::sqs::SqsEndpoint;
 use std::sync::Arc;
 
 pub struct WorkerProcess {
@@ -467,30 +456,31 @@ impl WorkerProcess {
         Ok(self.child.try_wait()?.is_none())
     }
 
-    pub async fn test_connection(
+    /// Asks the worker to reach a destination once. The inner result carries what the
+    /// destination or the network said.
+    pub async fn test_target(
         &mut self,
-        endpoint: PgEndpoint,
-        password: Zeroizing<String>,
-    ) -> io::Result<bool> {
+        kind: &str,
+        endpoint: Value,
+        secret: Zeroizing<String>,
+    ) -> io::Result<Result<(), String>> {
         let correlation_id = Uuid::new_v4();
-        let mut command = WorkerCommand::TestConnection {
+        let mut command = WorkerCommand::TestTarget {
             contract_version: CONTRACT_VERSION,
             correlation_id,
-            host: endpoint.host,
-            port: endpoint.port,
-            database: endpoint.database,
-            username: endpoint.username,
-            password: password.to_string(),
+            kind: kind.to_owned(),
+            endpoint,
+            password: secret.to_string(),
         };
         let wire = Zeroizing::new(serde_json::to_vec(&command).map_err(io::Error::other)?);
-        if let WorkerCommand::TestConnection { password, .. } = &mut command {
+        if let WorkerCommand::TestTarget { password, .. } = &mut command {
             password.zeroize();
         }
         self._stdin.write_all(&wire).await?;
         self._stdin.write_all(b"\n").await?;
         self._stdin.flush().await?;
         let line = timeout(
-            Duration::from_secs(15),
+            Duration::from_secs(25),
             read_limited_line(
                 self._stdout
                     .as_mut()
@@ -504,429 +494,13 @@ impl WorkerProcess {
                 contract_version,
                 correlation_id: received,
                 ok,
-            }) if contract_version == CONTRACT_VERSION && received == correlation_id => Ok(ok),
+                error,
+            }) if contract_version == CONTRACT_VERSION && received == correlation_id => Ok(if ok {
+                Ok(())
+            } else {
+                Err(error.unwrap_or_else(|| "O destino não respondeu.".into()))
+            }),
             _ => Err(io::Error::other("worker test response invalid")),
-        }
-    }
-
-    pub async fn test_sql_server(
-        &mut self,
-        endpoint: SqlServerEndpoint,
-        password: Zeroizing<String>,
-    ) -> io::Result<bool> {
-        let correlation_id = Uuid::new_v4();
-        let mut command = WorkerCommand::TestSqlServer {
-            contract_version: CONTRACT_VERSION,
-            correlation_id,
-            endpoint: serde_json::to_value(endpoint).map_err(io::Error::other)?,
-            password: password.to_string(),
-        };
-        let wire = Zeroizing::new(serde_json::to_vec(&command).map_err(io::Error::other)?);
-        if let WorkerCommand::TestSqlServer { password, .. } = &mut command {
-            password.zeroize();
-        }
-        self._stdin.write_all(&wire).await?;
-        self._stdin.write_all(b"\n").await?;
-        self._stdin.flush().await?;
-        let line = timeout(
-            Duration::from_secs(15),
-            read_limited_line(
-                self._stdout
-                    .as_mut()
-                    .ok_or_else(|| io::Error::other("worker stdout unavailable"))?,
-            ),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SQL Server test timed out"))??;
-        match serde_json::from_str::<WorkerEvent>(&line) {
-            Ok(WorkerEvent::ConnectionTested {
-                contract_version,
-                correlation_id: received,
-                ok,
-            }) if contract_version == CONTRACT_VERSION && received == correlation_id => Ok(ok),
-            _ => Err(io::Error::other("SQL Server test response invalid")),
-        }
-    }
-
-    pub async fn test_mysql(
-        &mut self,
-        endpoint: MySqlEndpoint,
-        password: Zeroizing<String>,
-    ) -> io::Result<bool> {
-        let correlation_id = Uuid::new_v4();
-        let mut command = WorkerCommand::TestMySql {
-            contract_version: CONTRACT_VERSION,
-            correlation_id,
-            endpoint: serde_json::to_value(endpoint).map_err(io::Error::other)?,
-            password: password.to_string(),
-        };
-        let wire = Zeroizing::new(serde_json::to_vec(&command).map_err(io::Error::other)?);
-        if let WorkerCommand::TestMySql { password, .. } = &mut command {
-            password.zeroize();
-        }
-        self._stdin.write_all(&wire).await?;
-        self._stdin.write_all(b"\n").await?;
-        self._stdin.flush().await?;
-        let line = timeout(
-            Duration::from_secs(15),
-            read_limited_line(
-                self._stdout
-                    .as_mut()
-                    .ok_or_else(|| io::Error::other("worker stdout unavailable"))?,
-            ),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "MySQL test timed out"))??;
-        match serde_json::from_str::<WorkerEvent>(&line) {
-            Ok(WorkerEvent::ConnectionTested {
-                contract_version,
-                correlation_id: received,
-                ok,
-            }) if contract_version == CONTRACT_VERSION && received == correlation_id => Ok(ok),
-            _ => Err(io::Error::other("MySQL test response invalid")),
-        }
-    }
-
-    pub async fn test_oracle(
-        &mut self,
-        endpoint: OracleEndpoint,
-        password: Zeroizing<String>,
-    ) -> io::Result<bool> {
-        let correlation_id = Uuid::new_v4();
-        let mut command = WorkerCommand::TestOracle {
-            contract_version: CONTRACT_VERSION,
-            correlation_id,
-            endpoint: serde_json::to_value(endpoint).map_err(io::Error::other)?,
-            password: password.to_string(),
-        };
-        let wire = Zeroizing::new(serde_json::to_vec(&command).map_err(io::Error::other)?);
-        if let WorkerCommand::TestOracle { password, .. } = &mut command {
-            password.zeroize();
-        }
-        self._stdin.write_all(&wire).await?;
-        self._stdin.write_all(b"\n").await?;
-        self._stdin.flush().await?;
-        let line = timeout(
-            Duration::from_secs(15),
-            read_limited_line(
-                self._stdout
-                    .as_mut()
-                    .ok_or_else(|| io::Error::other("worker stdout unavailable"))?,
-            ),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Oracle test timed out"))??;
-        match serde_json::from_str::<WorkerEvent>(&line) {
-            Ok(WorkerEvent::ConnectionTested {
-                contract_version,
-                correlation_id: received,
-                ok,
-            }) if contract_version == CONTRACT_VERSION && received == correlation_id => Ok(ok),
-            _ => Err(io::Error::other("Oracle test response invalid")),
-        }
-    }
-
-    pub async fn test_cassandra(
-        &mut self,
-        endpoint: CassandraEndpoint,
-        password: Zeroizing<String>,
-    ) -> io::Result<bool> {
-        let correlation_id = Uuid::new_v4();
-        let mut command = WorkerCommand::TestCassandra {
-            contract_version: CONTRACT_VERSION,
-            correlation_id,
-            endpoint: serde_json::to_value(endpoint).map_err(io::Error::other)?,
-            password: password.to_string(),
-        };
-        let wire = Zeroizing::new(serde_json::to_vec(&command).map_err(io::Error::other)?);
-        if let WorkerCommand::TestCassandra { password, .. } = &mut command {
-            password.zeroize();
-        }
-        self._stdin.write_all(&wire).await?;
-        self._stdin.write_all(b"\n").await?;
-        self._stdin.flush().await?;
-        let line = timeout(
-            Duration::from_secs(15),
-            read_limited_line(
-                self._stdout
-                    .as_mut()
-                    .ok_or_else(|| io::Error::other("worker stdout unavailable"))?,
-            ),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Cassandra test timed out"))??;
-        match serde_json::from_str::<WorkerEvent>(&line) {
-            Ok(WorkerEvent::ConnectionTested {
-                contract_version,
-                correlation_id: received,
-                ok,
-            }) if contract_version == CONTRACT_VERSION && received == correlation_id => Ok(ok),
-            _ => Err(io::Error::other("Cassandra test response invalid")),
-        }
-    }
-
-    pub async fn test_dynamodb(
-        &mut self,
-        endpoint: DynamoEndpoint,
-        password: Zeroizing<String>,
-    ) -> io::Result<bool> {
-        let correlation_id = Uuid::new_v4();
-        let mut command = WorkerCommand::TestDynamoDb {
-            contract_version: CONTRACT_VERSION,
-            correlation_id,
-            endpoint: serde_json::to_value(endpoint).map_err(io::Error::other)?,
-            password: password.to_string(),
-        };
-        let wire = Zeroizing::new(serde_json::to_vec(&command).map_err(io::Error::other)?);
-        if let WorkerCommand::TestDynamoDb { password, .. } = &mut command {
-            password.zeroize();
-        }
-        self._stdin.write_all(&wire).await?;
-        self._stdin.write_all(b"\n").await?;
-        self._stdin.flush().await?;
-        let line = timeout(
-            Duration::from_secs(15),
-            read_limited_line(
-                self._stdout
-                    .as_mut()
-                    .ok_or_else(|| io::Error::other("worker stdout unavailable"))?,
-            ),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DynamoDB test timed out"))??;
-        match serde_json::from_str::<WorkerEvent>(&line) {
-            Ok(WorkerEvent::ConnectionTested {
-                contract_version,
-                correlation_id: received,
-                ok,
-            }) if contract_version == CONTRACT_VERSION && received == correlation_id => Ok(ok),
-            _ => Err(io::Error::other("DynamoDB test response invalid")),
-        }
-    }
-
-    pub async fn test_s3(
-        &mut self,
-        endpoint: S3Endpoint,
-        secret: Zeroizing<String>,
-    ) -> io::Result<bool> {
-        let correlation_id = Uuid::new_v4();
-        let mut command = WorkerCommand::TestS3 {
-            contract_version: CONTRACT_VERSION,
-            correlation_id,
-            endpoint: serde_json::to_value(endpoint).map_err(io::Error::other)?,
-            password: secret.to_string(),
-        };
-        let wire = Zeroizing::new(serde_json::to_vec(&command).map_err(io::Error::other)?);
-        if let WorkerCommand::TestS3 { password, .. } = &mut command {
-            password.zeroize();
-        }
-        self._stdin.write_all(&wire).await?;
-        self._stdin.write_all(b"\n").await?;
-        self._stdin.flush().await?;
-        let line = timeout(
-            Duration::from_secs(15),
-            read_limited_line(
-                self._stdout
-                    .as_mut()
-                    .ok_or_else(|| io::Error::other("worker stdout unavailable"))?,
-            ),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "S3 test timed out"))??;
-        match serde_json::from_str::<WorkerEvent>(&line) {
-            Ok(WorkerEvent::ConnectionTested {
-                contract_version,
-                correlation_id: received,
-                ok,
-            }) if contract_version == CONTRACT_VERSION && received == correlation_id => Ok(ok),
-            _ => Err(io::Error::other("S3 test response invalid")),
-        }
-    }
-
-    pub async fn test_sftp(
-        &mut self,
-        endpoint: SftpEndpoint,
-        private_key: Zeroizing<String>,
-    ) -> io::Result<bool> {
-        let correlation_id = Uuid::new_v4();
-        let mut command = WorkerCommand::TestSftp {
-            contract_version: CONTRACT_VERSION,
-            correlation_id,
-            endpoint: serde_json::to_value(endpoint).map_err(io::Error::other)?,
-            password: private_key.to_string(),
-        };
-        let wire = Zeroizing::new(serde_json::to_vec(&command).map_err(io::Error::other)?);
-        if let WorkerCommand::TestSftp { password, .. } = &mut command {
-            password.zeroize();
-        }
-        self._stdin.write_all(&wire).await?;
-        self._stdin.write_all(b"\n").await?;
-        self._stdin.flush().await?;
-        let line = timeout(
-            Duration::from_secs(15),
-            read_limited_line(
-                self._stdout
-                    .as_mut()
-                    .ok_or_else(|| io::Error::other("worker stdout unavailable"))?,
-            ),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SFTP test timed out"))??;
-        match serde_json::from_str::<WorkerEvent>(&line) {
-            Ok(WorkerEvent::ConnectionTested {
-                contract_version,
-                correlation_id: received,
-                ok,
-            }) if contract_version == CONTRACT_VERSION && received == correlation_id => Ok(ok),
-            _ => Err(io::Error::other("SFTP test response invalid")),
-        }
-    }
-
-    pub async fn test_sqs(
-        &mut self,
-        endpoint: SqsEndpoint,
-        secret: Zeroizing<String>,
-    ) -> io::Result<bool> {
-        let correlation_id = Uuid::new_v4();
-        let mut command = WorkerCommand::TestSqs {
-            contract_version: CONTRACT_VERSION,
-            correlation_id,
-            endpoint: serde_json::to_value(endpoint).map_err(io::Error::other)?,
-            password: secret.to_string(),
-        };
-        let wire = Zeroizing::new(serde_json::to_vec(&command).map_err(io::Error::other)?);
-        if let WorkerCommand::TestSqs { password, .. } = &mut command {
-            password.zeroize();
-        }
-        self._stdin.write_all(&wire).await?;
-        self._stdin.write_all(b"\n").await?;
-        self._stdin.flush().await?;
-        let line = timeout(
-            Duration::from_secs(15),
-            read_limited_line(
-                self._stdout
-                    .as_mut()
-                    .ok_or_else(|| io::Error::other("worker stdout unavailable"))?,
-            ),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SQS test timed out"))??;
-        match serde_json::from_str::<WorkerEvent>(&line) {
-            Ok(WorkerEvent::ConnectionTested {
-                contract_version,
-                correlation_id: received,
-                ok,
-            }) if contract_version == CONTRACT_VERSION && received == correlation_id => Ok(ok),
-            _ => Err(io::Error::other("SQS test response invalid")),
-        }
-    }
-
-    pub async fn test_rabbitmq(
-        &mut self,
-        endpoint: RabbitEndpoint,
-        password: Zeroizing<String>,
-    ) -> io::Result<bool> {
-        let correlation_id = Uuid::new_v4();
-        let mut command = WorkerCommand::TestRabbitMq {
-            contract_version: CONTRACT_VERSION,
-            correlation_id,
-            endpoint: serde_json::to_value(endpoint).map_err(io::Error::other)?,
-            password: password.to_string(),
-        };
-        let wire = Zeroizing::new(serde_json::to_vec(&command).map_err(io::Error::other)?);
-        if let WorkerCommand::TestRabbitMq { password, .. } = &mut command {
-            password.zeroize();
-        }
-        self._stdin.write_all(&wire).await?;
-        self._stdin.write_all(b"\n").await?;
-        self._stdin.flush().await?;
-        let line = timeout(
-            Duration::from_secs(15),
-            read_limited_line(
-                self._stdout
-                    .as_mut()
-                    .ok_or_else(|| io::Error::other("worker stdout unavailable"))?,
-            ),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "RabbitMQ test timed out"))??;
-        match serde_json::from_str::<WorkerEvent>(&line) {
-            Ok(WorkerEvent::ConnectionTested {
-                contract_version,
-                correlation_id: received,
-                ok,
-            }) if contract_version == CONTRACT_VERSION && received == correlation_id => Ok(ok),
-            _ => Err(io::Error::other("RabbitMQ test response invalid")),
-        }
-    }
-
-    pub async fn test_kafka(&mut self, endpoint: KafkaEndpoint) -> io::Result<bool> {
-        let correlation_id = Uuid::new_v4();
-        let command = WorkerCommand::TestKafka {
-            contract_version: CONTRACT_VERSION,
-            correlation_id,
-            endpoint: serde_json::to_value(endpoint).map_err(io::Error::other)?,
-        };
-        let wire = serde_json::to_vec(&command).map_err(io::Error::other)?;
-        self._stdin.write_all(&wire).await?;
-        self._stdin.write_all(b"\n").await?;
-        self._stdin.flush().await?;
-        let line = timeout(
-            Duration::from_secs(15),
-            read_limited_line(
-                self._stdout
-                    .as_mut()
-                    .ok_or_else(|| io::Error::other("worker stdout unavailable"))?,
-            ),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Kafka test timed out"))??;
-        match serde_json::from_str::<WorkerEvent>(&line) {
-            Ok(WorkerEvent::ConnectionTested {
-                contract_version,
-                correlation_id: received,
-                ok,
-            }) if contract_version == CONTRACT_VERSION && received == correlation_id => Ok(ok),
-            _ => Err(io::Error::other("Kafka test response invalid")),
-        }
-    }
-
-    pub async fn test_graphql(
-        &mut self,
-        endpoint: GraphQlEndpoint,
-        bearer: Zeroizing<String>,
-    ) -> io::Result<bool> {
-        let correlation_id = Uuid::new_v4();
-        let mut command = WorkerCommand::TestGraphQl {
-            contract_version: CONTRACT_VERSION,
-            correlation_id,
-            endpoint: serde_json::to_value(endpoint).map_err(io::Error::other)?,
-            password: bearer.to_string(),
-        };
-        let wire = Zeroizing::new(serde_json::to_vec(&command).map_err(io::Error::other)?);
-        if let WorkerCommand::TestGraphQl { password, .. } = &mut command {
-            password.zeroize();
-        }
-        self._stdin.write_all(&wire).await?;
-        self._stdin.write_all(b"\n").await?;
-        self._stdin.flush().await?;
-        let line = timeout(
-            Duration::from_secs(15),
-            read_limited_line(
-                self._stdout
-                    .as_mut()
-                    .ok_or_else(|| io::Error::other("worker stdout unavailable"))?,
-            ),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "GraphQL test timed out"))??;
-        match serde_json::from_str::<WorkerEvent>(&line) {
-            Ok(WorkerEvent::ConnectionTested {
-                contract_version,
-                correlation_id: received,
-                ok,
-            }) if contract_version == CONTRACT_VERSION && received == correlation_id => Ok(ok),
-            _ => Err(io::Error::other("GraphQL test response invalid")),
         }
     }
 

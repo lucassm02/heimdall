@@ -4,7 +4,7 @@ Version tested: Sentry workspace `0.1.0` on 2026-12-03 with Tonic `0.14.9`, Pros
 
 | Capability | Supported subset |
 | --- | --- |
-| Destination | Explicit loopback IP and port over HTTP/2 without TLS |
+| Destination | Explicit IP and port over HTTP/2 without TLS |
 | Authentication | Optional Bearer token in gRPC metadata, encrypted in the vault |
 | Operation | Declared read-only unary `ListOrders` with typed `customer_id` and literal `limit` |
 | Result | Repeated `Order` messages with projected `status` and/or `paid`; inspected before delivery |

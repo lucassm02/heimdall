@@ -20,7 +20,7 @@ pub struct OracleEndpoint {
 
 impl OracleEndpoint {
     pub fn valid(&self) -> bool {
-        matches!(self.host.as_str(), "127.0.0.1" | "::1" | "localhost")
+        crate::valid_host(&self.host)
             && self.port != 0
             && identifier(&self.service)
             && identifier(&self.schema)
@@ -28,11 +28,7 @@ impl OracleEndpoint {
     }
 
     fn connect_string(&self) -> String {
-        let host = if self.host == "::1" {
-            "[::1]"
-        } else {
-            &self.host
-        };
+        let host = crate::bracket(&self.host);
         format!("{host}:{}/{}", self.port, self.service)
     }
 }
@@ -173,28 +169,44 @@ pub struct OracleJob {
 }
 
 fn connect(endpoint: &OracleEndpoint, password: &str) -> Result<oracledb::Connection, ReadOutcome> {
-    if !endpoint.valid() || password.is_empty() || password.len() > 4096 {
-        return Err(ReadOutcome::Failed);
+    connect_detailed(endpoint, password).map_err(|_| ReadOutcome::Failed)
+}
+
+fn connect_detailed(
+    endpoint: &OracleEndpoint,
+    password: &str,
+) -> Result<oracledb::Connection, String> {
+    if !endpoint.valid() {
+        return Err("Campos da conexão inválidos.".into());
+    }
+    if password.is_empty() || password.len() > 4096 {
+        return Err("Informe a senha.".into());
     }
     let config = Config::default()
         .set_credentials(&endpoint.username, password)
         .set_transport_connect_timeout(Some(Duration::from_secs(5)))
         .set_connect_string(&endpoint.connect_string())
-        .map_err(|_| ReadOutcome::Failed)?;
-    oracledb::connect(config).map_err(|_| ReadOutcome::Failed)
+        .map_err(|error| error.to_string())?;
+    oracledb::connect(config).map_err(|error| error.to_string())
 }
 
-pub async fn test_connection(endpoint: OracleEndpoint, password: Zeroizing<String>) -> bool {
+/// Connects and runs `SELECT 1 FROM DUAL`, returning the server's or the network's own error text.
+pub async fn test_connection(
+    endpoint: OracleEndpoint,
+    password: Zeroizing<String>,
+) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
-        let Ok(connection) = connect(&endpoint, &password) else {
-            return false;
-        };
-        connection
+        let connection = connect_detailed(&endpoint, &password)?;
+        let row = connection
             .query_row("SELECT 1 FROM DUAL", &[])
-            .is_ok_and(|row| row.get::<i64>(0).is_ok_and(|value| value == 1))
+            .map_err(|error| error.to_string())?;
+        match row.get::<i64>(0) {
+            Ok(1) => Ok(()),
+            _ => Err("O servidor não devolveu 1 para SELECT 1 FROM DUAL.".into()),
+        }
     })
     .await
-    .unwrap_or(false)
+    .unwrap_or_else(|_| Err("O teste parou inesperadamente.".into()))
 }
 
 fn binds(template: &OracleTemplate, input: &Value) -> Result<Vec<Box<dyn ToDbValue>>, ReadOutcome> {
@@ -432,14 +444,17 @@ mod tests {
             schema: "sentry_reader".into(),
             username: "sentry_select".into(),
         };
-        assert!(!test_connection(endpoint.clone(), Zeroizing::new("wrong".into())).await);
         assert!(
-            test_connection(
-                endpoint.clone(),
-                Zeroizing::new("SentryOracleSelect2026".into())
-            )
-            .await
+            test_connection(endpoint.clone(), Zeroizing::new("wrong".into()))
+                .await
+                .is_err()
         );
+        assert!(test_connection(
+            endpoint.clone(),
+            Zeroizing::new("SentryOracleSelect2026".into())
+        )
+        .await
+        .is_ok());
         let mut template = OracleTemplate {
             table: "orders".into(),
             columns: vec![

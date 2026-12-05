@@ -4,7 +4,7 @@ Version tested: Sentry workspace `0.1.0`, Memcached `1.6-alpine` on 2026-12-03. 
 
 | Capability | Memcached subset |
 | --- | --- |
-| Destination | One explicit loopback IP and port |
+| Destination | One explicit IP and port |
 | Authentication | None in the text-protocol subset; isolate the local service |
 | Commands | Text `get` for at most 16 declared keys; no storage, deletion, statistics or arbitrary commands |
 | Key scope | Approved literal prefix and validated suffix; complete key at most 250 bytes |

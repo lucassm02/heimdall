@@ -89,10 +89,6 @@ impl PgEndpoint {
         }
         field(&self.host) && field(&self.database) && field(&self.username) && self.port != 0
     }
-
-    pub fn is_loopback(&self) -> bool {
-        matches!(self.host.as_str(), "localhost" | "127.0.0.1" | "::1")
-    }
 }
 
 #[derive(Clone, Serialize)]
@@ -1260,252 +1256,33 @@ impl Store {
         Ok((endpoint, Zeroizing::new(bearer)))
     }
 
-    pub fn sql_server_material(
+    /// Kind, endpoint and decrypted secret of a live connection, for a reachability test.
+    /// Connections without a secret get an empty one.
+    pub fn probe_material(
         &self,
         id: &str,
-    ) -> Result<(SqlServerEndpoint, Zeroizing<String>), StoreError> {
+    ) -> Result<(String, serde_json::Value, Zeroizing<String>), StoreError> {
         let connection = self.db.connect().map_err(internal)?;
-        let row: Option<(String, String, Vec<u8>, i64)> = connection.query_row("SELECT c.endpoint,s.id,s.encrypted_value,s.key_version FROM connections c JOIN secret_refs s ON s.id=c.secret_ref_id WHERE c.id=?1 AND c.kind='sql_server' AND c.revoked_at IS NULL AND s.revoked_at IS NULL", [id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional().map_err(internal)?;
-        let Some((endpoint_json, secret_id, encrypted, key_version)) = row else {
+        type Row = (String, String, Option<String>, Option<Vec<u8>>, Option<i64>);
+        let row: Option<Row> = connection.query_row("SELECT c.kind,c.endpoint,s.id,s.encrypted_value,s.key_version FROM connections c LEFT JOIN secret_refs s ON s.id=c.secret_ref_id AND s.revoked_at IS NULL WHERE c.id=?1 AND c.revoked_at IS NULL AND (c.secret_ref_id IS NULL OR s.id IS NOT NULL)", [id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?))).optional().map_err(internal)?;
+        let Some((kind, endpoint_json, secret_id, encrypted, key_version)) = row else {
             return Err(StoreError::NotFound);
         };
-        if key_version != KEY_VERSION {
-            return Err(StoreError::Unavailable);
-        }
-        let endpoint: SqlServerEndpoint = serde_json::from_str(&endpoint_json).map_err(internal)?;
-        if !endpoint.valid() {
-            return Err(StoreError::Unavailable);
-        }
-        let cleartext = self
-            .vault
-            .decrypt(&secret_id, &encrypted)
-            .map_err(|_| StoreError::Unavailable)?;
-        let password =
-            String::from_utf8(cleartext.to_vec()).map_err(|_| StoreError::Unavailable)?;
-        Ok((endpoint, Zeroizing::new(password)))
-    }
-
-    pub fn mysql_material(
-        &self,
-        id: &str,
-    ) -> Result<(MySqlEndpoint, Zeroizing<String>), StoreError> {
-        let connection = self.db.connect().map_err(internal)?;
-        let row: Option<(String, String, Vec<u8>, i64)> = connection.query_row("SELECT c.endpoint,s.id,s.encrypted_value,s.key_version FROM connections c JOIN secret_refs s ON s.id=c.secret_ref_id WHERE c.id=?1 AND c.kind IN ('mysql','mariadb') AND c.revoked_at IS NULL AND s.revoked_at IS NULL", [id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional().map_err(internal)?;
-        let Some((endpoint_json, secret_id, encrypted, key_version)) = row else {
-            return Err(StoreError::NotFound);
+        let endpoint = serde_json::from_str(&endpoint_json).map_err(internal)?;
+        let secret = match (secret_id, encrypted) {
+            (Some(secret_id), Some(encrypted)) => {
+                if key_version != Some(KEY_VERSION) {
+                    return Err(StoreError::Unavailable);
+                }
+                let cleartext = self
+                    .vault
+                    .decrypt(&secret_id, &encrypted)
+                    .map_err(|_| StoreError::Unavailable)?;
+                String::from_utf8(cleartext.to_vec()).map_err(|_| StoreError::Unavailable)?
+            }
+            _ => String::new(),
         };
-        if key_version != KEY_VERSION {
-            return Err(StoreError::Unavailable);
-        }
-        let endpoint: MySqlEndpoint = serde_json::from_str(&endpoint_json).map_err(internal)?;
-        if !endpoint.valid() {
-            return Err(StoreError::Unavailable);
-        }
-        let cleartext = self
-            .vault
-            .decrypt(&secret_id, &encrypted)
-            .map_err(|_| StoreError::Unavailable)?;
-        let password =
-            String::from_utf8(cleartext.to_vec()).map_err(|_| StoreError::Unavailable)?;
-        Ok((endpoint, Zeroizing::new(password)))
-    }
-
-    pub fn oracle_material(
-        &self,
-        id: &str,
-    ) -> Result<(OracleEndpoint, Zeroizing<String>), StoreError> {
-        let connection = self.db.connect().map_err(internal)?;
-        let row: Option<(String, String, Vec<u8>, i64)> = connection.query_row("SELECT c.endpoint,s.id,s.encrypted_value,s.key_version FROM connections c JOIN secret_refs s ON s.id=c.secret_ref_id WHERE c.id=?1 AND c.kind='oracle' AND c.revoked_at IS NULL AND s.revoked_at IS NULL", [id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional().map_err(internal)?;
-        let Some((endpoint_json, secret_id, encrypted, key_version)) = row else {
-            return Err(StoreError::NotFound);
-        };
-        if key_version != KEY_VERSION {
-            return Err(StoreError::Unavailable);
-        }
-        let endpoint: OracleEndpoint = serde_json::from_str(&endpoint_json).map_err(internal)?;
-        if !endpoint.valid() {
-            return Err(StoreError::Unavailable);
-        }
-        let cleartext = self
-            .vault
-            .decrypt(&secret_id, &encrypted)
-            .map_err(|_| StoreError::Unavailable)?;
-        let password =
-            String::from_utf8(cleartext.to_vec()).map_err(|_| StoreError::Unavailable)?;
-        Ok((endpoint, Zeroizing::new(password)))
-    }
-
-    pub fn cassandra_material(
-        &self,
-        id: &str,
-    ) -> Result<(CassandraEndpoint, Zeroizing<String>), StoreError> {
-        let connection = self.db.connect().map_err(internal)?;
-        let row: Option<(String, String, Vec<u8>, i64)> = connection.query_row("SELECT c.endpoint,s.id,s.encrypted_value,s.key_version FROM connections c JOIN secret_refs s ON s.id=c.secret_ref_id WHERE c.id=?1 AND c.kind='cassandra' AND c.revoked_at IS NULL AND s.revoked_at IS NULL", [id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional().map_err(internal)?;
-        let Some((endpoint_json, secret_id, encrypted, key_version)) = row else {
-            return Err(StoreError::NotFound);
-        };
-        if key_version != KEY_VERSION {
-            return Err(StoreError::Unavailable);
-        }
-        let endpoint: CassandraEndpoint = serde_json::from_str(&endpoint_json).map_err(internal)?;
-        if !endpoint.valid() {
-            return Err(StoreError::Unavailable);
-        }
-        let cleartext = self
-            .vault
-            .decrypt(&secret_id, &encrypted)
-            .map_err(|_| StoreError::Unavailable)?;
-        let password =
-            String::from_utf8(cleartext.to_vec()).map_err(|_| StoreError::Unavailable)?;
-        Ok((endpoint, Zeroizing::new(password)))
-    }
-
-    pub fn dynamodb_material(
-        &self,
-        id: &str,
-    ) -> Result<(DynamoEndpoint, Zeroizing<String>), StoreError> {
-        let connection = self.db.connect().map_err(internal)?;
-        let row: Option<(String, String, Vec<u8>, i64)> = connection.query_row("SELECT c.endpoint,s.id,s.encrypted_value,s.key_version FROM connections c JOIN secret_refs s ON s.id=c.secret_ref_id WHERE c.id=?1 AND c.kind='dynamodb' AND c.revoked_at IS NULL AND s.revoked_at IS NULL", [id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional().map_err(internal)?;
-        let Some((endpoint_json, secret_id, encrypted, key_version)) = row else {
-            return Err(StoreError::NotFound);
-        };
-        if key_version != KEY_VERSION {
-            return Err(StoreError::Unavailable);
-        }
-        let endpoint: DynamoEndpoint = serde_json::from_str(&endpoint_json).map_err(internal)?;
-        if !endpoint.valid() {
-            return Err(StoreError::Unavailable);
-        }
-        let cleartext = self
-            .vault
-            .decrypt(&secret_id, &encrypted)
-            .map_err(|_| StoreError::Unavailable)?;
-        let password =
-            String::from_utf8(cleartext.to_vec()).map_err(|_| StoreError::Unavailable)?;
-        Ok((endpoint, Zeroizing::new(password)))
-    }
-
-    pub fn s3_material(&self, id: &str) -> Result<(S3Endpoint, Zeroizing<String>), StoreError> {
-        let connection = self.db.connect().map_err(internal)?;
-        let row: Option<(String, String, Vec<u8>, i64)> = connection.query_row("SELECT c.endpoint,s.id,s.encrypted_value,s.key_version FROM connections c JOIN secret_refs s ON s.id=c.secret_ref_id WHERE c.id=?1 AND c.kind IN ('s3','minio') AND c.revoked_at IS NULL AND s.revoked_at IS NULL", [id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional().map_err(internal)?;
-        let Some((endpoint_json, secret_id, encrypted, key_version)) = row else {
-            return Err(StoreError::NotFound);
-        };
-        if key_version != KEY_VERSION {
-            return Err(StoreError::Unavailable);
-        }
-        let endpoint: S3Endpoint = serde_json::from_str(&endpoint_json).map_err(internal)?;
-        if !endpoint.valid() {
-            return Err(StoreError::Unavailable);
-        }
-        let cleartext = self
-            .vault
-            .decrypt(&secret_id, &encrypted)
-            .map_err(|_| StoreError::Unavailable)?;
-        let secret = String::from_utf8(cleartext.to_vec()).map_err(|_| StoreError::Unavailable)?;
-        Ok((endpoint, Zeroizing::new(secret)))
-    }
-
-    pub fn sftp_material(&self, id: &str) -> Result<(SftpEndpoint, Zeroizing<String>), StoreError> {
-        let connection = self.db.connect().map_err(internal)?;
-        let row: Option<(String, String, Vec<u8>, i64)> = connection.query_row("SELECT c.endpoint,s.id,s.encrypted_value,s.key_version FROM connections c JOIN secret_refs s ON s.id=c.secret_ref_id WHERE c.id=?1 AND c.kind='sftp' AND c.revoked_at IS NULL AND s.revoked_at IS NULL", [id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional().map_err(internal)?;
-        let Some((endpoint_json, secret_id, encrypted, key_version)) = row else {
-            return Err(StoreError::NotFound);
-        };
-        if key_version != KEY_VERSION {
-            return Err(StoreError::Unavailable);
-        }
-        let endpoint: SftpEndpoint = serde_json::from_str(&endpoint_json).map_err(internal)?;
-        if !endpoint.valid() {
-            return Err(StoreError::Unavailable);
-        }
-        let cleartext = self
-            .vault
-            .decrypt(&secret_id, &encrypted)
-            .map_err(|_| StoreError::Unavailable)?;
-        let secret = String::from_utf8(cleartext.to_vec()).map_err(|_| StoreError::Unavailable)?;
-        Ok((endpoint, Zeroizing::new(secret)))
-    }
-
-    pub fn sqs_material(&self, id: &str) -> Result<(SqsEndpoint, Zeroizing<String>), StoreError> {
-        let connection = self.db.connect().map_err(internal)?;
-        let row: Option<(String, String, Vec<u8>, i64)> = connection.query_row("SELECT c.endpoint,s.id,s.encrypted_value,s.key_version FROM connections c JOIN secret_refs s ON s.id=c.secret_ref_id WHERE c.id=?1 AND c.kind='sqs' AND c.revoked_at IS NULL AND s.revoked_at IS NULL", [id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional().map_err(internal)?;
-        let Some((endpoint_json, secret_id, encrypted, key_version)) = row else {
-            return Err(StoreError::NotFound);
-        };
-        if key_version != KEY_VERSION {
-            return Err(StoreError::Unavailable);
-        }
-        let endpoint: SqsEndpoint = serde_json::from_str(&endpoint_json).map_err(internal)?;
-        if !endpoint.valid() {
-            return Err(StoreError::Unavailable);
-        }
-        let cleartext = self
-            .vault
-            .decrypt(&secret_id, &encrypted)
-            .map_err(|_| StoreError::Unavailable)?;
-        let secret = String::from_utf8(cleartext.to_vec()).map_err(|_| StoreError::Unavailable)?;
-        Ok((endpoint, Zeroizing::new(secret)))
-    }
-
-    pub fn rabbitmq_material(
-        &self,
-        id: &str,
-    ) -> Result<(RabbitEndpoint, Zeroizing<String>), StoreError> {
-        let connection = self.db.connect().map_err(internal)?;
-        let row: Option<(String, String, Vec<u8>, i64)> = connection.query_row("SELECT c.endpoint,s.id,s.encrypted_value,s.key_version FROM connections c JOIN secret_refs s ON s.id=c.secret_ref_id WHERE c.id=?1 AND c.kind='rabbitmq' AND c.revoked_at IS NULL AND s.revoked_at IS NULL", [id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional().map_err(internal)?;
-        let Some((endpoint_json, secret_id, encrypted, key_version)) = row else {
-            return Err(StoreError::NotFound);
-        };
-        if key_version != KEY_VERSION {
-            return Err(StoreError::Unavailable);
-        }
-        let endpoint: RabbitEndpoint = serde_json::from_str(&endpoint_json).map_err(internal)?;
-        if !endpoint.valid() {
-            return Err(StoreError::Unavailable);
-        }
-        let cleartext = self
-            .vault
-            .decrypt(&secret_id, &encrypted)
-            .map_err(|_| StoreError::Unavailable)?;
-        let password =
-            String::from_utf8(cleartext.to_vec()).map_err(|_| StoreError::Unavailable)?;
-        Ok((endpoint, Zeroizing::new(password)))
-    }
-
-    pub fn kafka_material(&self, id: &str) -> Result<KafkaEndpoint, StoreError> {
-        let connection = self.db.connect().map_err(internal)?;
-        let endpoint_json: Option<String> = connection.query_row("SELECT c.endpoint FROM connections c JOIN secret_refs s ON s.id=c.secret_ref_id WHERE c.id=?1 AND c.kind='kafka' AND c.revoked_at IS NULL AND s.revoked_at IS NULL", [id], |row| row.get(0)).optional().map_err(internal)?;
-        let endpoint: KafkaEndpoint =
-            serde_json::from_str(&endpoint_json.ok_or(StoreError::NotFound)?).map_err(internal)?;
-        if !endpoint.valid() {
-            return Err(StoreError::Unavailable);
-        }
-        Ok(endpoint)
-    }
-
-    pub fn graphql_material(
-        &self,
-        id: &str,
-    ) -> Result<(GraphQlEndpoint, Zeroizing<String>), StoreError> {
-        let connection = self.db.connect().map_err(internal)?;
-        let row: Option<(String, String, Vec<u8>, i64)> = connection.query_row("SELECT c.endpoint,s.id,s.encrypted_value,s.key_version FROM connections c JOIN secret_refs s ON s.id=c.secret_ref_id WHERE c.id=?1 AND c.kind='graphql' AND c.revoked_at IS NULL AND s.revoked_at IS NULL", [id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional().map_err(internal)?;
-        let Some((endpoint_json, secret_id, encrypted, key_version)) = row else {
-            return Err(StoreError::NotFound);
-        };
-        if key_version != KEY_VERSION {
-            return Err(StoreError::Unavailable);
-        }
-        let endpoint: GraphQlEndpoint = serde_json::from_str(&endpoint_json).map_err(internal)?;
-        if !endpoint.valid() {
-            return Err(StoreError::Unavailable);
-        }
-        let cleartext = self
-            .vault
-            .decrypt(&secret_id, &encrypted)
-            .map_err(|_| StoreError::Unavailable)?;
-        let bearer = String::from_utf8(cleartext.to_vec()).map_err(|_| StoreError::Unavailable)?;
-        Ok((endpoint, Zeroizing::new(bearer)))
+        Ok((kind, endpoint, Zeroizing::new(secret)))
     }
 
     pub fn history(

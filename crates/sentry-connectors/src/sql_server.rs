@@ -1,6 +1,6 @@
 //! Bounded, parameterized SQL Server reads over one TDS connection.
 use futures_util::StreamExt;
-use mssql::{AuthMethod, Client, Config, Query};
+use mssql::{AuthMethod, Client, Config, EncryptionLevel, Query};
 use sentry_domain::inspector::{ResultPolicy, MAX_BATCH_BYTES, MAX_CELL_BYTES, MAX_RESULT_BYTES};
 use sentry_domain::ReadOutcome;
 use serde::{Deserialize, Serialize};
@@ -20,11 +20,27 @@ pub struct SqlServerEndpoint {
     pub port: u16,
     pub database: String,
     pub username: String,
+    /// `required` (default), `strict`, `on`, `off` (login only) or `not_supported`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption: Option<String>,
+    /// Accept the server certificate without validation. Unset trusts it only on loopback,
+    /// which is how connections made before this option behaved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_server_certificate: Option<bool>,
+    /// ApplicationIntent=ReadOnly, for read replicas in an availability group.
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 impl SqlServerEndpoint {
     pub fn valid(&self) -> bool {
-        matches!(self.host.as_str(), "127.0.0.1" | "::1" | "localhost")
+        crate::valid_host(&self.host)
+            && self.encryption.as_deref().is_none_or(|level| {
+                matches!(
+                    level,
+                    "required" | "strict" | "on" | "off" | "not_supported"
+                )
+            })
             && self.port != 0
             && identifier(&self.database)
             && !self.username.is_empty()
@@ -182,32 +198,70 @@ pub async fn connect(
     endpoint: &SqlServerEndpoint,
     password: &str,
 ) -> Result<SqlClient, ReadOutcome> {
-    if !endpoint.valid() || password.is_empty() || password.len() > 4096 {
-        return Err(ReadOutcome::Failed);
+    connect_detailed(endpoint, password)
+        .await
+        .map_err(|_| ReadOutcome::Failed)
+}
+
+/// Connects and runs `SELECT 1`, returning the server's or the network's own error text.
+pub async fn test_connection(endpoint: &SqlServerEndpoint, password: &str) -> Result<(), String> {
+    let mut client = connect_detailed(endpoint, password).await?;
+    let row = client
+        .simple_query("SELECT 1")
+        .await
+        .map_err(|error| error.to_string())?
+        .into_row()
+        .await
+        .map_err(|error| error.to_string())?;
+    row.map(|_| ())
+        .ok_or_else(|| "O servidor não devolveu linhas para SELECT 1.".into())
+}
+
+async fn connect_detailed(
+    endpoint: &SqlServerEndpoint,
+    password: &str,
+) -> Result<SqlClient, String> {
+    if !endpoint.valid() {
+        return Err("Campos da conexão inválidos.".into());
+    }
+    if password.is_empty() || password.len() > 4096 {
+        return Err("Informe a senha.".into());
     }
     let mut config = Config::new();
     config.host(&endpoint.host);
     config.port(endpoint.port);
     config.database(&endpoint.database);
     config.authentication(AuthMethod::sql_server(&endpoint.username, password));
-    // The local test image has a self-signed certificate. Production trust configuration
-    // will be a distinct capability; this endpoint is limited to loopback here.
-    config.trust_cert();
+    config.encryption(match endpoint.encryption.as_deref() {
+        Some("strict") => EncryptionLevel::Strict,
+        Some("on") => EncryptionLevel::On,
+        Some("off") => EncryptionLevel::Off,
+        Some("not_supported") => EncryptionLevel::NotSupported,
+        _ => EncryptionLevel::Required,
+    });
+    config.readonly(endpoint.read_only);
+    if endpoint.trust_server_certificate.unwrap_or(matches!(
+        endpoint.host.as_str(),
+        "127.0.0.1" | "::1" | "localhost"
+    )) {
+        config.trust_cert();
+    }
+    let address = format!("{}:{}", endpoint.host, endpoint.port);
     let tcp = timeout(
         Duration::from_secs(5),
         TcpStream::connect((endpoint.host.as_str(), endpoint.port)),
     )
     .await
-    .map_err(|_| ReadOutcome::Failed)?
-    .map_err(|_| ReadOutcome::Failed)?;
-    tcp.set_nodelay(true).map_err(|_| ReadOutcome::Failed)?;
+    .map_err(|_| format!("Tempo esgotado ao abrir {address}."))?
+    .map_err(|error| format!("Não foi possível abrir {address}: {error}"))?;
+    tcp.set_nodelay(true).map_err(|error| error.to_string())?;
     timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(10),
         Client::connect(config, tcp.compat_write()),
     )
     .await
-    .map_err(|_| ReadOutcome::Failed)?
-    .map_err(|_| ReadOutcome::Failed)
+    .map_err(|_| "Tempo esgotado no login (TLS ou autenticação).".to_string())?
+    .map_err(|error| error.to_string())
 }
 
 pub async fn execute(
@@ -366,6 +420,9 @@ mod tests {
             port,
             database: "sentry_test".into(),
             username: "sentry_reader".into(),
+            encryption: None,
+            trust_server_certificate: None,
+            read_only: false,
         };
         let template = SqlServerTemplate {
             table: "orders".into(),

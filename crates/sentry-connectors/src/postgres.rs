@@ -148,7 +148,7 @@ pub async fn execute(
     mut cancel: watch::Receiver<bool>,
     batches: mpsc::Sender<Vec<Value>>,
 ) -> Result<usize, ReadOutcome> {
-    if !matches!(job.host.as_str(), "localhost" | "127.0.0.1" | "::1") {
+    if !crate::valid_host(&job.host) {
         return Err(ReadOutcome::Failed);
     }
     let t: Template = serde_json::from_value(job.template).map_err(|_| ReadOutcome::Failed)?;

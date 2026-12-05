@@ -4,7 +4,7 @@ Version tested: Sentry workspace `0.1.0`, official Rust driver `mongodb` 3.10.2 
 
 | Capability | Available subset |
 | --- | --- |
-| Destination | Explicit loopback IP and port, one database, one credential |
+| Destination | Explicit IP and port, one database, one credential |
 | Authentication | MongoDB username and encrypted password; authentication source is the declared database |
 | Operations | Bounded `find` with typed equality filters and exact inclusion projection, or a generated count-by pipeline |
 | Aggregation stages | Fixed `$match`, `$limit` of scanned inputs, `$group` by one scalar field, `$project` of group and count, `$limit` of output groups |

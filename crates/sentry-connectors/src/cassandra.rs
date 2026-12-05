@@ -26,7 +26,7 @@ pub struct CassandraEndpoint {
 
 impl CassandraEndpoint {
     pub fn valid(&self) -> bool {
-        matches!(self.host.as_str(), "127.0.0.1" | "::1" | "localhost")
+        crate::valid_host(&self.host)
             && self.port != 0
             && identifier(&self.keyspace)
             && self.username.as_ref().is_none_or(|name| identifier(name))

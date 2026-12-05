@@ -4,7 +4,7 @@ Version tested: Sentry workspace `0.1.0` on 2026-12-03, Oracle Rust thin driver 
 
 | Capability | Supported subset |
 | --- | --- |
-| Destination | Explicit loopback host, port, service and schema |
+| Destination | Explicit host, port, service and schema |
 | Authentication | Password encrypted in the Sentry vault; use a login granted only `CREATE SESSION` and `SELECT` on approved tables |
 | Operation | One schema-qualified table, up to 20 integer, text or numeric boolean columns, up to 16 typed equality filters with positional binds, fixed `OFFSET` and `FETCH NEXT` |
 | Result | One Oracle read-only transaction per request; rows pass the shared inspector before encrypted result pages |

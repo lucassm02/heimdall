@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-pub const CONTRACT_VERSION: u16 = 2;
+pub const CONTRACT_VERSION: u16 = 3;
 
 pub mod inspector;
 pub mod transform;
@@ -97,77 +97,11 @@ pub enum WorkerCommand {
         contract_version: u16,
         request: OperationRequest,
     },
-    TestConnection {
+    /// Checks that a destination answers, whether or not the connection is saved yet.
+    TestTarget {
         contract_version: u16,
         correlation_id: Uuid,
-        host: String,
-        port: u16,
-        database: String,
-        username: String,
-        password: String,
-    },
-    TestSqlServer {
-        contract_version: u16,
-        correlation_id: Uuid,
-        endpoint: Value,
-        password: String,
-    },
-    TestMySql {
-        contract_version: u16,
-        correlation_id: Uuid,
-        endpoint: Value,
-        password: String,
-    },
-    TestOracle {
-        contract_version: u16,
-        correlation_id: Uuid,
-        endpoint: Value,
-        password: String,
-    },
-    TestCassandra {
-        contract_version: u16,
-        correlation_id: Uuid,
-        endpoint: Value,
-        password: String,
-    },
-    TestDynamoDb {
-        contract_version: u16,
-        correlation_id: Uuid,
-        endpoint: Value,
-        password: String,
-    },
-    TestS3 {
-        contract_version: u16,
-        correlation_id: Uuid,
-        endpoint: Value,
-        password: String,
-    },
-    TestSftp {
-        contract_version: u16,
-        correlation_id: Uuid,
-        endpoint: Value,
-        password: String,
-    },
-    TestSqs {
-        contract_version: u16,
-        correlation_id: Uuid,
-        endpoint: Value,
-        password: String,
-    },
-    TestRabbitMq {
-        contract_version: u16,
-        correlation_id: Uuid,
-        endpoint: Value,
-        password: String,
-    },
-    TestKafka {
-        contract_version: u16,
-        correlation_id: Uuid,
-        endpoint: Value,
-    },
-    TestGraphQl {
-        contract_version: u16,
-        correlation_id: Uuid,
+        kind: String,
         endpoint: Value,
         password: String,
     },
@@ -435,6 +369,9 @@ pub enum WorkerEvent {
         contract_version: u16,
         correlation_id: Uuid,
         ok: bool,
+        /// What the destination or the network said, when `ok` is false.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     ReadStarted {
         contract_version: u16,

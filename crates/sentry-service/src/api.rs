@@ -47,9 +47,11 @@ use sentry_connectors::sqlite::SqliteEndpoint;
 use sentry_connectors::sqs::SqsEndpoint;
 use sentry_domain::{ErrorCode, ErrorResponse, IdentityKind, Role, CONTRACT_VERSION};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::convert::Infallible;
 use std::sync::Arc;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -75,6 +77,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/v1/connections/{id}/rotate", post(rotate_connection))
         .route("/v1/connections/{id}/revoke", post(revoke_connection))
+        .route("/v1/connections/test", post(test_draft))
         .route("/v1/connections/{id}/test", post(test_connection))
         .route("/v1/connections/{id}/history", get(connection_history))
         .route("/v1/results/{id}", get(get_result_metadata))
@@ -819,6 +822,8 @@ async fn revoke_connection(
 #[derive(Serialize)]
 struct TestResponse {
     ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 async fn test_connection(
@@ -827,210 +832,60 @@ async fn test_connection(
     Path(id): Path<String>,
 ) -> Result<Json<TestResponse>, ApiError> {
     let actor = administrator(&state, &headers).await?;
-    let kind = run(state.store.clone(), {
-        let id = id.clone();
-        move |store| store.connection(&actor, &id).map(|record| record.kind)
+    let (kind, endpoint, secret) = run(state.store.clone(), move |store| {
+        store.connection(&actor, &id)?;
+        store.probe_material(&id)
     })
     .await?;
-    if kind == "sql_server" {
-        let (endpoint, password) = run(state.store.clone(), move |store| {
-            store.sql_server_material(&id)
-        })
-        .await?;
-        let ok = state
-            .worker
-            .lock()
-            .await
-            .test_sql_server(endpoint, password)
-            .await
-            .map_err(|_| ApiError {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                code: ErrorCode::Unavailable,
-            })?;
-        return Ok(Json(TestResponse { ok }));
-    }
-    if matches!(kind, "mysql" | "mariadb") {
-        let (endpoint, password) =
-            run(state.store.clone(), move |store| store.mysql_material(&id)).await?;
-        let ok = state
-            .worker
-            .lock()
-            .await
-            .test_mysql(endpoint, password)
-            .await
-            .map_err(|_| ApiError {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                code: ErrorCode::Unavailable,
-            })?;
-        return Ok(Json(TestResponse { ok }));
-    }
-    if kind == "oracle" {
-        let (endpoint, password) =
-            run(state.store.clone(), move |store| store.oracle_material(&id)).await?;
-        let ok = state
-            .worker
-            .lock()
-            .await
-            .test_oracle(endpoint, password)
-            .await
-            .map_err(|_| ApiError {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                code: ErrorCode::Unavailable,
-            })?;
-        return Ok(Json(TestResponse { ok }));
-    }
-    if kind == "cassandra" {
-        let (endpoint, password) = run(state.store.clone(), move |store| {
-            store.cassandra_material(&id)
-        })
-        .await?;
-        let ok = state
-            .worker
-            .lock()
-            .await
-            .test_cassandra(endpoint, password)
-            .await
-            .map_err(|_| ApiError {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                code: ErrorCode::Unavailable,
-            })?;
-        return Ok(Json(TestResponse { ok }));
-    }
-    if kind == "dynamodb" {
-        let (endpoint, password) = run(state.store.clone(), move |store| {
-            store.dynamodb_material(&id)
-        })
-        .await?;
-        let ok = state
-            .worker
-            .lock()
-            .await
-            .test_dynamodb(endpoint, password)
-            .await
-            .map_err(|_| ApiError {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                code: ErrorCode::Unavailable,
-            })?;
-        return Ok(Json(TestResponse { ok }));
-    }
-    if matches!(kind, "s3" | "minio") {
-        let (endpoint, secret) =
-            run(state.store.clone(), move |store| store.s3_material(&id)).await?;
-        let ok = state
-            .worker
-            .lock()
-            .await
-            .test_s3(endpoint, secret)
-            .await
-            .map_err(|_| ApiError {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                code: ErrorCode::Unavailable,
-            })?;
-        return Ok(Json(TestResponse { ok }));
-    }
-    if kind == "sftp" {
-        let (endpoint, private_key) =
-            run(state.store.clone(), move |store| store.sftp_material(&id)).await?;
-        let ok = state
-            .worker
-            .lock()
-            .await
-            .test_sftp(endpoint, private_key)
-            .await
-            .map_err(|_| ApiError {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                code: ErrorCode::Unavailable,
-            })?;
-        return Ok(Json(TestResponse { ok }));
-    }
-    if kind == "sqs" {
-        let (endpoint, secret) =
-            run(state.store.clone(), move |store| store.sqs_material(&id)).await?;
-        let ok = state
-            .worker
-            .lock()
-            .await
-            .test_sqs(endpoint, secret)
-            .await
-            .map_err(|_| ApiError {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                code: ErrorCode::Unavailable,
-            })?;
-        return Ok(Json(TestResponse { ok }));
-    }
-    if kind == "rabbitmq" {
-        let (endpoint, password) = run(state.store.clone(), move |store| {
-            store.rabbitmq_material(&id)
-        })
-        .await?;
-        let ok = state
-            .worker
-            .lock()
-            .await
-            .test_rabbitmq(endpoint, password)
-            .await
-            .map_err(|_| ApiError {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                code: ErrorCode::Unavailable,
-            })?;
-        return Ok(Json(TestResponse { ok }));
-    }
-    if kind == "kafka" {
-        let endpoint = run(state.store.clone(), move |store| store.kafka_material(&id)).await?;
-        let ok = state
-            .worker
-            .lock()
-            .await
-            .test_kafka(endpoint)
-            .await
-            .map_err(|_| ApiError {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                code: ErrorCode::Unavailable,
-            })?;
-        return Ok(Json(TestResponse { ok }));
-    }
-    if kind == "graphql" {
-        let (endpoint, bearer) = run(state.store.clone(), move |store| {
-            store.graphql_material(&id)
-        })
-        .await?;
-        let ok = state
-            .worker
-            .lock()
-            .await
-            .test_graphql(endpoint, bearer)
-            .await
-            .map_err(|_| ApiError {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                code: ErrorCode::Unavailable,
-            })?;
-        return Ok(Json(TestResponse { ok }));
-    }
-    if kind != "postgres" {
-        return Err(ApiError {
-            status: StatusCode::NOT_IMPLEMENTED,
-            code: ErrorCode::Unavailable,
-        });
-    }
-    let (endpoint, password) =
-        run(state.store.clone(), move |store| store.test_material(&id)).await?;
-    if !endpoint.is_loopback() {
-        return Err(ApiError {
-            status: StatusCode::NOT_IMPLEMENTED,
-            code: ErrorCode::Unavailable,
-        });
-    }
-    let ok = state
+    probe(&state, &kind, endpoint, secret).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DraftTest {
+    kind: String,
+    endpoint: Value,
+    #[serde(default)]
+    password: String,
+}
+
+/// Tests a connection before it is saved; the secret only passes through to the worker.
+async fn test_draft(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<DraftTest>, JsonRejection>,
+) -> Result<Json<TestResponse>, ApiError> {
+    administrator(&state, &headers).await?;
+    let body = parse_body(body)?;
+    probe(
+        &state,
+        &body.kind,
+        body.endpoint,
+        Zeroizing::new(body.password),
+    )
+    .await
+}
+
+async fn probe(
+    state: &AppState,
+    kind: &str,
+    endpoint: Value,
+    secret: Zeroizing<String>,
+) -> Result<Json<TestResponse>, ApiError> {
+    let result = state
         .worker
         .lock()
         .await
-        .test_connection(endpoint, password)
+        .test_target(kind, endpoint, secret)
         .await
         .map_err(|_| ApiError {
             status: StatusCode::SERVICE_UNAVAILABLE,
             code: ErrorCode::Unavailable,
         })?;
-    Ok(Json(TestResponse { ok }))
+    Ok(Json(TestResponse {
+        ok: result.is_ok(),
+        error: result.err(),
+    }))
 }
 
 async fn connection_history(

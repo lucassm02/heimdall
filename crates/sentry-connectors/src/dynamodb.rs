@@ -25,7 +25,7 @@ pub struct DynamoEndpoint {
 
 impl DynamoEndpoint {
     pub fn valid(&self) -> bool {
-        matches!(self.host.as_str(), "127.0.0.1" | "::1" | "localhost")
+        crate::valid_host(&self.host)
             && self.port != 0
             && !self.region.is_empty()
             && self.region.len() <= 32
@@ -45,11 +45,7 @@ impl DynamoEndpoint {
         if !self.valid() || secret.is_empty() || secret.len() > 4096 {
             return None;
         }
-        let host = if self.host == "::1" {
-            "[::1]"
-        } else {
-            &self.host
-        };
+        let host = crate::bracket(&self.host);
         let config = aws_sdk_dynamodb::Config::builder()
             .behavior_version(BehaviorVersion::latest())
             .region(Region::new(self.region.clone()))

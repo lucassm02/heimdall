@@ -30,7 +30,7 @@ pub struct SftpEndpoint {
 
 impl SftpEndpoint {
     pub fn valid(&self) -> bool {
-        matches!(self.host.as_str(), "127.0.0.1" | "::1")
+        crate::valid_host(&self.host)
             && self.port != 0
             && !self.username.is_empty()
             && self.username.len() <= 64

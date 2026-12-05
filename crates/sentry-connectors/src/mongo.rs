@@ -28,7 +28,7 @@ pub struct MongoEndpoint {
 
 impl MongoEndpoint {
     pub fn valid(&self) -> bool {
-        matches!(self.host.as_str(), "127.0.0.1" | "::1")
+        crate::valid_host(&self.host)
             && self.port != 0
             && identifier(&self.database)
             && !self.username.is_empty()
@@ -277,11 +277,11 @@ pub async fn execute(
     let max_time = Duration::from_millis(job.template.timeout_ms)
         .min(Duration::from_secs((job.deadline_epoch - now) as u64));
     let cutoff = Instant::now() + max_time;
-    let address = if job.endpoint.host == "::1" {
-        format!("[::1]:{}", job.endpoint.port)
-    } else {
-        format!("127.0.0.1:{}", job.endpoint.port)
-    };
+    let address = format!(
+        "{}:{}",
+        crate::bracket(&job.endpoint.host),
+        job.endpoint.port
+    );
     let mut options = ClientOptions::parse(format!("mongodb://{address}/?directConnection=true"))
         .await
         .map_err(|_| ReadOutcome::Failed)?;

@@ -31,7 +31,7 @@ pub struct KeyValueEndpoint {
 
 impl KeyValueEndpoint {
     pub fn valid(&self) -> bool {
-        matches!(self.host.as_str(), "127.0.0.1" | "::1") && self.port != 0
+        crate::valid_host(&self.host) && self.port != 0
     }
 }
 
@@ -260,11 +260,11 @@ async fn memcached_read(
 }
 
 async fn read(job: &KeyValueJob, keys: &[String]) -> Result<Vec<Value>, ReadOutcome> {
-    let address = if job.endpoint.host == "::1" {
-        format!("[::1]:{}", job.endpoint.port)
-    } else {
-        format!("127.0.0.1:{}", job.endpoint.port)
-    };
+    let address = format!(
+        "{}:{}",
+        crate::bracket(&job.endpoint.host),
+        job.endpoint.port
+    );
     let stream = TcpStream::connect(address)
         .await
         .map_err(|_| ReadOutcome::Failed)?;

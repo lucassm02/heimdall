@@ -30,7 +30,7 @@ pub struct RabbitEndpoint {
 
 impl RabbitEndpoint {
     pub fn valid(&self) -> bool {
-        matches!(self.host.as_str(), "127.0.0.1" | "::1" | "localhost")
+        crate::valid_host(&self.host)
             && self.port != 0
             && !self.username.is_empty()
             && self.username.len() <= 64
@@ -44,11 +44,7 @@ impl RabbitEndpoint {
         if !self.valid() || password.is_empty() || password.len() > 4096 {
             return None;
         }
-        let host = if self.host == "::1" {
-            "[::1]"
-        } else {
-            &self.host
-        };
+        let host = crate::bracket(&self.host);
         let mut url = reqwest::Url::parse(&format!("amqp://{host}:{}/%2f", self.port)).ok()?;
         url.set_username(&self.username).ok()?;
         url.set_password(Some(password)).ok()?;

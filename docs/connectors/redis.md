@@ -4,7 +4,7 @@ Version tested: Sentry workspace `0.1.0`, Redis `7.4-alpine` on 2026-12-03. The 
 
 | Capability | Redis subset |
 | --- | --- |
-| Destination | One explicit loopback IP and port |
+| Destination | One explicit IP and port |
 | Authentication | Password encrypted by Sentry; `AUTH` before lookup |
 | Commands | `GET` on one key, or `MGET` on at most 16 keys; no SCAN, scripts, writes or arbitrary commands |
 | Key scope | Approved literal prefix and validated suffix; complete key at most 250 bytes |

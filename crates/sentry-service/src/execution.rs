@@ -352,7 +352,7 @@ impl Store {
             },
         };
         let allowed_target = match &target {
-            JobTarget::Postgres { endpoint, .. } => endpoint.is_loopback(),
+            JobTarget::Postgres { endpoint, .. } => endpoint.valid(),
             JobTarget::Http { endpoint, .. } => endpoint.valid(),
             JobTarget::SqlServer { endpoint, .. } => endpoint.valid(),
             JobTarget::MySql { endpoint, .. } => endpoint.valid(),

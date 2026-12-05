@@ -24,13 +24,16 @@ export function Snippet({ title, text, note }: { title: string; text: string; no
 
 export function Modal({ title, onClose, children, wide }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
   const box = useRef<HTMLDivElement>(null)
+  const close = useRef(onClose)
+  useEffect(() => { close.current = onClose })
+  // Runs once on open: callers pass a new onClose every render, and re-running would pull focus back to the first field.
   useEffect(() => {
     // Only the top-most dialog reacts, so Escape never closes the onboarding behind a modal.
-    const key = (event: KeyboardEvent) => { if (event.key === 'Escape' && box.current === [...document.querySelectorAll('[role=dialog]')].pop()) onClose() }
+    const key = (event: KeyboardEvent) => { if (event.key === 'Escape' && box.current === [...document.querySelectorAll('[role=dialog]')].pop()) close.current() }
     window.addEventListener('keydown', key)
     box.current?.querySelector<HTMLElement>('input, select, textarea, button:not(.close)')?.focus()
     return () => window.removeEventListener('keydown', key)
-  }, [onClose])
+  }, [])
   return <div className="scrim" onMouseDown={onClose}>
     <div ref={box} className={`modal ${wide ? 'modal-wide' : ''}`} role="dialog" aria-modal="true" aria-label={title} onMouseDown={event => event.stopPropagation()}>
       <header className="modal-head"><h2>{title}</h2><button className="close" onClick={onClose} aria-label="Fechar">×</button></header>

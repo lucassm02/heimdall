@@ -4,7 +4,7 @@ Version tested: Sentry workspace `0.1.0` on 2026-12-03 with the local Python SOA
 
 | Capability | Supported subset |
 | --- | --- |
-| Destination | Explicit loopback IP, port and literal path over HTTP |
+| Destination | Explicit IP, port and literal path over HTTP |
 | Authentication | Optional Basic username/password stored encrypted |
 | Request | Declared `effect: read`; SOAP 1.1 envelope and `SOAPAction`; `urn:` namespace/action; typed scalar parameters; literal row limit |
 | Response | One SOAP Body with `<OperationResponse>` and repeated `<item>` elements in the declared namespace; exact scalar fields |

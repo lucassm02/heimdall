@@ -4,7 +4,7 @@ Version under test: Sentry workspace `0.1.0`, `aws-sdk-sqs` `1.100.0`, and Elast
 
 | Capability | Supported subset |
 | --- | --- |
-| Destination | One named queue on an explicit loopback SQS-compatible endpoint and region |
+| Destination | One named queue on an explicit SQS-compatible endpoint and region |
 | Authentication | Access key ID in connection metadata; secret access key encrypted in the vault; AWS SigV4 SDK transport |
 | Operations | Separate approved `publish`, `consume`, and `acknowledge` revisions; one message per operation |
 | Publish | UTF-8 body from a typed parameter, at most 64 KiB at connector level and within the gateway's 16 KiB serialized-parameter budget; optional FIFO group and idempotency-key deduplication |

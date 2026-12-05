@@ -4,7 +4,7 @@ Version tested: Sentry workspace `0.1.0`, Redis `7.4-alpine` and Memcached `1.6-
 
 | Capability | Redis | Memcached |
 | --- | --- | --- |
-| Destination | Explicit loopback IP and port | Explicit loopback IP and port |
+| Destination | Explicit IP and port | Explicit IP and port |
 | Authentication | Password stored encrypted; `AUTH` before each lookup | No protocol authentication; loopback access only |
 | Commands | `GET` for one key, or `MGET` for up to 16 keys | Text `get` for up to 16 keys |
 | Key scope | Fixed approved prefix plus validated suffixes; no wildcard, SCAN or arbitrary command | Same |

@@ -23,7 +23,7 @@ pub struct MySqlEndpoint {
 
 impl MySqlEndpoint {
     pub fn valid(&self) -> bool {
-        matches!(self.host.as_str(), "127.0.0.1" | "::1" | "localhost")
+        crate::valid_host(&self.host)
             && self.port != 0
             && identifier(&self.database)
             && !self.username.is_empty()
@@ -169,8 +169,17 @@ pub struct MySqlJob {
 }
 
 pub async fn connect(endpoint: &MySqlEndpoint, password: &str) -> Result<Conn, ReadOutcome> {
-    if !endpoint.valid() || password.is_empty() || password.len() > 4096 {
-        return Err(ReadOutcome::Failed);
+    connect_detailed(endpoint, password)
+        .await
+        .map_err(|_| ReadOutcome::Failed)
+}
+
+async fn connect_detailed(endpoint: &MySqlEndpoint, password: &str) -> Result<Conn, String> {
+    if !endpoint.valid() {
+        return Err("Campos da conexão inválidos.".into());
+    }
+    if password.is_empty() || password.len() > 4096 {
+        return Err("Informe a senha.".into());
     }
     let opts = OptsBuilder::default()
         .ip_or_hostname(endpoint.host.clone())
@@ -180,18 +189,23 @@ pub async fn connect(endpoint: &MySqlEndpoint, password: &str) -> Result<Conn, R
         .db_name(Some(endpoint.database.clone()));
     timeout(Duration::from_secs(5), Conn::new(opts))
         .await
-        .map_err(|_| ReadOutcome::Failed)?
-        .map_err(|_| ReadOutcome::Failed)
+        .map_err(|_| {
+            format!(
+                "Tempo esgotado ao conectar em {}:{}.",
+                endpoint.host, endpoint.port
+            )
+        })?
+        .map_err(|error| error.to_string())
 }
 
-pub async fn test_connection(endpoint: &MySqlEndpoint, password: &str) -> bool {
-    let Ok(mut connection) = connect(endpoint, password).await else {
-        return false;
-    };
-    connection
-        .query_first::<u8, _>("SELECT 1")
-        .await
-        .is_ok_and(|row| row == Some(1))
+/// Connects and runs `SELECT 1`, returning the server's or the network's own error text.
+pub async fn test_connection(endpoint: &MySqlEndpoint, password: &str) -> Result<(), String> {
+    let mut connection = connect_detailed(endpoint, password).await?;
+    match connection.query_first::<u8, _>("SELECT 1").await {
+        Ok(Some(1)) => Ok(()),
+        Ok(_) => Err("O servidor não devolveu 1 para SELECT 1.".into()),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 async fn wait_for_cancel(mut cancel: watch::Receiver<bool>) {

@@ -4,7 +4,7 @@ Version under test: Sentry workspace `0.1.0`, `ssh2` crate `0.9.7` with vendored
 
 | Capability | Supported subset |
 | --- | --- |
-| Destination | Explicit loopback IP and port; pinned SHA-256 server host key |
+| Destination | Explicit IP and port; pinned SHA-256 server host key |
 | Authentication | RSA PEM private key encrypted in the vault; one declared SSH username |
 | Operation | Approved read of one literal relative file path under a declared remote root |
 | Result | One UTF-8 row with `content`, `path` and `size_bytes`, inspected before delivery |

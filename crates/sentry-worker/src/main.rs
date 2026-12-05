@@ -70,126 +70,19 @@ async fn main() -> io::Result<()> {
                     ErrorCode::InvalidRequest
                 },
             }),
-            Ok(WorkerCommand::TestConnection {
-                contract_version,
-                correlation_id,
-                host,
-                port,
-                database,
-                username,
-                password,
-            }) => {
-                let password = Zeroizing::new(password);
-                let ok = contract_version == CONTRACT_VERSION
-                    && test_postgres(&host, port, &database, &username, &password).await;
+            Ok(WorkerCommand::TestTarget { contract_version, correlation_id, kind, endpoint, password }) => {
+                let secret = Zeroizing::new(password);
+                let result = if contract_version == CONTRACT_VERSION {
+                    test_target(&kind, endpoint, &secret).await
+                } else {
+                    Err("O worker é de outra versão do gateway.".into())
+                };
                 Some(WorkerEvent::ConnectionTested {
                     contract_version: CONTRACT_VERSION,
                     correlation_id,
-                    ok,
+                    ok: result.is_ok(),
+                    error: result.err().map(|error| redact(error, &secret)),
                 })
-            }
-            Ok(WorkerCommand::TestSqlServer { contract_version, correlation_id, endpoint, password }) => {
-                let password = Zeroizing::new(password);
-                let ok = if contract_version == CONTRACT_VERSION {
-                    if let Ok(endpoint) = serde_json::from_value::<SqlServerEndpoint>(endpoint) {
-                        if let Ok(mut client) = sql_server::connect(&endpoint, &password).await {
-                            match client.simple_query("SELECT 1").await {
-                                Ok(stream) => stream.into_row().await.is_ok_and(|row| row.is_some()),
-                                Err(_) => false,
-                            }
-                        } else { false }
-                    } else { false }
-                } else { false };
-                Some(WorkerEvent::ConnectionTested { contract_version: CONTRACT_VERSION, correlation_id, ok })
-            }
-            Ok(WorkerCommand::TestMySql { contract_version, correlation_id, endpoint, password }) => {
-                let password = Zeroizing::new(password);
-                let ok = if contract_version == CONTRACT_VERSION {
-                    if let Ok(endpoint) = serde_json::from_value::<MySqlEndpoint>(endpoint) {
-                        mysql::test_connection(&endpoint, &password).await
-                    } else { false }
-                } else { false };
-                Some(WorkerEvent::ConnectionTested { contract_version: CONTRACT_VERSION, correlation_id, ok })
-            }
-            Ok(WorkerCommand::TestOracle { contract_version, correlation_id, endpoint, password }) => {
-                let password = Zeroizing::new(password);
-                let ok = if contract_version == CONTRACT_VERSION {
-                    if let Ok(endpoint) = serde_json::from_value::<OracleEndpoint>(endpoint) {
-                        oracle::test_connection(endpoint, password).await
-                    } else { false }
-                } else { false };
-                Some(WorkerEvent::ConnectionTested { contract_version: CONTRACT_VERSION, correlation_id, ok })
-            }
-            Ok(WorkerCommand::TestCassandra { contract_version, correlation_id, endpoint, password }) => {
-                let password = Zeroizing::new(password);
-                let ok = if contract_version == CONTRACT_VERSION {
-                    if let Ok(endpoint) = serde_json::from_value::<CassandraEndpoint>(endpoint) {
-                        cassandra::test_connection(endpoint, password).await
-                    } else { false }
-                } else { false };
-                Some(WorkerEvent::ConnectionTested { contract_version: CONTRACT_VERSION, correlation_id, ok })
-            }
-            Ok(WorkerCommand::TestDynamoDb { contract_version, correlation_id, endpoint, password }) => {
-                let password = Zeroizing::new(password);
-                let ok = if contract_version == CONTRACT_VERSION {
-                    if let Ok(endpoint) = serde_json::from_value::<DynamoEndpoint>(endpoint) {
-                        dynamodb::test_connection(endpoint, password).await
-                    } else { false }
-                } else { false };
-                Some(WorkerEvent::ConnectionTested { contract_version: CONTRACT_VERSION, correlation_id, ok })
-            }
-            Ok(WorkerCommand::TestS3 { contract_version, correlation_id, endpoint, password }) => {
-                let secret = Zeroizing::new(password);
-                let ok = if contract_version == CONTRACT_VERSION {
-                    if let Ok(endpoint) = serde_json::from_value::<S3Endpoint>(endpoint) {
-                        s3::test_connection(endpoint, secret).await
-                    } else { false }
-                } else { false };
-                Some(WorkerEvent::ConnectionTested { contract_version: CONTRACT_VERSION, correlation_id, ok })
-            }
-            Ok(WorkerCommand::TestSftp { contract_version, correlation_id, endpoint, password }) => {
-                let private_key = Zeroizing::new(password);
-                let ok = if contract_version == CONTRACT_VERSION {
-                    if let Ok(endpoint) = serde_json::from_value::<SftpEndpoint>(endpoint) {
-                        sftp::test_connection(endpoint, private_key).await
-                    } else { false }
-                } else { false };
-                Some(WorkerEvent::ConnectionTested { contract_version: CONTRACT_VERSION, correlation_id, ok })
-            }
-            Ok(WorkerCommand::TestSqs { contract_version, correlation_id, endpoint, password }) => {
-                let secret = Zeroizing::new(password);
-                let ok = if contract_version == CONTRACT_VERSION {
-                    if let Ok(endpoint) = serde_json::from_value::<SqsEndpoint>(endpoint) {
-                        sqs::test_connection(endpoint, secret).await
-                    } else { false }
-                } else { false };
-                Some(WorkerEvent::ConnectionTested { contract_version: CONTRACT_VERSION, correlation_id, ok })
-            }
-            Ok(WorkerCommand::TestRabbitMq { contract_version, correlation_id, endpoint, password }) => {
-                let password = Zeroizing::new(password);
-                let ok = if contract_version == CONTRACT_VERSION {
-                    if let Ok(endpoint) = serde_json::from_value::<RabbitEndpoint>(endpoint) {
-                        rabbitmq::test_connection(endpoint, password).await
-                    } else { false }
-                } else { false };
-                Some(WorkerEvent::ConnectionTested { contract_version: CONTRACT_VERSION, correlation_id, ok })
-            }
-            Ok(WorkerCommand::TestKafka { contract_version, correlation_id, endpoint }) => {
-                let ok = if contract_version == CONTRACT_VERSION {
-                    if let Ok(endpoint) = serde_json::from_value::<KafkaEndpoint>(endpoint) {
-                        kafka::test_connection(endpoint).await
-                    } else { false }
-                } else { false };
-                Some(WorkerEvent::ConnectionTested { contract_version: CONTRACT_VERSION, correlation_id, ok })
-            }
-            Ok(WorkerCommand::TestGraphQl { contract_version, correlation_id, endpoint, password }) => {
-                let bearer = Zeroizing::new(password);
-                let ok = if contract_version == CONTRACT_VERSION {
-                    if let Ok(endpoint) = serde_json::from_value::<GraphQlEndpoint>(endpoint) {
-                        graphql::test_connection(endpoint, bearer).await
-                    } else { false }
-                } else { false };
-                Some(WorkerEvent::ConnectionTested { contract_version: CONTRACT_VERSION, correlation_id, ok })
             }
             Ok(WorkerCommand::ExecuteRead { contract_version, correlation_id, attempt_id, host, port, database, username, password, template, parameters, deadline_epoch, result_policy }) => {
                 if contract_version != CONTRACT_VERSION || active.is_some() {
@@ -840,37 +733,147 @@ async fn write_event(stdout: &mut io::Stdout, event: &WorkerEvent) -> io::Result
     stdout.flush().await
 }
 
-async fn test_postgres(
-    host: &str,
+#[derive(serde::Deserialize)]
+struct PgTarget {
+    host: String,
     port: u16,
-    database: &str,
-    username: &str,
-    password: &str,
-) -> bool {
-    if !matches!(host, "localhost" | "127.0.0.1" | "::1") {
-        return false;
+    database: String,
+    username: String,
+}
+
+/// Reaches the destination once with the given endpoint and secret. Connectors that report
+/// their own failure return its text; the others only say that the destination did not answer.
+async fn test_target(
+    kind: &str,
+    endpoint: serde_json::Value,
+    secret: &Zeroizing<String>,
+) -> Result<(), String> {
+    fn parse<T: serde::de::DeserializeOwned>(
+        endpoint: serde_json::Value,
+        valid: fn(&T) -> bool,
+    ) -> Result<T, String> {
+        let endpoint: T = serde_json::from_value(endpoint)
+            .map_err(|error| format!("Campos da conexão inválidos: {error}"))?;
+        if valid(&endpoint) {
+            Ok(endpoint)
+        } else {
+            Err("Campos da conexão inválidos.".into())
+        }
     }
+    fn answered(ok: bool) -> Result<(), String> {
+        if ok {
+            Ok(())
+        } else {
+            Err("O destino recusou a conexão ou não respondeu.".into())
+        }
+    }
+    let owned = || Zeroizing::new(secret.to_string());
+    match kind {
+        "postgres" => {
+            test_postgres(
+                parse(endpoint, |e: &PgTarget| {
+                    sentry_connectors::valid_host(&e.host) && e.port != 0
+                })?,
+                secret,
+            )
+            .await
+        }
+        "sql_server" => {
+            sql_server::test_connection(&parse(endpoint, SqlServerEndpoint::valid)?, secret).await
+        }
+        "mysql" | "mariadb" => {
+            mysql::test_connection(&parse(endpoint, MySqlEndpoint::valid)?, secret).await
+        }
+        "oracle" => oracle::test_connection(parse(endpoint, OracleEndpoint::valid)?, owned()).await,
+        "cassandra" => answered(
+            cassandra::test_connection(parse(endpoint, CassandraEndpoint::valid)?, owned()).await,
+        ),
+        "dynamodb" => answered(
+            dynamodb::test_connection(parse(endpoint, DynamoEndpoint::valid)?, owned()).await,
+        ),
+        "s3" | "minio" => {
+            answered(s3::test_connection(parse(endpoint, S3Endpoint::valid)?, owned()).await)
+        }
+        "sftp" => {
+            answered(sftp::test_connection(parse(endpoint, SftpEndpoint::valid)?, owned()).await)
+        }
+        "sqs" => {
+            answered(sqs::test_connection(parse(endpoint, SqsEndpoint::valid)?, owned()).await)
+        }
+        "rabbitmq" => answered(
+            rabbitmq::test_connection(parse(endpoint, RabbitEndpoint::valid)?, owned()).await,
+        ),
+        "kafka" => answered(kafka::test_connection(parse(endpoint, KafkaEndpoint::valid)?).await),
+        "graphql" => answered(
+            graphql::test_connection(parse(endpoint, GraphQlEndpoint::valid)?, owned()).await,
+        ),
+        _ => Err("Este tipo de conexão ainda não tem teste.".into()),
+    }
+}
+
+/// Drivers echo what they were given; never send the secret back, and keep the text short.
+fn redact(error: String, secret: &str) -> String {
+    // ponytail: a 1–3 character secret would garble ordinary words and is worthless anyway.
+    let error = if secret.chars().count() < 4 {
+        error
+    } else {
+        error.replace(secret, "•••")
+    };
+    error.chars().take(600).collect()
+}
+
+async fn test_postgres(target: PgTarget, password: &str) -> Result<(), String> {
     let mut config = tokio_postgres::Config::new();
     config
-        .host(host)
-        .port(port)
-        .dbname(database)
-        .user(username)
+        .host(&target.host)
+        .port(target.port)
+        .dbname(&target.database)
+        .user(&target.username)
         .password(password)
         .connect_timeout(Duration::from_secs(5));
-    let Ok(Ok((client, connection))) = timeout(
+    let (client, connection) = timeout(
         Duration::from_secs(8),
         config.connect(tokio_postgres::NoTls),
     )
     .await
-    else {
-        return false;
-    };
+    .map_err(|_| {
+        format!(
+            "Tempo esgotado ao conectar em {}:{}.",
+            target.host, target.port
+        )
+    })?
+    .map_err(pg_error)?;
     tokio::spawn(async move {
         let _ = connection.await;
     });
-    matches!(
-        timeout(Duration::from_secs(5), client.simple_query("SELECT 1")).await,
-        Ok(Ok(_))
-    )
+    timeout(Duration::from_secs(5), client.simple_query("SELECT 1"))
+        .await
+        .map_err(|_| "Tempo esgotado em SELECT 1.".to_string())?
+        .map(|_| ())
+        .map_err(pg_error)
+}
+
+/// tokio-postgres prints only "db error"; the server's message lives in the source.
+fn pg_error(error: tokio_postgres::Error) -> String {
+    match std::error::Error::source(&error) {
+        Some(source) => format!("{error}: {source}"),
+        None => error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn errors_never_echo_the_secret() {
+        let said = super::redact(
+            "Login failed: password 'Segredo123' rejected".into(),
+            "Segredo123",
+        );
+        assert!(!said.contains("Segredo123"));
+        assert_eq!(
+            super::redact("Campos inválidos".into(), "x"),
+            "Campos inválidos"
+        );
+        assert_eq!(super::redact("a".repeat(900), "zzzz").len(), 600);
+    }
 }

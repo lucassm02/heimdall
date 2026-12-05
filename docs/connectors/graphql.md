@@ -4,7 +4,7 @@ Version tested: Sentry workspace `0.1.0` on 2026-12-03 with the `graphql` npm pa
 
 | Capability | Supported subset |
 | --- | --- |
-| Destination | Explicit loopback IP, port and literal path over HTTP |
+| Destination | Explicit IP, port and literal path over HTTP |
 | Authentication | Optional Bearer token stored encrypted in the vault |
 | Operation | One root field returning a list of objects; typed `Int`, `String` and `Boolean` arguments; exact scalar projection |
 | Bounds | At most 16 arguments, 20 fields and 1,000 rows; literal limit argument; 10-second timeout; 1 MiB response cap and shared inspected result limits |

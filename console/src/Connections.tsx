@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { api, post, type Connection, type IdentityRecord, type Operation, type PolicyView, type VariableView } from './api'
-import { connectorName, connectors, type ConnectorSpec } from './connectors'
+import { connectorName, connectors, type ConnectorSpec, type FieldSpec } from './connectors'
 import { command, destination } from './format'
 import { CommandView, Empty, Modal } from './ui'
 
@@ -38,6 +38,15 @@ export function Connections({ token, admin, connections, setConnections, notify,
   </section>
 }
 
+type TestResult = { ok: boolean; error?: string }
+
+function TestOutcome({ result }: { result: TestResult | null }) {
+  if (!result) return null
+  return result.ok
+    ? <p role="status" className="test-ok">Conectou. O destino respondeu.</p>
+    : <div role="alert" className="test-fail"><strong>Não conectou</strong>{result.error && <pre>{result.error}</pre>}</div>
+}
+
 export function CreateConnection({ token, close, created }: { token: string; close: () => void; created: (record: Connection) => void }) {
   const [spec, setSpec] = useState<ConnectorSpec | null>(null)
   const [values, setValues] = useState<Record<string, string | number | boolean>>({})
@@ -47,21 +56,37 @@ export function CreateConnection({ token, close, created }: { token: string; clo
   const [search, setSearch] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
-  const pick = (item: ConnectorSpec) => { setSpec(item); setValues(Object.fromEntries(item.fields.map(field => [field.key, field.value]))); setError('') }
+  const [testing, setTesting] = useState(false)
+  const [tested, setTested] = useState<TestResult | null>(null)
+  const pick = (item: ConnectorSpec) => { setSpec(item); setValues(Object.fromEntries(item.fields.map(field => [field.key, field.value]))); setError(''); setTested(null) }
+  const endpoint = (item: ConnectorSpec) => Object.fromEntries(item.fields.map(field => {
+    const value = values[field.key]
+    return [field.key, field.type === 'number' ? Number(value) : field.optional && value === '' ? null : value]
+  }))
+  const change = (key: string, value: string | boolean) => { setValues({ ...values, [key]: value }); setTested(null) }
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (!spec) return
     setBusy(true); setError('')
-    const endpoint = Object.fromEntries(spec.fields.map(field => {
-      const value = values[field.key]
-      return [field.key, field.type === 'number' ? Number(value) : field.optional && value === '' ? null : value]
-    }))
-    try { created(await post<Connection>(token, '/v1/connections', { kind: spec.kind, name: name.trim(), endpoint, password: secret, tags: parseTags(tags) })) }
-    catch { setError('O gateway recusou a conexão. Confira se o endereço é local, a porta e os campos obrigatórios.') }
+    try { created(await post<Connection>(token, '/v1/connections', { kind: spec.kind, name: name.trim(), endpoint: endpoint(spec), password: secret, tags: parseTags(tags) })) }
+    catch { setError('O gateway recusou a conexão. Confira o endereço, a porta e os campos obrigatórios.') }
     finally { setBusy(false) }
   }
+  const test = async (form: HTMLFormElement | null) => {
+    if (!spec || !form?.reportValidity()) return
+    setTesting(true); setTested(null)
+    try { setTested(await post<TestResult>(token, '/v1/connections/test', { kind: spec.kind, endpoint: endpoint(spec), password: secret })) }
+    catch { setTested({ ok: false, error: 'O gateway não conseguiu rodar o teste.' }) }
+    finally { setTesting(false) }
+  }
+  const input = (field: FieldSpec) => field.type === 'checkbox'
+    ? <label key={field.key} className="check span-2"><input type="checkbox" checked={Boolean(values[field.key])} onChange={event => change(field.key, event.target.checked)} /><span>{field.label}{field.hint && <small>{field.hint}</small>}</span></label>
+    : field.type === 'select'
+      ? <label key={field.key} className="field"><span>{field.label}</span><select value={String(values[field.key])} onChange={event => change(field.key, event.target.value)}>{field.options?.map((option, index) => <option key={option} value={option}>{field.labels?.[index] ?? option}</option>)}</select>{field.hint && <small>{field.hint}</small>}</label>
+      : <label key={field.key} className={`field ${field.key === 'path' || field.key === 'host_key_sha256' ? 'span-2' : ''}`}><span>{field.label}{field.optional && <em> opcional</em>}</span><input required={!field.optional} type={field.type === 'number' ? 'number' : 'text'} value={String(values[field.key] ?? '')} onChange={event => change(field.key, event.target.value)} />{field.hint && <small>{field.hint}</small>}</label>
   const found = connectors.filter(item => `${item.name} ${item.group} ${item.kind}`.toLowerCase().includes(search.trim().toLowerCase()))
   const groups = [...new Set(found.map(item => item.group))]
+  const advanced = spec?.fields.filter(field => field.advanced) ?? []
   return <Modal title={spec ? `Nova conexão ${spec.name}` : 'Nova conexão'} onClose={close}>
     {!spec ? <div className="modal-body">
       <input className="picker-search" placeholder="Buscar serviço" aria-label="Buscar serviço" value={search} onChange={event => setSearch(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && found[0]) pick(found[0]) }} />
@@ -72,15 +97,13 @@ export function CreateConnection({ token, close, created }: { token: string; clo
         <label className="field"><span>Nome</span><input required maxLength={100} value={name} placeholder="ERP produção" onChange={event => setName(event.target.value)} /><small>É assim que o agente vê a conexão.</small></label>
         <label className="field"><span>Tags<em> opcional</em></span><input value={tags} placeholder="dev, staging, produção" onChange={event => setTags(event.target.value)} /><small>Separe por vírgula.</small></label>
       </div>
-      <div className="grid-2">{spec.fields.map(field => field.type === 'checkbox'
-        ? <label key={field.key} className="check"><input type="checkbox" checked={Boolean(values[field.key])} onChange={event => setValues({ ...values, [field.key]: event.target.checked })} />{field.label}</label>
-        : field.type === 'select'
-          ? <label key={field.key} className="field"><span>{field.label}</span><select value={String(values[field.key])} onChange={event => setValues({ ...values, [field.key]: event.target.value })}>{field.options?.map(option => <option key={option}>{option}</option>)}</select></label>
-          : <label key={field.key} className={`field ${field.key === 'path' || field.key === 'host_key_sha256' ? 'span-2' : ''}`}><span>{field.label}{field.optional && <em> opcional</em>}</span><input required={!field.optional} type={field.type === 'number' ? 'number' : 'text'} value={String(values[field.key] ?? '')} onChange={event => setValues({ ...values, [field.key]: event.target.value })} />{field.hint && <small>{field.hint}</small>}</label>)}
-        {spec.secret && <label className="field"><span>{spec.secret.label}{spec.secret.optional && <em> opcional</em>}</span><input required={!spec.secret.optional} type="password" autoComplete="new-password" value={secret} onChange={event => setSecret(event.target.value)} /><small>Vai para o cofre e não é exibida de novo.</small></label>}
+      <div className="grid-2">{spec.fields.filter(field => !field.advanced).map(input)}
+        {spec.secret && <label className="field"><span>{spec.secret.label}{spec.secret.optional && <em> opcional</em>}</span><input required={!spec.secret.optional} type="password" autoComplete="new-password" value={secret} onChange={event => { setSecret(event.target.value); setTested(null) }} /><small>Vai para o cofre e não é exibida de novo.</small></label>}
       </div>
+      {advanced.length > 0 && <details className="advanced"><summary>Opções avançadas</summary><div className="grid-2">{advanced.map(input)}</div></details>}
+      <TestOutcome result={tested} />
       {error && <p role="alert" className="form-error">{error}</p>}
-      <footer className="modal-foot"><button type="button" className="button ghost" onClick={() => setSpec(null)}>Voltar</button><button className="button primary" disabled={busy}>{busy ? 'Criando…' : 'Criar conexão'}</button></footer>
+      <footer className="modal-foot"><button type="button" className="button ghost" onClick={() => setSpec(null)}>Voltar</button><button type="button" className="button" disabled={testing} onClick={event => void test(event.currentTarget.form)}>{testing ? 'Testando…' : 'Testar conexão'}</button><button className="button primary" disabled={busy}>{busy ? 'Criando…' : 'Criar conexão'}</button></footer>
     </form>}
   </Modal>
 }
@@ -100,6 +123,7 @@ function ConnectionPanel({ token, admin, connection, close, notify, changed, rev
   const [grant, setGrant] = useState({ identity: '', role: 'execute' })
   const [tags, setTags] = useState(connection.tags.join(', '))
   const [busy, setBusy] = useState(false)
+  const [tested, setTested] = useState<TestResult | null>(null)
 
   const load = async () => {
     const [items, rules, names] = await Promise.all([api<Operation[]>(token, `/v1/console/connections/${connection.id}/operations`), api<PolicyView>(token, `/v1/console/connections/${connection.id}/policy`), api<VariableView[]>(token, `/v1/connections/${connection.id}/variables`)])
@@ -111,6 +135,12 @@ function ConnectionPanel({ token, admin, connection, close, notify, changed, rev
   const run = async (work: () => Promise<string>, failure: string) => {
     setBusy(true)
     try { notify(await work()) } catch { notify(failure) } finally { setBusy(false) }
+  }
+  const testSaved = async () => {
+    setBusy(true); setTested(null)
+    try { setTested(await post<TestResult>(token, `/v1/connections/${connection.id}/test`)) }
+    catch { setTested({ ok: false, error: 'O gateway não conseguiu rodar o teste.' }) }
+    finally { setBusy(false) }
   }
   const settings = (body: { tags?: string[]; restricted?: boolean }, message: string) => run(async () => { changed(await post<Connection>(token, `/v1/connections/${connection.id}/settings`, body)); return message }, 'Não foi possível salvar.')
   const saveOperation = (event: FormEvent) => { event.preventDefault(); if (!editing) return; void run(async () => {
@@ -176,7 +206,7 @@ function ConnectionPanel({ token, admin, connection, close, notify, changed, rev
             <div className="actions"><button className="button primary" disabled={busy}>Conceder acesso</button></div>
           </form>}
           <section className="detail-section"><h3>Testar a conexão</h3><p className="muted">O worker isolado tenta alcançar o destino com a credencial do cofre.</p>
-            <button className="button" disabled={busy} onClick={() => void run(async () => { const result = await post<{ ok: boolean }>(token, `/v1/connections/${connection.id}/test`); return result.ok ? 'O destino respondeu.' : 'O worker não alcançou o destino.' }, 'O teste não está disponível para este tipo de conexão.')}>Testar agora</button></section>
+            <button className="button" disabled={busy} onClick={() => void testSaved()}>{busy ? 'Testando…' : 'Testar agora'}</button><TestOutcome result={tested} /></section>
           {admin && <section className="detail-section danger-zone"><h3>Remover conexão</h3><p className="muted">Revoga a credencial e as variáveis. O histórico continua auditável.</p>
             <button className="button danger" disabled={busy} onClick={() => { if (window.confirm(`Remover a conexão ${connection.name}? Isso não pode ser desfeito.`)) void run(async () => { await post(token, `/v1/connections/${connection.id}/revoke`); revoked(); return `Conexão removida: ${connection.name}` }, 'Não foi possível remover a conexão.') }}>Remover conexão</button></section>}
         </>}

@@ -34,7 +34,7 @@ fn identifier(value: &str) -> bool {
 
 impl SoapEndpoint {
     pub fn valid(&self) -> bool {
-        matches!(self.host.as_str(), "127.0.0.1" | "::1")
+        crate::valid_host(&self.host)
             && self.port != 0
             && self.path.starts_with('/')
             && self.path.len() <= 256
@@ -51,11 +51,7 @@ impl SoapEndpoint {
         if !self.valid() {
             return None;
         }
-        let host = if self.host == "::1" {
-            "[::1]"
-        } else {
-            "127.0.0.1"
-        };
+        let host = crate::bracket(&self.host);
         reqwest::Url::parse(&format!("http://{host}:{}{}", self.port, self.path)).ok()
     }
 }

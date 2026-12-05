@@ -175,7 +175,8 @@ button.row:hover { background: var(--hover); }
 .modal-head { display: flex; justify-content: space-between; align-items: center; padding: 14px 18px 0; }
 .modal-head h2 { font-size: 15px; }
 .modal-body { padding: 12px 18px 18px; display: grid; gap: 12px; }
-.modal-foot { display: flex; justify-content: space-between; gap: 8px; padding-top: 4px; }
+.modal-foot { display: flex; justify-content: flex-end; gap: 8px; padding-top: 4px; }
+.modal-foot > .ghost:first-child { margin-right: auto; }
 .picker-search { width: 100%; }
 .picker-group { display: grid; gap: 2px; }
 .picker-group h3 { font-size: 12px; color: var(--faint); font-weight: 500; margin: 6px 0 2px; }
@@ -195,6 +196,16 @@ button.row:hover { background: var(--hover); }
 .check input { width: 14px; height: 14px; accent-color: var(--ink); }
 textarea.code { font-size: 12px; line-height: 1.55; width: 100%; resize: vertical; background: var(--code); }
 .form-error { color: var(--stop); font-size: 13px; }
+.check small { display: block; color: var(--faint); font-size: 12px; }
+.check:has(small) { align-items: flex-start; }
+.check:has(small) input { margin-top: 2px; }
+.advanced { border-top: 1px solid var(--line); padding-top: 10px; }
+.advanced summary { cursor: pointer; font-size: 13px; color: var(--muted); }
+.advanced summary:hover { color: var(--ink); }
+.advanced > .grid-2 { margin-top: 12px; }
+.test-ok { color: var(--go); font-size: 13px; }
+.test-fail { color: var(--stop); font-size: 13px; display: grid; gap: 6px; }
+.test-fail pre { margin: 0; padding: 8px 10px; background: var(--code); color: var(--code-ink); font: 12px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; border-radius: 6px; max-height: 160px; overflow: auto; }
 
 /* Settings */
 .settings .block { border-top: 1px solid var(--line); padding: 20px 0; display: grid; grid-template-columns: minmax(0, 220px) minmax(0, 1fr); gap: 8px 32px; align-items: start; }

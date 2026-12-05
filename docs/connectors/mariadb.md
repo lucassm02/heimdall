@@ -4,7 +4,7 @@ Version tested: Sentry workspace `0.1.0` on 2026-12-03, `mysql_async` 0.37.1, Ma
 
 | Capability | Supported subset |
 | --- | --- |
-| Destination | Explicit loopback host and port, database and SQL login |
+| Destination | Explicit host and port, database and SQL login |
 | Authentication | Password encrypted in the Sentry vault; use a database login granted only `SELECT` |
 | Operation | One table, up to 20 declared integer, text or boolean columns, up to 16 typed equality filters, prepared values, fixed `LIMIT` and `OFFSET` |
 | Result | InnoDB repeatable-read, read-only transaction; rows pass the shared inspector before encrypted result pages |

@@ -29,7 +29,7 @@ pub struct ElasticsearchEndpoint {
 
 impl ElasticsearchEndpoint {
     pub fn valid(&self) -> bool {
-        matches!(self.host.as_str(), "127.0.0.1" | "::1")
+        crate::valid_host(&self.host)
             && self.port != 0
             && self
                 .username
@@ -300,11 +300,7 @@ async fn fetch(job: &ElasticsearchJob) -> Result<Vec<Value>, ReadOutcome> {
         .timeout(duration)
         .build()
         .map_err(|_| ReadOutcome::Failed)?;
-    let host = if job.endpoint.host == "::1" {
-        "[::1]"
-    } else {
-        "127.0.0.1"
-    };
+    let host = crate::bracket(&job.endpoint.host);
     let url = format!(
         "http://{host}:{}/{}/_search",
         job.endpoint.port, job.template.index

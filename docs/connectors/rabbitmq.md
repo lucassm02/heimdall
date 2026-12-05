@@ -4,7 +4,7 @@ Version under test: Sentry workspace `0.1.0`, `lapin` `2.5.5` over AMQP 0-9-1, a
 
 | Capability | Supported subset |
 | --- | --- |
-| Destination | Explicit loopback AMQP host and port, root vhost, one literal existing queue, default exchange |
+| Destination | Explicit AMQP host and port, root vhost, one literal existing queue, default exchange |
 | Authentication | Declared username in connection metadata; password encrypted in the vault |
 | Publish | One persistent UTF-8 message routed to the queue with `mandatory=true`; waits for a publisher confirm |
 | Consume | `basic.get` reads one message without auto-ack, inspects it, then nacks with requeue |

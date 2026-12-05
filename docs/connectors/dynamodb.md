@@ -4,7 +4,7 @@ Version tested: Sentry workspace `0.1.0` on 2026-12-03, AWS SDK for Rust `aws-sd
 
 | Capability | Supported subset |
 | --- | --- |
-| Destination | Explicit loopback host, port and AWS region; access key ID in connection metadata and secret key encrypted in the vault |
+| Destination | Explicit host, port and AWS region; access key ID in connection metadata and secret key encrypted in the vault |
 | Operation | Signed `Query` on one table with one typed partition-key equality and up to 20 projected scalar attributes; no index, scan or write operation |
 | Paging | `LastEvaluatedKey` passed as `ExclusiveStartKey`, with 1–256 requested items per API call and 10,000 items per Sentry request |
 | Consistency | `ConsistentRead=true` on the table; pages are separate read operations, not a cross-page snapshot |

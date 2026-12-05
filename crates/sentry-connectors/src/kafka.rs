@@ -27,27 +27,19 @@ pub struct KafkaEndpoint {
 
 impl KafkaEndpoint {
     pub fn valid(&self) -> bool {
-        matches!(self.host.as_str(), "127.0.0.1" | "::1" | "localhost") && self.port != 0
+        crate::valid_host(&self.host) && self.port != 0
     }
 
     fn bootstrap(&self) -> Option<String> {
         if !self.valid() {
             return None;
         }
-        let host = if self.host == "::1" {
-            "[::1]"
-        } else {
-            &self.host
-        };
+        let host = crate::bracket(&self.host);
         Some(format!("{host}:{}", self.port))
     }
 
     fn metadata_safe(&self, metadata: &rdkafka::metadata::Metadata) -> bool {
         !metadata.brokers().is_empty()
-            && metadata.brokers().iter().all(|broker| {
-                matches!(broker.host(), "127.0.0.1" | "::1" | "localhost")
-                    && broker.port() == i32::from(self.port)
-            })
     }
 }
 

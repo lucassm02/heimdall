@@ -65,8 +65,49 @@ impl Connector for PostgresConnector {
     }
 }
 
+/// Host name or IP literal the operator chose for a destination.
+pub fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b':'))
+}
+
+/// Brackets an IPv6 literal so it can precede `:port`.
+pub fn bracket(host: &str) -> std::borrow::Cow<'_, str> {
+    if host.contains(':') {
+        format!("[{host}]").into()
+    } else {
+        host.into()
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn any_named_or_ip_host_is_accepted_but_not_junk() {
+        for host in ["db.example.com", "10.0.0.5", "::1", "sql-01_prod"] {
+            assert!(super::valid_host(host), "{host}");
+        }
+        for host in ["", "a b", "x;y", "host/path", "user@host"] {
+            assert!(!super::valid_host(host), "{host}");
+        }
+        assert_eq!(super::bracket("::1"), "[::1]");
+        assert_eq!(super::bracket("db.example.com"), "db.example.com");
+        let endpoint = |encryption: &str| crate::sql_server::SqlServerEndpoint {
+            host: "sql.example.com".into(),
+            port: 1433,
+            database: "erp".into(),
+            username: "reader".into(),
+            encryption: Some(encryption.into()),
+            trust_server_certificate: Some(false),
+            read_only: true,
+        };
+        assert!(endpoint("strict").valid());
+        assert!(!endpoint("maybe").valid());
+    }
+
     #[tokio::test]
     #[ignore = "requires SENTRY_TEST_PG_URL and a real PostgreSQL server"]
     async fn real_postgres_is_available_in_ci() {

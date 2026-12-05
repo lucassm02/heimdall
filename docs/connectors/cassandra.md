@@ -4,7 +4,7 @@ Version tested: Sentry workspace `0.1.0` on 2026-12-03, Scylla Rust driver `1.9.
 
 | Capability | Supported subset |
 | --- | --- |
-| Destination | Explicit loopback host, port and keyspace; optional username/password stored in the vault |
+| Destination | Explicit host, port and keyspace; optional username/password stored in the vault |
 | Operation | Prepared `SELECT` from one table, equality on one partition key, up to 20 integer, text or boolean columns; no filtering or writes |
 | Paging | Driver pages of 1–256 rows; at most 10,000 rows per request; Sentry result pages remain separately authorized |
 | Consistency | `QUORUM` for reads; the single-node conformance fixture uses replication factor 1 |

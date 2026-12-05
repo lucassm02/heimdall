@@ -3,23 +3,32 @@
  * in crates/sentry-service/src/api.rs) and the endpoint fields each one needs.
  * `secret` is sent as `password` and goes straight to the vault.
  */
-export type FieldSpec = { key: string; label: string; type?: 'text' | 'number' | 'select' | 'checkbox'; value: string | number | boolean; options?: string[]; optional?: boolean; hint?: string }
+export type FieldSpec = { key: string; label: string; type?: 'text' | 'number' | 'select' | 'checkbox'; value: string | number | boolean; options?: string[]; labels?: string[]; optional?: boolean; hint?: string; advanced?: boolean }
 export type ConnectorSpec = { kind: string; name: string; group: string; summary: string; fields: FieldSpec[]; secret?: { label: string; optional?: boolean } }
 
-const host = (value = '127.0.0.1'): FieldSpec => ({ key: 'host', label: 'Endereço', value, hint: 'O gateway só aceita destinos locais (127.0.0.1 ou ::1).' })
+const host = (value = '127.0.0.1'): FieldSpec => ({ key: 'host', label: 'Endereço', value, hint: 'Nome ou IP do servidor.' })
 const port = (value: number): FieldSpec => ({ key: 'port', label: 'Porta', type: 'number', value })
 const text = (key: string, label: string, value = '', extra: Partial<FieldSpec> = {}): FieldSpec => ({ key, label, value, ...extra })
-const sql = (kind: string, name: string, portValue: number, summary: string): ConnectorSpec => ({
+const sql = (kind: string, name: string, portValue: number, summary: string, advanced: FieldSpec[] = []): ConnectorSpec => ({
   kind, name, group: 'Bancos relacionais', summary,
-  fields: [host(), port(portValue), text('database', 'Banco'), text('username', 'Usuário')],
+  fields: [host(), port(portValue), text('database', 'Banco'), text('username', 'Usuário'), ...advanced],
   secret: { label: 'Senha' },
 })
+const sqlServerOptions: FieldSpec[] = [
+  { key: 'encryption', label: 'Criptografia', type: 'select', value: 'required', advanced: true,
+    options: ['required', 'strict', 'on', 'off', 'not_supported'],
+    labels: ['Obrigatória', 'Estrita (TDS 8, SQL Server 2022+)', 'Se o servidor suportar', 'Só no login', 'Desligada'] },
+  { key: 'trust_server_certificate', label: 'Confiar no certificado do servidor', type: 'checkbox', value: false, advanced: true,
+    hint: 'Aceita certificado autoassinado sem validar. Use só em rede confiável.' },
+  { key: 'read_only', label: 'Somente leitura (ApplicationIntent=ReadOnly)', type: 'checkbox', value: false, advanced: true,
+    hint: 'Direciona para réplicas de leitura em um Availability Group.' },
+]
 
 export const connectors: ConnectorSpec[] = [
   sql('postgres', 'PostgreSQL', 5432, 'Leitura parametrizada com cancelamento confirmado no servidor.'),
   sql('mysql', 'MySQL', 3306, 'Leitura parametrizada em tabelas aprovadas.'),
   sql('mariadb', 'MariaDB', 3306, 'Leitura parametrizada em tabelas aprovadas.'),
-  sql('sql_server', 'SQL Server', 1433, 'Leitura parametrizada com cancelamento no servidor.'),
+  sql('sql_server', 'SQL Server', 1433, 'Leitura parametrizada com cancelamento no servidor.', sqlServerOptions),
   { kind: 'oracle', name: 'Oracle', group: 'Bancos relacionais', summary: 'Leitura em um schema e serviço definidos.', fields: [host(), port(1521), text('service', 'Serviço'), text('schema', 'Schema'), text('username', 'Usuário')], secret: { label: 'Senha' } },
   { kind: 'sqlite', name: 'SQLite', group: 'Bancos relacionais', summary: 'Arquivo local, somente leitura, dentro da pasta permitida.', fields: [text('path', 'Caminho absoluto do arquivo', '', { hint: 'Precisa estar na raiz de arquivos permitida pelo gateway.' })] },
   { kind: 'mongo', name: 'MongoDB', group: 'NoSQL e busca', summary: 'Consultas com campos projetados e filtros tipados.', fields: [host(), port(27017), text('database', 'Banco'), text('username', 'Usuário')], secret: { label: 'Senha' } },

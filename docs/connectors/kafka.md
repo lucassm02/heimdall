@@ -4,7 +4,7 @@ Version under test: Sentry workspace `0.1.0`, `rdkafka` `0.38.0` with bundled li
 
 | Capability | Supported subset |
 | --- | --- |
-| Destination | Exact loopback bootstrap host and port; advertised brokers must match it; one existing literal topic with partition `0` only |
+| Destination | Bootstrap host and port; one existing literal topic with partition `0` only |
 | Authentication | None in this local subset; connection stores a vault sentinel and rejects a supplied password |
 | Publish | One UTF-8 message; broker acknowledgement from all replicas and idempotent producer enabled; request idempotency key used as message key |
 | Consume | One message in an explicit consumer group with automatic offset commit disabled; result inspected; offset remains uncommitted |

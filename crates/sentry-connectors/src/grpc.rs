@@ -47,18 +47,14 @@ pub struct GrpcEndpoint {
 
 impl GrpcEndpoint {
     pub fn valid(&self) -> bool {
-        matches!(self.host.as_str(), "127.0.0.1" | "::1") && self.port != 0
+        crate::valid_host(&self.host) && self.port != 0
     }
 
     fn uri(&self) -> Option<String> {
         if !self.valid() {
             return None;
         }
-        let host = if self.host == "::1" {
-            "[::1]"
-        } else {
-            "127.0.0.1"
-        };
+        let host = crate::bracket(&self.host);
         Some(format!("http://{host}:{}", self.port))
     }
 }

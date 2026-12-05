@@ -4,7 +4,7 @@ Version tested: Sentry workspace `0.1.0` on 2026-12-03, OpenSearch `3.10.1` cont
 
 | Capability | Supported subset |
 | --- | --- |
-| Destination | Explicit loopback IP and port over HTTP; one declared index per operation |
+| Destination | Explicit IP and port over HTTP; one declared index per operation |
 | Authentication | Optional Basic username/password stored encrypted, or an isolated local test service without authentication |
 | Operations | Typed equality filters and exact `_source` field projection; a bounded `from`/`size` page, or a generated single-field terms aggregation |
 | Index and page limits | Literal lowercase index name, no wildcard; at most 100 hits per page and `from + size` at most 1,000 |
