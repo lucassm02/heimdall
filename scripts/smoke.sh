@@ -199,7 +199,9 @@ if [[ -n "${SENTRY_TEST_PG_URL:-}" ]]; then
   denied_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/connections/$connection_id)
   [[ "$denied_status" == 404 ]]
   failed_test=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$connection_id/test)
-  [[ "$failed_test" == '{"ok":false}' ]]
+  # A failed test carries the server's own error, never the secret that was tried.
+  [[ "$failed_test" == '{"ok":false,"error":'* ]]
+  [[ "$failed_test" != *sentry-synthetic-secret-01* ]]
   curl --fail --silent -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' -d "{\"password\":\"$pg_password\"}" http://127.0.0.1:18080/v1/connections/$connection_id/rotate >/dev/null
   passed_test=$(curl --fail --silent -H "Authorization: Bearer $admin_token" -X POST http://127.0.0.1:18080/v1/connections/$connection_id/test)
   [[ "$passed_test" == '{"ok":true}' ]]
