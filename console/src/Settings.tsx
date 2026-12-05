@@ -37,7 +37,7 @@ export function McpSetup({ agentToken }: { agentToken?: string }) {
     <div className="mcp-options"><div className="segmented" role="radiogroup" aria-label="Cliente">{([['claude', 'Claude Code'], ['codex', 'Codex'], ['other', 'Outros clientes']] as const).map(([id, title]) => <button key={id} role="radio" aria-checked={client === id} className={client === id ? 'on' : ''} onClick={() => setClient(id)}>{title}</button>)}</div>
     <div className="segmented" role="radiogroup" aria-label="Onde está o gateway">{([['local', 'Neste computador'], ['remote', 'Em outro endereço']] as const).map(([id, title]) => <button key={id} role="radio" aria-checked={where === id} className={where === id ? 'on' : ''} onClick={() => setWhere(id)}>{title}</button>)}</div></div>
     {where === 'local'
-      ? <p className="hint">O gateway escuta em {gateway()}. No WSL com rede espelhada o mesmo endereço funciona.</p>
+      ? <p className="hint">O gateway escuta em {gateway()}. Cliente no WSL em modo NAT? Libere "Qualquer máquina da rede" em Acesso pela rede e troque 127.0.0.1 pelo IP do Windows, que o WSL mostra com: ip route show default | cut -d" " -f3. Com networkingMode=mirrored no .wslconfig, 127.0.0.1 já funciona.</p>
       : <label className="field"><span>Endereço público do gateway</span><input value={remote} onChange={event => setRemote(event.target.value)} /><small>O gateway só escuta em 127.0.0.1. Para outra máquina, publique-o atrás de um proxy HTTPS (Caddy, Tailscale Serve) e use esse endereço.</small></label>}
     {client === 'claude' && <Snippet title="Terminal" text={`claude mcp add --transport http --scope user sentry ${url} --header "Authorization: Bearer ${secret}"`} note="--scope user deixa o Sentry disponível em todos os projetos. Confira com claude mcp list." />}
     {client === 'codex' && <>
@@ -48,6 +48,57 @@ export function McpSetup({ agentToken }: { agentToken?: string }) {
     {client === 'other' && <Snippet title="Clientes que só aceitam stdio (Claude Desktop, Cursor e outros)" text={JSON.stringify({ mcpServers: { sentry: { command: 'npx', args: ['-y', 'mcp-remote', url, '--header', 'Authorization:${SENTRY_AUTH}'], env: { SENTRY_AUTH: `Bearer ${secret}` } } } }, null, 2)} note="O mcp-remote faz a ponte entre stdio e o endpoint HTTP do Sentry. Precisa de Node.js." />}
     {!agentToken && <p className="hint">Troque {placeholder} por um token de acesso. Crie um token acima para ele já vir preenchido.</p>}
   </div>
+}
+
+type Network = { saved: 'local' | 'network'; active: 'local' | 'network'; configurable: boolean; restartable: boolean; allowlist: { enabled: boolean; entries: string[] } }
+const scopes = [['local', 'Só este computador', 'Escuta em 127.0.0.1. Nada de fora do computador alcança o Sentry.'], ['network', 'Qualquer máquina da rede', 'Escuta em todas as interfaces. Serve para clientes no WSL em modo NAT ou em outras máquinas; cada pedido continua exigindo token e a sua aprovação.']] as const
+
+/** Who can reach the gateway. Saved now, applied when the service starts again. */
+function NetworkAccess({ token, notify }: { token: string; notify: (message: string) => void }) {
+  const [network, setNetwork] = useState<Network | null>(null)
+  const [restarting, setRestarting] = useState(false)
+  const [allow, setAllow] = useState({ enabled: false, text: '' })
+  const show = (next: Network) => { setNetwork(next); setAllow({ enabled: next.allowlist.enabled, text: next.allowlist.entries.join('\n') }) }
+  const load = () => api<Network>(token, '/v1/control/network').then(show).catch(() => setNetwork(null))
+  useEffect(() => { void load() }, [token]) // eslint-disable-line react-hooks/exhaustive-deps
+  if (!network) return null
+  const choose = async (scope: Network['saved']) => {
+    try { show(await post<Network>(token, '/v1/control/network', { scope })) }
+    catch { notify('Não foi possível salvar o acesso pela rede.') }
+  }
+  const restart = async () => {
+    setRestarting(true)
+    try {
+      await post(token, '/v1/control/restart')
+      // The service exits and the desktop app starts it again; wait until it answers.
+      for (let i = 0; i < 60; i++) {
+        await new Promise(resolve => window.setTimeout(resolve, 500))
+        if (await fetch('/health/ready', { cache: 'no-store' }).then(r => r.ok, () => false)) { await load(); notify('Sentry reiniciado.'); return }
+      }
+      notify('O Sentry não voltou em 30 s. Abra o app de novo pela bandeja.')
+    } catch { notify('Não foi possível reiniciar o Sentry.') }
+    finally { setRestarting(false) }
+  }
+  const saveAllow = async (event: FormEvent) => {
+    event.preventDefault()
+    const entries = allow.text.split(/[\s,]+/).filter(Boolean)
+    if (allow.enabled && !entries.length) { notify('Liste pelo menos um IP ou faixa, ou desligue a restrição.'); return }
+    try { show(await post<Network>(token, '/v1/control/network/allowlist', { enabled: allow.enabled, entries })); notify(allow.enabled ? 'IPs liberados salvos. Já vale para as próximas conexões.' : 'Restrição por IP desligada.') }
+    catch { notify('Algum endereço é inválido. Use um IP (192.168.0.10) ou uma faixa (172.16.0.0/12).') }
+  }
+  const pending = network.saved !== network.active
+  return <section className="block" aria-labelledby="s-network"><div className="block-head"><h2 id="s-network">Acesso pela rede</h2><p>Define quem alcança o Sentry na porta {window.location.port || '47821'}. A mudança vale depois de reiniciar o Sentry.</p></div>
+    {!network.configurable ? <p className="hint">O endereço foi fixado na instalação (SENTRY_BIND, por exemplo no Docker). Mude por lá.</p> : <>
+      <div className="segmented" role="radiogroup" aria-label="Quem alcança o Sentry">{scopes.map(([id, title]) => <button key={id} role="radio" aria-checked={network.saved === id} className={network.saved === id ? 'on' : ''} onClick={() => void choose(id)}>{title}</button>)}</div>
+      <p className="hint">{scopes.find(([id]) => id === network.saved)?.[2]}</p>
+      {network.saved === 'network' && <form className="form" onSubmit={event => void saveAllow(event)}>
+        <label className="check"><input type="checkbox" checked={allow.enabled} onChange={event => setAllow({ ...allow, enabled: event.target.checked })} /> Liberar só IPs da lista</label>
+        {allow.enabled && <label className="field"><span>IPs e faixas liberados</span><textarea rows={4} spellCheck={false} placeholder={'172.16.0.0/12\n192.168.0.10'} value={allow.text} onChange={event => setAllow({ ...allow, text: event.target.value })} /><small>Um por linha. 172.16.0.0/12 cobre o WSL em modo NAT. Este computador sempre tem acesso. Vale na hora, sem reiniciar.</small></label>}
+        <div className="actions"><button className="button" disabled={allow.enabled === network.allowlist.enabled && allow.text === network.allowlist.entries.join('\n')}>Salvar IPs liberados</button></div>
+      </form>}
+      {pending && <div className="actions"><p className="hint">Salvo. Agora o Sentry escuta em: {scopes.find(([id]) => id === network.active)?.[1].toLowerCase()}.</p>{network.restartable ? <button className="button primary" disabled={restarting} onClick={() => void restart()}>{restarting ? 'Reiniciando…' : 'Reiniciar o Sentry'}</button> : <p className="hint">Reinicie o serviço para aplicar.</p>}</div>}
+    </>}
+  </section>
 }
 
 type Props = { token: string; admin: boolean; openGuide: () => void; notify: (message: string) => void; sessionEnded: (message: string) => void }
@@ -115,6 +166,8 @@ export function Settings({ token, admin, openGuide, notify, sessionEnded }: Prop
     <section className="block" aria-labelledby="s-mcp"><div className="block-head"><h2 id="s-mcp">Conectar via MCP</h2><p>O cliente lista as conexões, operações e nomes de variáveis, e pede execuções que você aprova aqui.</p></div>
       <McpSetup agentToken={fresh?.secret} />
     </section>
+
+    {admin && <NetworkAccess token={token} notify={notify} />}
 
     <section className="block" aria-labelledby="s-password"><div className="block-head"><h2 id="s-password">Senha</h2><p>Protege o console e o cofre deste computador.</p></div>
       <form className="form" onSubmit={event => void changePassword(event)}>

@@ -108,6 +108,133 @@ pub fn control_routes() -> Router<AppState> {
         .route("/v1/control/dispatch/resume", post(resume_dispatch))
         .route("/v1/connections/{id}/breaker", get(breaker_status))
         .route("/v1/control/metrics", get(control_metrics))
+        .route("/v1/control/network", get(network_status).post(set_network))
+        .route("/v1/control/network/allowlist", post(set_allowlist))
+        .route("/v1/control/restart", post(restart))
+}
+
+#[derive(Serialize)]
+struct NetworkStatus {
+    /// What the next start uses: "local" or "network".
+    saved: &'static str,
+    /// What the running service listens on.
+    active: &'static str,
+    /// False when the deployment fixed the address (SENTRY_BIND), so the setting does nothing.
+    configurable: bool,
+    /// True when a supervisor (the desktop app) starts the service again after it exits.
+    restartable: bool,
+    /// Applies immediately; loopback is always admitted.
+    allowlist: crate::config::Allowlist,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetworkChoice {
+    scope: String,
+}
+
+fn network_file(state: &AppState) -> std::path::PathBuf {
+    let dir = state
+        .database
+        .path()
+        .parent()
+        .unwrap_or(std::path::Path::new("."));
+    dir.join(crate::config::NETWORK_FILE)
+}
+
+fn network_status_of(state: &AppState) -> NetworkStatus {
+    let (bind, configurable) = crate::config::LISTENING
+        .get()
+        .copied()
+        .unwrap_or((([127, 0, 0, 1], 0).into(), true));
+    let scope = |network: bool| if network { "network" } else { "local" };
+    NetworkStatus {
+        saved: scope(network_file(state).exists()),
+        active: scope(!bind.ip().is_loopback()),
+        configurable,
+        restartable: std::env::var("SENTRY_SUPERVISED").is_ok_and(|value| value == "1"),
+        allowlist: crate::config::Allowlist::load(
+            network_file(state)
+                .parent()
+                .unwrap_or(std::path::Path::new(".")),
+        )
+        .unwrap_or_default(),
+    }
+}
+
+async fn set_allowlist(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(mut list): Json<crate::config::Allowlist>,
+) -> Result<Json<NetworkStatus>, ApiError> {
+    administrator(&state, &headers).await?;
+    list.entries = list
+        .entries
+        .iter()
+        .map(|entry| entry.trim().to_owned())
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    list.nets().map_err(|_| ApiError::invalid())?;
+    let dir = network_file(&state);
+    let file = dir
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .join(crate::config::ALLOWLIST_FILE);
+    let bytes = serde_json::to_vec_pretty(&list).map_err(|_| ApiError::internal())?;
+    std::fs::write(file, bytes).map_err(|_| ApiError::internal())?;
+    list.apply().map_err(|_| ApiError::internal())?;
+    tracing::info!(
+        enabled = list.enabled,
+        entries = list.entries.len(),
+        "allowed addresses saved"
+    );
+    Ok(Json(network_status_of(&state)))
+}
+
+async fn network_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<NetworkStatus>, ApiError> {
+    administrator(&state, &headers).await?;
+    Ok(Json(network_status_of(&state)))
+}
+
+async fn set_network(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(choice): Json<NetworkChoice>,
+) -> Result<Json<NetworkStatus>, ApiError> {
+    administrator(&state, &headers).await?;
+    let file = network_file(&state);
+    let written = match choice.scope.as_str() {
+        "network" => std::fs::write(&file, b"network\n"),
+        "local" => match std::fs::remove_file(&file) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        },
+        _ => return Err(ApiError::invalid()),
+    };
+    written.map_err(|_| ApiError::internal())?;
+    tracing::info!(scope = %choice.scope, "network access saved; applies on the next start");
+    Ok(Json(network_status_of(&state)))
+}
+
+/// Exits so the supervisor starts the service again with the saved settings.
+async fn restart(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    administrator(&state, &headers).await?;
+    if !network_status_of(&state).restartable {
+        return Err(ApiError::invalid());
+    }
+    tracing::info!("restart requested by the operator");
+    tokio::spawn(async {
+        // Lets the response reach the console first.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        std::process::exit(0);
+    });
+    Ok(StatusCode::ACCEPTED)
 }
 
 async fn control_metrics(

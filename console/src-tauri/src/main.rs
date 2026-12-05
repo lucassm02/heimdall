@@ -85,7 +85,9 @@ fn main() {
         .expect("failed to build Sentry desktop")
         .run(|app, event| match event {
             // Closing the window keeps the gateway and tray running.
-            RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
+            RunEvent::ExitRequested {
+                code: None, api, ..
+            } => api.prevent_exit(),
             RunEvent::Exit => {
                 if let Some(mut child) = app.state::<Gateway>().0.lock().unwrap().take() {
                     let _ = child.kill();
@@ -100,13 +102,7 @@ fn run(app: &AppHandle, minimized: bool) -> Result<(), String> {
     let paths = paths(app)?;
     prepare(&paths)?;
     if !ready() {
-        let child = command(&paths, &[])
-            .stdout(log(&paths)?)
-            .stderr(log(&paths)?)
-            .spawn()
-            .map_err(|e| format!("falha ao iniciar o gateway: {e}"))?;
-        *app.state::<Gateway>().0.lock().unwrap() = Some(child);
-        wait_ready(app)?;
+        start(app, &paths)?;
     }
     let token = renew_token(&paths)?;
     if !minimized {
@@ -114,6 +110,32 @@ fn run(app: &AppHandle, minimized: bool) -> Result<(), String> {
     }
     watch(app, &paths, &token);
     Ok(())
+}
+
+fn start(app: &AppHandle, paths: &Paths) -> Result<(), String> {
+    let child = command(paths, &[])
+        .stdout(log(paths)?)
+        .stderr(log(paths)?)
+        .spawn()
+        .map_err(|e| format!("falha ao iniciar o gateway: {e}"))?;
+    *app.state::<Gateway>().0.lock().unwrap() = Some(child);
+    wait_ready(app)
+}
+
+/// Starts the gateway again when it exited, e.g. after "Reiniciar" in Configurações.
+fn revive(app: &AppHandle, paths: &Paths) {
+    let exited = app
+        .state::<Gateway>()
+        .0
+        .lock()
+        .unwrap()
+        .as_mut()
+        .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))));
+    if exited && !ready() {
+        if let Err(error) = start(app, paths) {
+            set_status(app, &format!("Sentry · erro: {error}"));
+        }
+    }
 }
 
 fn paths(app: &AppHandle) -> Result<Paths, String> {
@@ -154,7 +176,10 @@ fn prepare(paths: &Paths) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
     if !paths.key.exists() {
-        checked(command(paths, &["init-key", &arg(&paths.key)]), "criar a chave do cofre")?;
+        checked(
+            command(paths, &["init-key", &arg(&paths.key)]),
+            "criar a chave do cofre",
+        )?;
     }
     if !paths.token.exists() {
         let output = checked(
@@ -182,6 +207,7 @@ fn command(paths: &Paths, args: &[&str]) -> Command {
         .env("SENTRY_BIND", BIND)
         .env("SENTRY_WORKER_BIN", &paths.worker)
         .env("SENTRY_CONSOLE_DIR", &paths.console)
+        .env("SENTRY_SUPERVISED", "1")
         .stdin(Stdio::null());
     #[cfg(windows)]
     {
@@ -250,14 +276,12 @@ fn renew_token(paths: &Paths) -> Result<String, String> {
         return Ok(token);
     }
     let operator = fs::read_to_string(&paths.operator).map_err(|e| e.to_string())?;
-    let issued: IssuedToken = ureq::post(format!(
-        "{ORIGIN}/v1/identities/{}/tokens",
-        operator.trim()
-    ))
-    .header("Authorization", format!("Bearer {token}"))
-    .send_empty()
-    .and_then(|mut response| response.body_mut().read_json())
-    .map_err(|e| format!("não foi possível renovar o token do operador: {e}"))?;
+    let issued: IssuedToken =
+        ureq::post(format!("{ORIGIN}/v1/identities/{}/tokens", operator.trim()))
+            .header("Authorization", format!("Bearer {token}"))
+            .send_empty()
+            .and_then(|mut response| response.body_mut().read_json())
+            .map_err(|e| format!("não foi possível renovar o token do operador: {e}"))?;
     let staged = paths.token.with_extension("new");
     let _ = fs::remove_file(&staged);
     write_private(&staged, issued.token.as_bytes())?;
@@ -287,6 +311,7 @@ fn watch(app: &AppHandle, paths: &Paths, token: &str) {
     let mut seen = HashSet::new();
     let mut shown: Option<String> = None;
     loop {
+        revive(app, paths);
         match (fetch(&token, "awaiting_approval"), fetch(&token, "failed")) {
             (Ok(pending), Ok(failed)) => {
                 for request in &pending {
@@ -312,14 +337,21 @@ fn watch(app: &AppHandle, paths: &Paths, token: &str) {
                         );
                     }
                 }
-                let key = pending.iter().map(|r| r.id.as_str()).collect::<Vec<_>>().join(",");
+                let key = pending
+                    .iter()
+                    .map(|r| r.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",");
                 if shown.as_ref() != Some(&key) {
                     shown = Some(key);
                     let _ = update_tray(app, &pending);
                 }
             }
             (Err(error), _) | (_, Err(error)) => {
-                set_status(app, &format!("Sentry · sem conexão com o gateway ({error})"));
+                set_status(
+                    app,
+                    &format!("Sentry · sem conexão com o gateway ({error})"),
+                );
                 shown = None;
             }
         }
@@ -332,11 +364,13 @@ fn watch(app: &AppHandle, paths: &Paths, token: &str) {
 }
 
 fn fetch(token: &str, state: &str) -> Result<Vec<RequestView>, String> {
-    ureq::get(format!("{ORIGIN}/v1/console/requests?state={state}&limit=50"))
-        .header("Authorization", format!("Bearer {token}"))
-        .call()
-        .and_then(|mut response| response.body_mut().read_json())
-        .map_err(|e| e.to_string())
+    ureq::get(format!(
+        "{ORIGIN}/v1/console/requests?state={state}&limit=50"
+    ))
+    .header("Authorization", format!("Bearer {token}"))
+    .call()
+    .and_then(|mut response| response.body_mut().read_json())
+    .map_err(|e| e.to_string())
 }
 
 fn clip(text: &str, limit: usize) -> String {
@@ -379,7 +413,13 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
 
 fn tray_menu(app: &AppHandle, pending: &[RequestView]) -> tauri::Result<Menu<Wry>> {
     let menu = Menu::new(app)?;
-    menu.append(&MenuItem::with_id(app, "open", "Abrir console", true, None::<&str>)?)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        "open",
+        "Abrir console",
+        true,
+        None::<&str>,
+    )?)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
     let heading = match pending.len() {
         0 => "Nenhuma aprovação pendente".to_owned(),
@@ -388,7 +428,10 @@ fn tray_menu(app: &AppHandle, pending: &[RequestView]) -> tauri::Result<Menu<Wry
     menu.append(&MenuItem::new(app, heading, false, None::<&str>)?)?;
     for request in pending.iter().take(TRAY_ITEMS) {
         let label = clip(
-            &format!("{} · {} · {}", request.agent_name, request.operation_name, request.connection_name),
+            &format!(
+                "{} · {} · {}",
+                request.agent_name, request.operation_name, request.connection_name
+            ),
             80,
         );
         menu.append(&MenuItem::with_id(
@@ -409,7 +452,13 @@ fn tray_menu(app: &AppHandle, pending: &[RequestView]) -> tauri::Result<Menu<Wry
         autostart,
         None::<&str>,
     )?)?;
-    menu.append(&MenuItem::with_id(app, "quit", "Sair e parar o gateway", true, None::<&str>)?)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        "quit",
+        "Sair e parar o gateway",
+        true,
+        None::<&str>,
+    )?)?;
     Ok(menu)
 }
 
