@@ -12,7 +12,7 @@ COPY crates ./crates
 RUN cargo build --release --workspace --locked
 
 FROM debian:bookworm-slim
-ARG SENTRY_VERSION=0.3.0
+ARG SENTRY_VERSION=0.4.0
 LABEL org.opencontainers.image.title="Sentry" \
       org.opencontainers.image.source="https://github.com/lucassm02/sentry" \
       org.opencontainers.image.version="$SENTRY_VERSION"
