@@ -29,9 +29,9 @@ impl Config {
             Err(_) => return Err("SENTRY_DATA_DIR must be valid UTF-8".into()),
         };
         let bind = env::var("SENTRY_BIND")
-            .unwrap_or_else(|_| "127.0.0.1:8080".into())
+            .unwrap_or_else(|_| "127.0.0.1:47821".into())
             .parse::<SocketAddr>()
-            .map_err(|_| "SENTRY_BIND must be a socket address such as 127.0.0.1:8080")?;
+            .map_err(|_| "SENTRY_BIND must be a socket address such as 127.0.0.1:47821")?;
         let worker_bin = match env::var("SENTRY_WORKER_BIN") {
             Ok(value) if value.trim().is_empty() => {
                 return Err("SENTRY_WORKER_BIN must not be empty".into())

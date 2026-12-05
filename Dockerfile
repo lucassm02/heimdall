@@ -22,7 +22,7 @@ COPY --from=builder /src/target/release/sentry-service /usr/local/bin/sentry-ser
 COPY --from=builder /src/target/release/sentry-worker /usr/local/bin/sentry-worker
 COPY --from=console-builder /ui/dist /opt/sentry/console
 USER sentry
-ENV SENTRY_DATA_DIR=/var/lib/sentry SENTRY_BIND=0.0.0.0:8080 SENTRY_CONSOLE_DIR=/opt/sentry/console
+ENV SENTRY_DATA_DIR=/var/lib/sentry SENTRY_BIND=0.0.0.0:47821 SENTRY_CONSOLE_DIR=/opt/sentry/console
 VOLUME /var/lib/sentry
-EXPOSE 8080
+EXPOSE 47821
 CMD ["sentry-service"]

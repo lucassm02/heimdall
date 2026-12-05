@@ -22,9 +22,9 @@ use tauri::{
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_notification::NotificationExt;
 
-const BIND: &str = "127.0.0.1:8080";
-const ORIGIN: &str = "http://127.0.0.1:8080";
-const CONSOLE: &str = "http://127.0.0.1:8080/console/";
+const BIND: &str = "127.0.0.1:47821";
+const ORIGIN: &str = "http://127.0.0.1:47821";
+const CONSOLE: &str = "http://127.0.0.1:47821/console/";
 const POLL: Duration = Duration::from_secs(5);
 // Operator tokens expire after 90 days; renew well before that.
 const TOKEN_RENEW_AFTER: Duration = Duration::from_secs(30 * 24 * 3600);

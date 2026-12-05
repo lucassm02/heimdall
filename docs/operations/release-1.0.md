@@ -13,10 +13,10 @@ export SENTRY_MASTER_KEY_B64="$(cat sentry-master-key.b64)"
 docker compose build sentry
 docker compose run --rm sentry bootstrap
 docker compose up -d sentry
-curl --fail http://127.0.0.1:8080/health/ready
+curl --fail http://127.0.0.1:47821/health/ready
 ```
 
-Store the bootstrap token in the operator's credential manager. The service refuses to start without an admin identity or with a different vault key. The Compose file exposes port 8080 on loopback and persists `/var/lib/sentry`; the host must supply a durable volume and its own TLS reverse proxy if remote console access is required. The worker binary ships alongside the service binary and receives only scoped, approved jobs.
+Store the bootstrap token in the operator's credential manager. The service refuses to start without an admin identity or with a different vault key. The Compose file exposes port 47821 on loopback and persists `/var/lib/sentry`; the host must supply a durable volume and its own TLS reverse proxy if remote console access is required. The worker binary ships alongside the service binary and receives only scoped, approved jobs.
 
 To repeat the complete PostgreSQL pilot on a clean Linux machine, install the Rust toolchain specified by `rust-toolchain.toml`, Node 24, Docker Compose, Python 3 and curl, then run the checked-in local fixture and smoke suite from the repository root:
 
@@ -57,8 +57,8 @@ SENTRY_DATA_DIR=/srv/sentry-restored sentry-service
 Restore verifies snapshot integrity, copies it into a new mode-0700 directory as a mode-0600 SQLite file, applies supported migrations and checks the vault key. Dispatch is suspended in the restored database before startup. Every lease from the old instance is marked `outcome_unknown` and audited; queued `ready` jobs stay queued. Review `ready_jobs` and `uncertain_jobs` printed by the command. Reconcile each uncertain request through the admin API after checking the destination's actual effect. Do not blindly retry publish, acknowledgement, offset commit or other external writes. Resume only after reviewing policies, grants, audit history, destination reachability and the queue:
 
 ```sh
-curl --fail -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:8080/v1/control/dispatch
-curl --fail -X POST -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:8080/v1/control/dispatch/resume
+curl --fail -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:47821/v1/control/dispatch
+curl --fail -X POST -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:47821/v1/control/dispatch/resume
 ```
 
 The service refuses a newer schema. Test upgrades with a copy of the candidate database and a separate key before replacing a production binary.

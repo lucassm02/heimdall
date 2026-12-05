@@ -5,7 +5,7 @@ Python 3.11+ and the standard library are sufficient. Add this directory to `PYT
 ```python
 from sentry_client import SentryClient, SentryMCPClient
 
-client = SentryClient("http://127.0.0.1:8080", agent_token, timeout=10)
+client = SentryClient("http://127.0.0.1:47821", agent_token, timeout=10)
 # Replace SentryClient with SentryMCPClient to use the same operation over MCP.
 request = client.submit_request({
     "session_id": session_id,
@@ -21,7 +21,7 @@ request_id = request["id"]
 print(request["state"])  # May be awaiting_approval; store the ID now.
 
 # A later process can recreate the client and recover the same state and events.
-client = SentryClient("http://127.0.0.1:8080", agent_token)
+client = SentryClient("http://127.0.0.1:47821", agent_token)
 state = client.get_request(request_id)
 events = client.get_events(request_id)
 if state["state"] == "completed":

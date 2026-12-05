@@ -4,7 +4,7 @@
   "version": "0.3.0",
   "identifier": "dev.sentry.gateway.console",
   "build": {
-    "frontendDist": "http://127.0.0.1:8080/console/"
+    "frontendDist": "http://127.0.0.1:47821/console/"
   },
   "app": {
     "windows": [],

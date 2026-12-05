@@ -13,7 +13,7 @@ npm run build
 npm run lint
 ```
 
-Open `http://127.0.0.1:8080/console/`. The default static directory is `console/dist` relative to the service working directory; set `SENTRY_CONSOLE_DIR` to an absolute path when starting elsewhere. Docker Compose builds the assets and sets this path automatically. `npm run dev` serves the Vite development page under `/console/` and proxies `/v1` and `/health` to the gateway on port 8080.
+Open `http://127.0.0.1:47821/console/`. The default static directory is `console/dist` relative to the service working directory; set `SENTRY_CONSOLE_DIR` to an absolute path when starting elsewhere. Docker Compose builds the assets and sets this path automatically. `npm run dev` serves the Vite development page under `/console/` and proxies `/v1` and `/health` to the gateway on port 47821.
 
 The token stays in the current browser session's storage, never in the URL. The console reads scoped connection, operation and request views; source parameters are replaced by protected-name indicators. A completed result preview calls the same inspected `/page` endpoint as an agent. The request drawer follows SSE progress with an `after` sequence cursor, and reloads durable events after reconnecting. In-app and browser notifications for approval and failure are deduplicated by request ID and state.
 
@@ -25,6 +25,6 @@ On first launch it creates the vault key and the administrator through the gatew
 
 The tray polls the gateway every five seconds. Each new request awaiting approval raises a native notification with the agent, operation, connection and the agent's declared purpose; failures raise one too. Parameter values are never put in notifications, because the notification centre keeps history and can show on the lock screen. The tray menu lists pending approvals; choosing one opens the console on that request (`#request=<id>`). Approval itself stays in the console. **Iniciar com o sistema** starts the app minimised at login.
 
-The gateway listens on `127.0.0.1:8080`, so local MCP clients use `http://127.0.0.1:8080/mcp` with an access token created in **Configurações → Tokens de acesso**. On Windows the gateway confines each worker in a Job Object (committed-memory cap, 30 s of user CPU, no child processes, terminated with the gateway) in place of Unix `setrlimit`.
+The gateway listens on `127.0.0.1:47821`, so local MCP clients use `http://127.0.0.1:47821/mcp` with an access token created in **Configurações → Tokens de acesso**. On Windows the gateway confines each worker in a Job Object (committed-memory cap, 30 s of user CPU, no child processes, terminated with the gateway) in place of Unix `setrlimit`.
 
 For development, stage the two binaries as `src-tauri/binaries/sentry-{service,worker}-<target-triple>[.exe]` and run `cargo tauri dev` from `console/`. The Linux compile gate needs WebKitGTK 4.1 and the AppIndicator development packages.

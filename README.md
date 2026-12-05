@@ -12,7 +12,7 @@ The version 1 operation template supports `{"kind":"rows"}` (the default), `{"ki
 
 ## Run locally
 
-For the browser console, run `npm ci && npm run build` in `console/` before starting the gateway, then open `http://127.0.0.1:8080/console/` and sign in with the console password (the desktop app asks for it on first launch; `sentry-service reset-password` clears a forgotten one). The [console guide](console/README.md) covers browser development, Tauri, scoped views, protected previews and reconnection. Docker Compose builds the console automatically.
+For the browser console, run `npm ci && npm run build` in `console/` before starting the gateway, then open `http://127.0.0.1:47821/console/` and sign in with the console password (the desktop app asks for it on first launch; `sentry-service reset-password` clears a forgotten one). The [console guide](console/README.md) covers browser development, Tauri, scoped views, protected previews and reconnection. Docker Compose builds the console automatically.
 
 ```sh
 cargo build --workspace
@@ -22,7 +22,7 @@ head -c 32 /dev/urandom | base64 > "$SENTRY_MASTER_KEY_FILE"
 chmod 600 "$SENTRY_MASTER_KEY_FILE"
 cargo run -p sentry-service -- bootstrap
 cargo run -p sentry-service
-curl http://127.0.0.1:8080/health/ready
+curl http://127.0.0.1:47821/health/ready
 ```
 
 The default data directory is `./data`, created with mode `0700`; the database file uses mode `0600`. The service refuses an existing directory or database file accessible by other users. Set `SENTRY_DATA_DIR` to use another location, `SENTRY_BIND` to change the listener, and `SENTRY_WORKER_BIN` to point at the worker executable if it is not next to the service executable. The environment configuration contract is version 1 (`SENTRY_CONFIG_VERSION=1`); unknown versions or invalid settings stop startup before the listener opens.
@@ -44,10 +44,10 @@ Example API calls after saving the bootstrap token as `SENTRY_ADMIN_TOKEN`:
 ```sh
 curl -H "Authorization: Bearer $SENTRY_ADMIN_TOKEN" -H 'Content-Type: application/json' \
   -d '{"kind":"agent","display_name":"Agent A","roles":["execute"]}' \
-  http://127.0.0.1:8080/v1/identities
+  http://127.0.0.1:47821/v1/identities
 curl -H "Authorization: Bearer $SENTRY_ADMIN_TOKEN" -H 'Content-Type: application/json' \
   -d '{"name":"Local PostgreSQL","endpoint":{"host":"127.0.0.1","port":5432,"database":"app","username":"app"},"password":"replace-me"}' \
-  http://127.0.0.1:8080/v1/connections
+  http://127.0.0.1:47821/v1/connections
 ```
 
 ```sh
@@ -57,7 +57,7 @@ docker compose up --build -d sentry
 docker compose --profile test up -d postgres-test
 ```
 
-The SQLite volume is persistent. Preserve the same `SENTRY_MASTER_KEY_B64` for every restart and restore; store it outside Compose and the database. The Compose service maps only host loopback port 8080. PostgreSQL is an external test target on host port 5433 and is never used for service metadata. Keep the test profile off production deployments.
+The SQLite volume is persistent. Preserve the same `SENTRY_MASTER_KEY_B64` for every restart and restore; store it outside Compose and the database. The Compose service maps only host loopback port 47821. PostgreSQL is an external test target on host port 5433 and is never used for service metadata. Keep the test profile off production deployments.
 
 ## Verify
 

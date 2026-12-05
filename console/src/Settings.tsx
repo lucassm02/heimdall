@@ -3,7 +3,7 @@ import { api, post, signInState, type DispatchStatus, type IdentityRecord, type 
 import { short } from './format'
 import { Copy, Snippet } from './ui'
 
-const gateway = () => window.location.port === '5173' ? 'http://127.0.0.1:8080' : window.location.origin
+const gateway = () => window.location.port === '5173' ? 'http://127.0.0.1:47821' : window.location.origin
 const placeholder = 'COLE_O_TOKEN'
 
 /** Creates an access token for one MCP client (Claude Code, Codex…) and shows it once. */
