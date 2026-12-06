@@ -330,7 +330,7 @@ Heimdall is a Rust workspace (`crates/`) with a React console (`console/`) and a
 - Agent contracts: [REST OpenAPI v1](docs/contracts/rest-v1.openapi.json), [MCP 2025-11-25](docs/contracts/mcp-2025-11-25.md) and the [Python reference client](sdk/python/heimdall_client.py).
 - Connector authors: the [connector SDK contract](docs/contracts/connector-sdk-v1.md) and the [capability matrix](docs/connectors/README.md), with one sheet per connector.
 - Console and desktop: the [console guide](console/README.md).
-- Operations, backup and restore: the [operator guide](docs/operations/release-1.0.md).
+- Operations, backup and restore: the [operator guide](docs/operations/operator-guide.md).
 - Brand: the [brand guide](docs/brand.md) and the logos, icons and banner in [`docs/assets`](docs/assets).
 
 ### Run from source

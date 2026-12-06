@@ -1,55 +1,56 @@
-# Heimdall
+# Heimdall brand guide
 
 **AI Execution Gateway**
 
 *Trust the agent. Control the execution.*
 
-## O que o nome comunica
+## What the name says
 
-Heimdall é um gateway de execução supervisionada para agentes de IA. O agente solicita uma operação. As políticas do operador definem quando ela pode seguir, quando precisa de aprovação humana e quando deve ser bloqueada. O histórico permite reconstruir o que foi executado e quem autorizou.
+Heimdall is a supervised execution gateway for AI agents. The agent asks to run a command. The operator decides whether it runs, and the history shows what ran and who authorized it.
 
-Na mitologia nórdica, Heimdall guarda a ponte entre os mundos e decide quem passa. O nome remete ao papel do produto: nada chega aos sistemas sem passar pelo guardião. Escreva **Heimdall**, com inicial maiúscula. Até a versão 0.5 o projeto se chamava Sentry. Na primeira apresentação do produto, use o descritor **AI Execution Gateway** abaixo do nome. Em materiais em português, a tradução do slogan é *Confie no agente. Controle a execução.*
+In Norse mythology, Heimdall guards the bridge between worlds and decides who crosses. The product plays the same role: nothing reaches your systems without passing the guardian. Write **Heimdall** with a capital H. The project was called Sentry up to version 0.5. The first time the product is introduced, put the descriptor **AI Execution Gateway** under the name. In Portuguese material, the tagline reads *Confie no agente. Controle a execução.*
 
-## Símbolo e cor
+## Symbol and color
 
-O símbolo é o guardião visto de frente: um elmo facetado sobre ombros largos, com a viseira escura e uma gema no centro. Na base, um portal recortado marca a passagem das ações autorizadas. As faces da esquerda são claras e as da direita ficam em sombra. Ao redimensionar, preserve a viseira, a gema e a abertura do portal.
+The symbol is the guardian seen from the front: a faceted helmet over broad shoulders, with a dark visor and a gem in the center. At the base, a gateway cut out of the silhouette marks the passage of authorized actions. The left faces are lit and the right faces are in shadow. When resizing, keep the visor, the gem and the gateway opening visible.
 
-| Cor | Hex | Aplicação |
+| Color | Hex | Use |
 | --- | --- | --- |
-| Ciano claro | `#8FE9FF` | Faces iluminadas do elmo |
-| Ciano | `#38BDF8` | Faces médias e destaques da interface |
-| Azul petróleo | `#1596C7` | Faces em sombra |
-| Azul profundo | `#0A5A8C` | Sombra mais escura dos ombros |
-| Azul de fundo | `#0B1626` | Fundo da assinatura principal e viseira |
-| Branco azulado | `#F5F8FC` | Nome sobre fundo escuro |
+| Light cyan | `#8FE9FF` | Lit faces of the helmet |
+| Cyan | `#38BDF8` | Mid faces and interface highlights |
+| Petrol blue | `#1596C7` | Faces in shadow |
+| Deep blue | `#0A5A8C` | Darkest shadow on the shoulders |
+| Background blue | `#0B1626` | Background of the main logo and the visor |
+| Blue white | `#F5F8FC` | Name on dark backgrounds |
 
-## Escolha da assinatura
+## Choosing a logo
 
-| Situação | Arquivo | Tamanho sugerido em tela |
+| Situation | File | Suggested on-screen size |
 | --- | --- | --- |
-| Cabeçalho, documentação ou abertura de apresentação | `logo/heimdall-horizontal-dark-3840.png` (principal) | A partir de 288 px de largura |
-| A mesma situação sobre fundo escuro próprio | `logo/heimdall-horizontal-transparent-3840.png` (letras claras) | A partir de 288 px de largura |
-| Quando o descritor ficaria ilegível | `logo/heimdall-wordmark-dark-3840.png` ou `logo/heimdall-wordmark-transparent-3840.png` | A partir de 160 px de largura |
-| Avatar, menu recolhido ou botão que já identifica o produto | `icon/heimdall-icon-transparent-*.png` ou `icon/heimdall-icon-dark-*.png` | A partir de 24 px de largura |
-| Aba do navegador | `icon/heimdall.ico` ou `icon/heimdall-icon-transparent-32.png` | 16, 32 ou 48 px |
+| Header, documentation or the opening of a presentation | `logo/heimdall-horizontal-dark-3840.png` (main) | 288 px wide or more |
+| The same, on your own dark background | `logo/heimdall-horizontal-transparent-3840.png` (light lettering) | 288 px wide or more |
+| When the descriptor would be too small to read | `logo/heimdall-wordmark-dark-3840.png` or `logo/heimdall-wordmark-transparent-3840.png` | 160 px wide or more |
+| Avatar, collapsed menu or a button that already names the product | `icon/heimdall-icon-transparent-*.png` or `icon/heimdall-icon-dark-*.png` | 24 px wide or more |
+| Browser tab | `icon/heimdall.ico` or `icon/heimdall-icon-transparent-32.png` | 16, 32 or 48 px |
 
-As versões `-dark` têm fundo azul sólido. As versões `-transparent` têm letras claras e fundo transparente, para uso sobre fundos escuros. Reserve ao redor do símbolo pelo menos um quarto da largura dele como área livre, exceto no favicon.
+The `-dark` versions have a solid blue background. The `-transparent` versions have light lettering on a transparent background, for use on dark backgrounds. Keep clear space of at least a quarter of the symbol's width around it, except in the favicon.
 
-## Tipografia e composição
+## Typography and layout
 
-O nome usa uma sans geométrica em negrito e o descritor a mesma família em peso regular. Em páginas e interfaces, use `"Segoe UI", system-ui, sans-serif`.
+The name uses a bold geometric sans and the descriptor the same family at regular weight. In pages and interfaces, use `"Segoe UI", system-ui, sans-serif`.
 
-Em capas, use o slogan como uma frase independente abaixo da assinatura, fora da margem do logo. Em ícones de navegação e avatares, use apenas o símbolo.
+On covers, set the tagline as a separate line under the logo, outside its margin. In navigation icons and avatars, use the symbol alone.
 
-## Arquivos
+## Files
 
-Todos os arquivos ficam em [`docs/assets/`](assets/):
+Everything lives in [`docs/assets/`](assets/):
 
-- **logo/** — assinaturas horizontais em 3840 px: `heimdall-horizontal-*` (com o descritor) e `heimdall-wordmark-*` (só o nome), cada uma em `-dark` (fundo azul) e `-transparent`. `heimdall-horizontal-dark-1536.png` é a versão original em 1536 × 512 px.
-- **icon/** — o símbolo de 16 a 2048 px, em `-dark` e `-transparent`, e `heimdall.ico` com várias resoluções.
-- **vector/** — `heimdall-icon.svg`, o símbolo em vetor.
-- **banner/** — `heimdall-github-social-banner.png` (1280 × 640 px), a prévia do repositório em redes sociais.
-- **screenshots/** — capturas do console usadas no README.
-- Os ícones do aplicativo ficam em `console/src-tauri/icons/`, e os do console web em `console/public/`.
+- **logo/**: horizontal logos at 3840 px. `heimdall-horizontal-*` includes the descriptor and `heimdall-wordmark-*` is the name only, each in `-dark` (blue background) and `-transparent`. `heimdall-horizontal-dark-1536.png` is the original at 1536 × 512 px.
+- **icon/**: the symbol from 16 to 2048 px, in `-dark` and `-transparent`, plus `heimdall.ico` with several resolutions.
+- **vector/**: `heimdall-icon.svg`, the symbol as a vector.
+- **banner/**: `heimdall-github-social-banner.png` (1280 × 640 px), the repository preview on social networks.
+- **screenshots/**: console screenshots used in the README.
 
-Quando a assinatura identificar o produto sozinha, use o texto alternativo `Heimdall — AI Execution Gateway`. Se o mesmo nome já estiver escrito ao lado do ícone, use `alt=""` na imagem para evitar leitura duplicada.
+The desktop app icons live in `console/src-tauri/icons/` and the web console's in `console/public/`.
+
+When the logo alone identifies the product, use the alt text `Heimdall — AI Execution Gateway`. When the name is already written next to the icon, use `alt=""` to avoid reading it twice.

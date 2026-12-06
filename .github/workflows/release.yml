@@ -1,4 +1,4 @@
-name: Release candidate and publication
+name: Release
 # Manual only: push the v<version> tag first, then run this workflow from the
 # Actions tab with that tag selected as the ref.
 on:

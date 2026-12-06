@@ -31,7 +31,7 @@ mkdir -p "$stage/$package/bin" "$stage/$package/console/dist" "$stage/$package/d
 cp "$build_dir/heimdall-service" "$build_dir/heimdall-worker" "$stage/$package/bin/"
 cp -a console/dist/. "$stage/$package/console/dist/"  # the service default, relative to the package root
 cp README.md LICENSE "$stage/$package/"
-cp docs/operations/release-1.0.md "$stage/$package/docs/operator-guide.md"
+cp docs/operations/operator-guide.md "$stage/$package/docs/operator-guide.md"
 cp docs/connectors/*.md "$stage/$package/docs/"
 tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -C "$stage" -czf "$output_dir/$package.tar.gz" "$package"
 sha256sum "$output_dir/$package.tar.gz" > "$output_dir/$package.tar.gz.sha256"

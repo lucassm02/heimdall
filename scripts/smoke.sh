@@ -138,7 +138,7 @@ request_id=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$request_response")
 [[ "$request_response" == *'"state":"awaiting_approval"'* ]]
 retry_response=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$request_body" http://127.0.0.1:18080/v1/requests)
 [[ "$retry_response" == *"$request_id"* ]]
-PYTHONDONTWRITEBYTECODE=1 python3 scripts/spec06_client_smoke.py pending "$agent_token" "$approver_token" "$request_id" "$request_body"
+PYTHONDONTWRITEBYTECODE=1 python3 scripts/client_smoke.py pending "$agent_token" "$approver_token" "$request_id" "$request_body"
 console_profile=$(curl --fail --silent -H "Authorization: Bearer $approver_token" http://127.0.0.1:18080/v1/console/me)
 [[ "$console_profile" == *'"kind":"operator"'* && "$console_profile" == *'"approve"'* ]]
 console_agent_status=$(curl --silent -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $agent_token" http://127.0.0.1:18080/v1/console/requests)
@@ -397,7 +397,7 @@ if [[ -n "${HEIMDALL_TEST_PG_URL:-}" ]]; then
   group_page=$(curl --fail --silent -H "Authorization: Bearer $agent_token" "http://127.0.0.1:18080/v1/results/$group_request_id/page?tokenizer=cl100k_base")
   [[ $(grep -o '"count":500' <<<"$group_page" | wc -l) == 2 && "$group_page" == *'"status":"closed"'* && "$group_page" == *'"status":"open"'* && "$group_page" != *'"status":"rare"'* ]]
   [[ "$group_page" == *'"kind":"thresholded_groups"'* && "$group_page" == *'"partial":true'* && "$group_page" != *customer_id* ]]
-  PYTHONDONTWRITEBYTECODE=1 python3 scripts/spec06_client_smoke.py result "$agent_token" "$approver_token" "$group_request_id"
+  PYTHONDONTWRITEBYTECODE=1 python3 scripts/client_smoke.py result "$agent_token" "$approver_token" "$group_request_id"
   count_body=${transform_body/$group_id/$count_id}
   count_body=${count_body/spec05-group/spec05-count}
   count_request=$(curl --fail --silent -H "Authorization: Bearer $agent_token" -H 'Content-Type: application/json' -d "$count_body" http://127.0.0.1:18080/v1/requests)
