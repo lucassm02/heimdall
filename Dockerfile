@@ -12,7 +12,7 @@ COPY crates ./crates
 RUN cargo build --release --workspace --locked
 
 FROM debian:bookworm-slim
-ARG HEIMDALL_VERSION=0.5.0
+ARG HEIMDALL_VERSION=1.0.0
 LABEL org.opencontainers.image.title="Heimdall" \
       org.opencontainers.image.source="https://github.com/lucassm02/heimdall" \
       org.opencontainers.image.version="$HEIMDALL_VERSION"
