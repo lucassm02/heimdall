@@ -9,3 +9,4 @@
 *.db-shm
 __pycache__/
 node_modules/
+/docs/implementation/evidence/

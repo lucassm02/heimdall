@@ -1,27 +1,175 @@
-# Heimdall
+<p align="center">
+  <img src="docs/referencia/identidade/png/heimdall-horizontal-dark.png" alt="Heimdall — AI Execution Gateway" width="560">
+</p>
 
-![Heimdall — AI Execution Gateway](docs/referencia/identidade/png/heimdall-horizontal-dark.png)
+<p align="center"><strong>Trust the agent. Control the execution.</strong></p>
 
-AI Execution Gateway. The implementation follows the [development plan](docs/PLANO.md) and its numbered specs.
+<p align="center">
+  <a href="https://github.com/lucassm02/heimdall/releases/latest">Download</a> ·
+  <a href="#getting-started">Getting started</a> ·
+  <a href="#what-heimdall-can-do">Capabilities</a> ·
+  <a href="#for-developers">For developers</a>
+</p>
 
-Agent-facing contracts: [REST OpenAPI v1](docs/contracts/rest-v1.openapi.json), [MCP 2025-11-25](docs/contracts/mcp-2025-11-25.md), and the [Python reference client](sdk/python/heimdall_client.py). Connector authors can use the [versioned SDK contract](docs/contracts/connector-sdk-v1.md).
+---
 
-## Renamed from Sentry
+Heimdall lets AI agents like Claude Code and Codex work on your real databases, APIs and queues **without handing them your credentials and without losing control**.
 
-Up to 0.5.0 this project was called Sentry. Everything now uses the Heimdall name: binaries (`heimdall-service`, `heimdall-worker`), environment variables (`HEIMDALL_*`), MCP tools (`heimdall_*`) and the database file (`heimdall.db`). When upgrading:
+The agent writes the query or command it needs. Heimdall holds it, shows it to you, and runs it only after you approve. Passwords stay in Heimdall's encrypted vault, every run is recorded, and you can cancel anything while it runs.
 
-- Rename any `SENTRY_*` variable to `HEIMDALL_*`.
-- Register the MCP server again in Claude Code or Codex under the name `heimdall`. The console shows the commands.
-- Existing data is kept: the service renames `sentry.db` on first start, and the desktop app moves its data folder from the old app id.
-- On Windows the new installer installs a separate app. Uninstall Sentry after the first Heimdall launch.
+```
+  Agent (Claude Code, Codex…)            You
+          │  "UPDATE orders SET …"        │
+          ▼                               ▼
+  ┌───────────────────── Heimdall ─────────────────────┐
+  │  1. receives the command over MCP                  │
+  │  2. checks your rules: always allow / always block │
+  │  3. otherwise waits for your approval  ◄── console │
+  │  4. runs it in an isolated worker with the vault   │
+  │     credentials, records it, lets you cancel it    │
+  │  5. returns the result to the agent                │
+  └────────────────────────────────────────────────────┘
+          │
+          ▼
+  PostgreSQL · SQL Server · MySQL · Oracle · MongoDB · Redis · Kafka · S3 · HTTP …
+```
 
-## Current increment
+## Why
 
-Specs 00–12 establish a Rust gateway, isolated workers, versioned SQLite storage, authenticated identities, connection grants, an encrypted secret vault, versioned operation and result policies, durable job reservations, inspected streams, bounded result pages, cancellation, a shared REST/MCP agent contract, and a browser/Tauri operator console. The supported destination kinds are PostgreSQL, SQL Server, MySQL, MariaDB, Oracle, Cassandra, DynamoDB, HTTP, GraphQL, SOAP, gRPC, S3, MinIO, SFTP, SQS, RabbitMQ, Kafka, external SQLite, MongoDB, Redis, Memcached, Elasticsearch and OpenSearch; see each [capability sheet](docs/connectors). An agent submits a typed request; the service records a deterministic decision and queues authorized work atomically with its audit event. Two dispatcher slots enforce resource budgets, and the operator can suspend dispatch through a durable kill switch. Spec 12 adds the connector SDK and certifies the remaining integrations against local fixtures (hosted AWS S3 and SQS are deferred); spec 13 is the in-progress release candidate. See the [capability matrix](docs/connectors/README.md) and the [release record](docs/implementation/13.md).
+Giving an agent a connection string is all or nothing: it can read and change everything, and nobody sees what it did. Not giving it access means you copy query results by hand.
 
-The version 1 operation template supports `{"kind":"rows"}` (the default), `{"kind":"count","min_count":2}` and `{"kind":"group_count","by":"status","min_group_size":2}`. Count and grouped count execute in PostgreSQL only after the exact operation revision and output fields are authorized. Counts below the threshold are suppressed; grouped results allow at most 1,000 groups and report partial coverage. `GET /v1/results/{id}/page` returns at most 100 rows with a versioned schema, coverage, truncation, units and an encrypted cursor valid for ten minutes. The cursor is bound to the caller, connection, revision and policy; each page is independently authorized. `tokenizer=cl100k_base&max_tokens=4000` enforces the token budget over the complete JSON response. Unknown tokenizers use a hard `max_bytes` limit (512 to 65,536), label tokens as estimates, and return HTTP 413 when a single row cannot fit.
+Heimdall sits in between. The agent has **full freedom to write any command**, and **you keep the last word** on whether it runs. Commands you trust can be allowed once and for all, so the agent stops asking about them.
 
-## Run locally
+## What Heimdall can do
+
+**Approval**
+- **One queue for everything.** Every command an agent wants to run shows up under **Pedidos**, with the exact SQL or request, the connection, the agent and the reason it gave.
+- **Approve, deny, or decide for good.** Besides *Aprovar* and *Recusar*, you can choose **Permitir sempre** or **Bloquear sempre**. The rule applies to that exact command only: any change, even an extra space, asks again. You'll find these rules in the connection's **Comandos** tab, where you can review or remove them and register new ones ahead of time.
+- **Still in control after approval.** Allowed commands still appear in the history, and anything under **Executando** can be cancelled.
+- **Desktop notifications.** The app stays in the system tray and notifies you when a request is waiting. Clicking the notification opens that request.
+
+**Connections**
+- **23 kinds of connection**, all with free-form commands that read and write:
+
+  | Family | Kinds |
+  | --- | --- |
+  | SQL databases | PostgreSQL, SQL Server, MySQL, MariaDB, Oracle, SQLite, Cassandra |
+  | Document and key-value | MongoDB, Redis, Memcached, DynamoDB |
+  | Search | Elasticsearch, OpenSearch |
+  | APIs | HTTP/REST, GraphQL, SOAP, gRPC |
+  | Storage and files | S3, MinIO, SFTP |
+  | Messaging | Kafka, RabbitMQ, SQS |
+
+- **Credentials the agent never sees.** Passwords and named **variables** (API keys, tokens) are encrypted in the vault. The agent refers to a variable by name, as `{"$var": "API_KEY"}`, and only the worker receives the value.
+- **Connection test.** Check the host, port and credentials from the console before the agent uses them.
+
+**Safety**
+- **Isolated execution.** Each command runs in a separate worker process with memory and CPU limits. A stuck or heavy command doesn't take Heimdall down.
+- **Full audit trail.** Who asked, what ran, who approved, how long it took and how many rows came back.
+- **Emergency stop.** One button (*Pausar todas as execuções*) cancels what is running and empties the queue.
+- **Protected console.** A password with growing waits after wrong attempts, and an optional wipe of all data after too many failures.
+- **Local by default.** Heimdall listens only on `127.0.0.1`. You can open it to your network from the settings, optionally limited to an IP allowlist.
+
+**Agents**
+- **MCP for Claude Code, Codex, Claude Desktop, Cursor and others**, plus a REST API for your own scripts.
+- **One token per agent.** Revoke a token to cut that agent's access at once.
+- **WSL support.** Agents running inside WSL reach Heimdall on Windows through a built-in bridge, set up with one click.
+- **Large results handled for the agent.** Results are paginated, can be cut to a token budget, and sensitive fields can be masked before the agent sees them.
+
+## Getting started
+
+### 1. Install
+
+Download the installer for your system from the [latest release](https://github.com/lucassm02/heimdall/releases/latest):
+
+| System | File |
+| --- | --- |
+| Windows | `Heimdall_<version>_x64_pt-BR.msi` (or `en-US`) |
+| Debian, Ubuntu | `Heimdall_<version>_amd64.deb` |
+| Other Linux | `Heimdall_<version>_amd64.AppImage` |
+
+The installers are not signed, so Windows may show a SmartScreen warning: choose *More info → Run anyway*. You can check the downloads against `SHA256SUMS`.
+
+### 2. First launch
+
+Open Heimdall. On first launch it creates its encrypted vault and asks you for a **console password**. That password protects the console and your saved credentials. If you forget it, run `heimdall-service reset-password`.
+
+The console opens at `http://127.0.0.1:47821/console/`. Closing the window keeps Heimdall running in the tray. Use **Sair e parar o gateway** in the tray menu to stop it.
+
+### 3. Add a connection
+
+Go to **Conexões → Criar conexão**, pick the kind, fill in the host and credentials, and test the connection.
+
+### 4. Connect your agent
+
+In **Configurações → Tokens de acesso**, create a token for the agent. The console shows the exact command for each client. For Claude Code:
+
+```bash
+claude mcp add --transport http --scope user heimdall http://127.0.0.1:47821/mcp --header "Authorization: Bearer <token>"
+```
+
+For Codex, add this to `~/.codex/config.toml` and put the token in the `HEIMDALL_AGENT_TOKEN` environment variable:
+
+```toml
+[mcp_servers.heimdall]
+url = "http://127.0.0.1:47821/mcp"
+bearer_token_env_var = "HEIMDALL_AGENT_TOKEN"
+```
+
+**Using WSL?** Enable **Configurações → Habilitar compatibilidade com WSL** and click **Configurar no WSL**. Heimdall registers itself in Claude Code and Codex inside WSL through `heimdall-service.exe mcp-stdio`, with no network setup.
+
+### 5. Ask the agent
+
+Ask in plain words, for example *"How many orders are still open in the staging database?"*. The agent lists the connections, writes the query and sends it to Heimdall. You get a notification and approve it under **Pedidos**, and the agent reads the result.
+
+## Day to day
+
+| You want to… | Do this |
+| --- | --- |
+| Approve or deny a command | **Pedidos → Pendentes**, then *Aprovar* or *Recusar* |
+| Stop being asked about a command | Choose **Permitir sempre** when you approve it |
+| Make sure a command never runs | Choose **Bloquear sempre**, or register it in the connection's **Comandos** tab |
+| Stop something that's running | **Pedidos → Executando → Cancelar** |
+| See what ran and who approved it | **Pedidos → Concluídos**, then open the request |
+| Give the agent a secret without showing it | Connection → **Variáveis**, then tell the agent the variable name |
+| Cut an agent's access | **Configurações → Tokens de acesso → Revogar** |
+| Stop all execution right away | **Configurações → Pausar todas as execuções** |
+
+## MCP tools
+
+These are the tools an agent gets once connected:
+
+| Tool | What it does |
+| --- | --- |
+| `heimdall_list_connections` | Lists the connections the agent may use, with the command fields for each kind |
+| `heimdall_run_command` | Runs a command the agent wrote. It waits for approval unless the command is always allowed |
+| `heimdall_get_request` | Follows a request: waiting, running, done, denied or cancelled |
+| `heimdall_get_result_page` | Reads the result page by page, optionally within a token budget |
+| `heimdall_get_events` | Reads the request's history after a reconnect |
+| `heimdall_cancel_request` | Cancels a request |
+| `heimdall_list_operations`, `heimdall_open_session`, `heimdall_submit_request` | Pre-defined operations with typed parameters, for teams that want them |
+
+## Upgrading from Sentry
+
+Up to 0.5.0 this project was called Sentry. Your data is kept: the service renames `sentry.db` on first start, and the desktop app moves its data folder from the old app id. After upgrading:
+
+- Register the MCP server again under the name `heimdall`. The console shows the commands.
+- Rename any `SENTRY_*` environment variable to `HEIMDALL_*`.
+- On Windows, the Heimdall installer installs a separate app. Uninstall Sentry after Heimdall's first launch.
+
+---
+
+## For developers
+
+Heimdall is a Rust workspace (`crates/`) with a React console (`console/`) and a Tauri desktop shell (`console/src-tauri/`). The service talks to isolated worker processes that hold the connectors.
+
+- Agent contracts: [REST OpenAPI v1](docs/contracts/rest-v1.openapi.json), [MCP 2025-11-25](docs/contracts/mcp-2025-11-25.md) and the [Python reference client](sdk/python/heimdall_client.py).
+- Connector authors: the [connector SDK contract](docs/contracts/connector-sdk-v1.md) and the [capability matrix](docs/connectors/README.md), with one sheet per connector.
+- Console and desktop: the [console guide](console/README.md).
+- Operations, backup and restore: the [operator guide](docs/operations/release-1.0.md).
+- Design history: the [development plan](docs/PLANO.md) and its numbered specs.
+
+### Run from source
 
 For the browser console, run `npm ci && npm run build` in `console/` before starting the gateway, then open `http://127.0.0.1:47821/console/` and sign in with the console password (the desktop app asks for it on first launch; `heimdall-service reset-password` clears a forgotten one). The [console guide](console/README.md) covers browser development, Tauri, scoped views, protected previews and reconnection. Docker Compose builds the console automatically.
 
@@ -70,7 +218,7 @@ docker compose --profile test up -d postgres-test
 
 The SQLite volume is persistent. Preserve the same `HEIMDALL_MASTER_KEY_B64` for every restart and restore; store it outside Compose and the database. The Compose service maps only host loopback port 47821. PostgreSQL is an external test target on host port 5433 and is never used for service metadata. Keep the test profile off production deployments.
 
-## Verify
+### Verify
 
 ```sh
 cargo fmt --all -- --check
