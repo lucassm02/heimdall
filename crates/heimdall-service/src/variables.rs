@@ -134,7 +134,10 @@ impl Store {
             .encrypt(&secret_id, value.as_bytes())
             .map_err(|_| StoreError::Unavailable)?;
         let mut db = self.db.connect().map_err(internal)?;
-        let tx = db.transaction().map_err(internal)?;
+        // Read-then-write: take the write lock up front, or a concurrent commit fails it with SQLITE_BUSY_SNAPSHOT.
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(internal)?;
         let open: i64 = tx
             .query_row(
                 "SELECT count(*) FROM connections WHERE id=?1 AND revoked_at IS NULL",

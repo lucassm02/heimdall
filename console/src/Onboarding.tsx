@@ -28,7 +28,7 @@ export function Onboarding({ token, connections, added, finish }: Props) {
           <p>Uma conexão aponta para um banco, API ou fila. Senhas e variáveis ficam no cofre; o agente vê só os nomes.</p>
           {active.length > 0 && <ul className="mini-list">{active.map(item => <li key={item.id}>{item.name} <span className="muted">{connectorName(item.kind)}</span></li>)}</ul>}
           <button className="button primary" onClick={() => setCreating(true)}>{active.length ? 'Nova conexão' : 'Criar conexão'}</button>
-          <p className="hint">Depois, em Conexões, cadastre as operações: a consulta exata que o agente pode pedir.</p>
+          <p className="hint">O agente monta os comandos sozinho. Cada comando novo espera sua aprovação em Pedidos.</p>
         </>}
         {step === 1 && <>
           <h2>Conecte o Claude Code ou o Codex</h2>

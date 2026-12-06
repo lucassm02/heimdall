@@ -1,6 +1,6 @@
-# Heimdall 1.0 operator guide (release candidate)
+# Heimdall operator guide
 
-This guide describes the self-hosted release candidate. The exact image digest, installer checksums and publication decision must be recorded in the [release record](../implementation/13.md) before a 1.0 release is declared.
+This guide covers installing, backing up, restoring and reconciling a self-hosted Heimdall. Installer checksums are published with each [release](https://github.com/lucassm02/heimdall/releases).
 
 ## Clean install
 

@@ -236,9 +236,9 @@ textarea.code { font-size: 12px; line-height: 1.55; width: 100%; resize: vertica
 .toast button { border: 0; background: none; color: var(--muted); font-size: 16px; }
 
 /* Login */
-.login { min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; }
+.login { min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; background: radial-gradient(ellipse 60% 45% at 50% 32%, rgb(56 189 248 / 0.09), transparent 70%), var(--bg); }
 .login-card { width: min(360px, 100%); display: grid; gap: 14px; }
-.login-card .brand { padding: 0 0 6px; font-size: 15px; }
+.login-logo { display: block; width: min(340px, 100%); height: auto; margin: 0 auto 18px; }
 .login-card .button { width: 100%; padding: 7px; }
 
 /* Onboarding */

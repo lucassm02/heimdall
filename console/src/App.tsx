@@ -177,7 +177,7 @@ function Login({ signIn, wiped }: { signIn: (token: string) => void; wiped: () =
   }
   return <div className="login">
     <form className="login-card" onSubmit={submit}>
-      <div className="brand"><img src="/console/logo.png" alt="" width="28" height="28" /><span>Heimdall</span></div>
+      <img className="login-logo" src="/console/logo-horizontal.png" alt="Heimdall — AI Execution Gateway" width="720" height="259" />
       <label className="field"><span>Senha</span><input type="password" autoComplete="current-password" value={password} onChange={event => setPassword(event.target.value)} required autoFocus /></label>
       <button className="button primary" type="submit" disabled={busy}>{busy ? 'Entrando…' : 'Entrar'}</button>
       {error && <p role="alert" className="form-error">{error}</p>}
@@ -204,7 +204,7 @@ function CreatePassword({ signIn }: { signIn: (token: string) => void }) {
   }
   return <div className="login">
     <form className="login-card" onSubmit={submit}>
-      <div className="brand"><img src="/console/logo.png" alt="" width="28" height="28" /><span>Heimdall</span></div>
+      <img className="login-logo" src="/console/logo-horizontal.png" alt="Heimdall — AI Execution Gateway" width="720" height="259" />
       {bootstrap ? <>
         <p className="muted">Crie a senha que protege o console e o cofre deste computador.</p>
         <label className="field"><span>Senha</span><input type="password" autoComplete="new-password" minLength={8} value={password} onChange={event => setPassword(event.target.value)} required autoFocus /></label>

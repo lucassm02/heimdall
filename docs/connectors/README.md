@@ -1,10 +1,10 @@
-# Connector capability matrix (1.0 candidate)
+# Connector capability matrix
 
-Frozen for the release candidate: a change here needs a new contract revision. Each row summarises the linked sheet, which stays authoritative. "Local evidence" means a pinned fixture and a real-service test, not a hosted service.
+Frozen for 1.0: a change here needs a new contract revision. Each row summarises the linked sheet, which stays authoritative. "Local evidence" means a pinned fixture and a real-service test, not a hosted service.
 
 | Technology | Effect | Cancellation guarantee | Certification |
 | --- | --- | --- | --- |
-| PostgreSQL | Bounded reads, counts and grouped counts | See spec 03 | Local evidence |
+| PostgreSQL | Bounded reads, counts and grouped counts | Server-side cancel, confirmed | Local evidence |
 | [SQL Server](sql-server-http.md) | Bounded reads | Server Attention, connection verified reusable | Local evidence |
 | [HTTP](sql-server-http.md) | Declared requests; POST has uncertain outcome after dispatch | Local only | Local evidence |
 | [MySQL](mysql.md), [MariaDB](mariadb.md) | Bounded reads | Local only | Local evidence |

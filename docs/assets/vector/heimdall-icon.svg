@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 480" role="img" aria-label="Heimdall"><defs><mask id="gateway"><rect width="600" height="600" fill="white"/><path d="M337 442V402a27 27 0 0 1 54 0v40Z" fill="black"/></mask></defs><g transform="translate(-124,-18)" mask="url(#gateway)">
+<path fill="#83E4FF" d="M364 75 233 171 233 289 240 293 253 225 364 209Z"/>
+<path fill="#38BDF8" d="M364 75 493 171 493 289 487 294 475 225 364 209Z"/>
+<path fill="#50D2F2" d="M253 225 364 145 364 209Z"/>
+<path fill="#0D8BBD" d="M364 145 475 225 364 209Z"/>
+<path fill="#83E4FF" d="M364 228 332 246 364 264Z"/>
+<path fill="#38BDF8" d="M364 228 396 246 364 264Z"/>
+<path fill="#58D5F3" d="M257 242 321 287 321 356 261 379 261 310 257 301Z"/>
+<path fill="#1596C7" d="M471 242 406 287 406 356 467 379 467 310 471 301Z"/>
+<path fill="#1596C7" d="M261 308 292 360 261 375Z"/>
+<path fill="#075C8D" d="M467 308 436 360 467 375Z"/>
+<path fill="#83E4FF" d="M200 398 309 350 364 339 364 375 337 393 337 441 200 441Z"/>
+<path fill="#1596C7" d="M364 339 419 350 528 398 528 441 390 441 390 393 364 375Z"/>
+<path fill="#0D86AD" d="M200 419 309 372 309 441 200 441Z"/>
+<path fill="#075783" d="M419 372 528 419 528 441 419 441Z"/>
+<!-- central gateway is negative space, not a painted background -->
+<path fill="#69DBF1" fill-rule="evenodd" d="M309 361 364 339 364 375 A27 27 0 0 0 337 402 V441 H309Z"/>
+<path fill="#18A5D7" d="M364 339 419 361 419 441 H390 V402 A27 27 0 0 0 364 375Z"/>
+</g></svg>

@@ -8,6 +8,7 @@ const translations: Record<string, string> = {
   review_required: 'Revisão necessária', blocked: 'Bloqueado', authorized: 'Autorizado',
   cancellation_requested: 'Cancelamento solicitado', operator_decided: 'Decisão do operador',
   request_evaluated: 'Avaliado pela política', result_incomplete: 'Resultado incompleto',
+  job_queued: 'Na fila', job_reserved: 'Reservado por um worker', job_dispatched: 'Em execução no worker',
   dispatch_suspended: 'Execuções pausadas', dispatch_resumed: 'Execuções retomadas',
   low: 'baixo', medium: 'médio', high: 'alto', unclassified: 'não classificado',
   once: 'Uso único', temporary: 'Temporária', conditional: 'Condicional',
@@ -39,7 +40,8 @@ export function relative(value: string | number, now = Date.now() / 1000) {
 
 export function destination(endpoint: Connection['endpoint']) {
   const value = endpoint as Record<string, unknown>
-  if (typeof value.path === 'string' && !('host' in value)) return value.path
+  // A file path can be long; the file name and its folder are enough to recognise it.
+  if (typeof value.path === 'string' && !('host' in value)) return value.path.length > 48 ? `…/${value.path.split(/[\\/]/).slice(-2).join('/')}` : value.path
   const base = `${value.host}:${value.port}`
   if (typeof value.scheme === 'string') return `${value.scheme}://${base}${value.base_path ?? ''}`
   const place = value.database ?? value.keyspace ?? value.service ?? value.path ?? value.root
