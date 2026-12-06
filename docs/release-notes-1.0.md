@@ -7,9 +7,10 @@ A gateway between AI agents and your systems. Agents such as Claude Code and Cod
 ## Highlights
 
 - **Free-form commands on 23 connection kinds.** PostgreSQL, SQL Server, MySQL, MariaDB, Oracle, SQLite, Cassandra, MongoDB, Redis, Memcached, DynamoDB, Elasticsearch, OpenSearch, HTTP, GraphQL, SOAP, gRPC, S3, MinIO, SFTP, Kafka, RabbitMQ and SQS. Agents can read and write.
-- **Approval queue with exact rules.** Approve, deny, *Permitir sempre* or *Bloquear sempre*. Rules match one exact command, and they are listed in each connection's *Comandos* tab, where you can also register them ahead of time.
-- **Control after approval.** Allowed commands appear in the history, and anything running can be cancelled. *Pausar todas as execuções* stops everything.
+- **Approval queue with exact rules.** Approve, deny, *Always allow* or *Always block*. Rules match one exact command, and they are listed in each connection's *Commands* tab, where you can also register them ahead of time.
+- **Control after approval.** Allowed commands appear in the history, and anything running can be cancelled. *Pause all runs* stops everything.
 - **Encrypted vault and variables.** Passwords and named variables stay in the vault. Agents refer to variables by name only.
+- **Console in English, Portuguese or Spanish.** English by default; change it under *Settings → Language*.
 - **Desktop app for Windows and Linux.** Tray notifications for pending approvals, a password-protected console, and an optional network mode with an IP allowlist.
 - **MCP and REST.** Works with Claude Code, Codex, Claude Desktop, Cursor and others. Opt-in WSL compatibility registers Heimdall inside WSL with one click.
 

@@ -25,6 +25,6 @@ On first launch it creates the vault key and the administrator through the gatew
 
 The tray polls the gateway every five seconds. Each new request awaiting approval raises a native notification with the agent, operation, connection and the agent's declared purpose; failures raise one too. Parameter values are never put in notifications, because the notification centre keeps history and can show on the lock screen. The tray menu lists pending approvals; choosing one opens the console on that request (`#request=<id>`). Approval itself stays in the console. **Iniciar com o sistema** starts the app minimised at login.
 
-The gateway listens on `127.0.0.1:47821`, so local MCP clients use `http://127.0.0.1:47821/mcp` with an access token created in **Configurações → Tokens de acesso**. On Windows the gateway confines each worker in a Job Object (committed-memory cap, 30 s of user CPU, no child processes, terminated with the gateway) in place of Unix `setrlimit`.
+The gateway listens on `127.0.0.1:47821`, so local MCP clients use `http://127.0.0.1:47821/mcp` with an access token created in **Settings → Access tokens**. On Windows the gateway confines each worker in a Job Object (committed-memory cap, 30 s of user CPU, no child processes, terminated with the gateway) in place of Unix `setrlimit`.
 
 For development, stage the two binaries as `src-tauri/binaries/heimdall-{service,worker}-<target-triple>[.exe]` and run `cargo tauri dev` from `console/`. The Linux compile gate needs WebKitGTK 4.1 and the AppIndicator development packages.

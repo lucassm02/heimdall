@@ -28,7 +28,7 @@
 The agent writes the SQL query, HTTP call or Redis command it needs. Heimdall holds it and shows it to you exactly as written, with the reason the agent gave. It runs only after you approve, with credentials from an encrypted vault the agent never sees. Every run is recorded, and you can cancel anything while it runs.
 
 <p align="center">
-  <img src="docs/assets/screenshots/requests.png" alt="The Pedidos screen with three commands waiting for approval: a Redis DEL, a POST to a payments API and an UPDATE on a production PostgreSQL database" width="900">
+  <img src="docs/assets/screenshots/requests.png" alt="The Requests screen with three commands waiting for approval: a Redis DEL, a POST to a payments API and an UPDATE on a production PostgreSQL database" width="900">
 </p>
 
 <table>
@@ -38,7 +38,7 @@ The agent writes the SQL query, HTTP call or Redis command it needs. Heimdall ho
     <td width="33%" valign="top"><h3>⏹️ You can stop it</h3>Anything running can be cancelled, and one button pauses every execution.</td>
   </tr>
   <tr>
-    <td valign="top"><h3>✅ Decide once</h3><em>Permitir sempre</em> and <em>Bloquear sempre</em> remember one exact command, so trusted work stops asking.</td>
+    <td valign="top"><h3>✅ Decide once</h3><em>Always allow</em> and <em>Always block</em> remember one exact command, so trusted work stops asking.</td>
     <td valign="top"><h3>🔌 23 kinds of connection</h3>SQL, NoSQL, search, REST, GraphQL, SOAP, gRPC, S3, SFTP, Kafka, RabbitMQ and SQS, reading and writing.</td>
     <td valign="top"><h3>📜 Everything on record</h3>Who asked, who approved, what ran and what came back, on your own machine.</td>
   </tr>
@@ -61,7 +61,7 @@ Heimdall is the third option. The agent has **full freedom to write any command*
   ┌──────────────────────────── Heimdall ────────────────────────────┐
   │  1. Always blocked?  ─────────────────────────►  denied at once  │
   │  2. Always allowed?  ─────────────────────────►  runs at once    │
-  │  3. Otherwise waits in Pedidos until you approve or deny it      │
+  │  3. Otherwise waits in Requests until you approve or deny it     │
   │  4. Runs in an isolated worker with the vault credentials        │
   │  5. Records who asked, who approved, what ran and what came back │
   └──────────────────────────────────────────────────────────────────┘
@@ -81,7 +81,7 @@ The agent lists the connections it may use with `heimdall_list_connections`, the
 ```jsonc
 // heimdall_run_command, as sent by the agent
 {
-  "connection_id": "…",            // "Pedidos — produção" (PostgreSQL)
+  "connection_id": "…",            // "Orders — production" (PostgreSQL)
   "command": {
     "statement": "UPDATE orders\nSET status = 'refunded', refunded_at = now()\nWHERE id = 48213 AND customer_id = 1907"
   },
@@ -91,38 +91,38 @@ The agent lists the connections it may use with `heimdall_list_connections`, the
 
 ```jsonc
 {
-  "connection_id": "…",            // "API de pagamentos" (REST)
+  "connection_id": "…",            // "Payments API" (REST)
   "command": {
     "method": "POST",
     "path": "/refunds",
     "headers": { "Authorization": { "$var": "PAYMENTS_API_KEY" } },   // filled in by Heimdall, never shown to the agent
     "body": "{\"order_id\": 48213, \"amount\": 189.90, \"reason\": \"SUP-1204\"}"
   },
-  "purpose": "Refund R$ 189.90 of order 48213 at the payment gateway."
+  "purpose": "Refund $189.90 for order 48213 in the payment gateway."
 }
 ```
 
 ### 2. You review exactly what will run
 
-All three land under **Pedidos**, and the desktop app raises a notification. Open one to see the full command, the connection, the risk and the timeline. Then choose:
+All three land under **Requests**, and the desktop app raises a notification. Open one to see the full command, the connection, the risk and the timeline. Then choose:
 
 | Button | What happens |
 | --- | --- |
-| **Aprovar** | Runs this request once |
-| **Permitir sempre** | Runs it and remembers this exact command: next time it runs without asking |
-| **Recusar** | Denies this request once |
-| **Bloquear sempre** | Denies it and refuses this exact command from now on |
+| **Approve** | Runs this request once |
+| **Always allow** | Runs it and remembers this exact command: next time it runs without asking |
+| **Deny** | Denies this request once |
+| **Always block** | Denies it and refuses this exact command from now on |
 
 <p align="center">
-  <img src="docs/assets/screenshots/request-review.png" alt="A pending UPDATE on the production orders table, with the buttons Aprovar, Permitir sempre, Recusar and Bloquear sempre" width="900">
+  <img src="docs/assets/screenshots/request-review.png" alt="A pending UPDATE on the production orders table, with the buttons Approve, Always allow, Deny and Always block" width="900">
 </p>
 
 ### 3. It runs, and you can still stop it
 
-An approved command goes to an isolated worker. While it runs it stays under **Executando**, with a **Cancelar** button, even when it was allowed for good.
+An approved command goes to an isolated worker. While it runs it stays under **Running**, with a **Cancel** button, even when it was allowed for good.
 
 <p align="center">
-  <img src="docs/assets/screenshots/running.png" alt="A long SELECT running, with a Cancelar button" width="900">
+  <img src="docs/assets/screenshots/running.png" alt="A long query running, with a Cancel button" width="900">
 </p>
 
 ### 4. The agent gets the result, and you get the record
@@ -137,8 +137,8 @@ The agent reads the rows with `heimdall_get_result_page`, page by page and withi
 // heimdall_get_result_page (abridged)
 {
   "rows": [
-    { "name": "Eduarda Lima",   "city": "São Paulo",      "pedidos": 15, "total": 8428.5 },
-    { "name": "Henrique Dias",  "city": "Belo Horizonte", "pedidos": 14, "total": 8106.6 }
+    { "name": "Emma Walsh",  "city": "Austin", "orders": 15, "total": 8428.5 },
+    { "name": "Henry Patel", "city": "Boston", "orders": 14, "total": 8106.6 }
   ],
   "coverage": { "partial": false, "truncated": false, "emitted_rows": 5, "stored_rows": 5 },
   "next_cursor": null
@@ -147,7 +147,7 @@ The agent reads the rows with `heimdall_get_result_page`, page by page and withi
 
 ### 5. Decide once for commands you trust
 
-Each connection has a **Comandos** tab with every command you allowed or blocked for good. You can remove a rule at any time, or register commands ahead of time, before the agent ever asks.
+Each connection has a **Commands** tab with every command you allowed or blocked for good. You can remove a rule at any time, or register commands ahead of time, before the agent ever asks.
 
 <table>
   <tr>
@@ -165,9 +165,10 @@ Rules match **one exact command**. `SELECT … LIMIT 5` being allowed says nothi
 ## What Heimdall can do
 
 **Approval**
-- **One queue for everything.** Every command shows up under **Pedidos** with the exact text, the connection, the agent and the reason it gave. Filter by state, connection or agent.
+- **One queue for everything.** Every command shows up under **Requests** with the exact text, the connection, the agent and the reason it gave. Filter by state, connection or agent.
 - **Exact allow and block rules,** created from a request or registered ahead of time.
-- **Control after approval.** Allowed commands still appear in the history, anything running can be cancelled, and **Pausar todas as execuções** stops everything at once.
+- **Control after approval.** Allowed commands still appear in the history, anything running can be cancelled, and **Pause all runs** stops everything at once.
+- **English, Portuguese or Spanish.** The console starts in English; pick another language under **Settings → Language**.
 - **Desktop notifications.** The app stays in the system tray and tells you when a request is waiting. Clicking the notification opens that request.
 
 **Connections**
@@ -232,18 +233,18 @@ The console lives at `http://127.0.0.1:47821/console/`. Closing the window keeps
 
 ### 3. Add a connection
 
-Go to **Conexões → Nova conexão**, pick the service, fill in the address and credentials, and test the connection.
+Go to **Connections → New connection**, pick the service, fill in the address and credentials, and test the connection.
 
 <p align="center">
-  <img src="docs/assets/screenshots/new-connection.png" alt="The Nova conexão dialog listing relational databases, NoSQL and search services and APIs" width="900">
+  <img src="docs/assets/screenshots/new-connection.png" alt="The New connection dialog listing relational databases, NoSQL and search services and APIs" width="900">
 </p>
 
 ### 4. Connect your agent
 
-In **Configurações → Tokens de acesso**, create a token for the agent. The console then shows the exact setup command for Claude Code, Codex and other clients, with the token already filled in.
+In **Settings → Access tokens**, create a token for the agent. The console then shows the exact setup command for Claude Code, Codex and other clients, with the token already filled in.
 
 <p align="center">
-  <img src="docs/assets/screenshots/settings.png" alt="Configurações with two access tokens and the Claude Code setup command" width="900">
+  <img src="docs/assets/screenshots/settings.png" alt="Settings with the language choice, two access tokens and the Claude Code setup command" width="900">
 </p>
 
 For Claude Code:
@@ -260,7 +261,7 @@ url = "http://127.0.0.1:47821/mcp"
 bearer_token_env_var = "HEIMDALL_AGENT_TOKEN"
 ```
 
-**Using WSL?** Enable **Configurações → Habilitar compatibilidade com WSL** and click **Configurar no WSL**. Heimdall registers itself in Claude Code and Codex inside WSL through `heimdall-service.exe mcp-stdio`, with no network setup.
+**Using WSL?** Enable **Settings → Enable WSL compatibility** and click **Set up in WSL**. Heimdall registers itself in Claude Code and Codex inside WSL through `heimdall-service.exe mcp-stdio`, with no network setup.
 
 ### 5. Ask
 
@@ -270,18 +271,19 @@ Try *"How many orders are still open in the staging database?"* and approve the 
 
 | You want to… | Do this |
 | --- | --- |
-| Approve or deny a command | **Pedidos → Aguardando você**, then *Aprovar* or *Recusar* |
-| Stop being asked about a command | Choose **Permitir sempre** when you approve it |
-| Make sure a command never runs | Choose **Bloquear sempre**, or register it in the connection's **Comandos** tab |
-| Allow a command before the agent asks | Connection → **Comandos → Cadastrar comando** |
-| Stop something that's running | **Pedidos → Executando → Cancelar** |
-| See what ran and who approved it | **Pedidos → Concluídos**, then open the request |
-| Give the agent a secret without showing it | Connection → **Variáveis**, then tell the agent the variable's name |
-| Cut an agent's access | **Configurações → Tokens de acesso → Revogar** |
-| Stop all execution right away | **Configurações → Pausar todas as execuções** |
+| Approve or deny a command | **Requests → Waiting for you**, then *Approve* or *Deny* |
+| Stop being asked about a command | Choose **Always allow** when you approve it |
+| Make sure a command never runs | Choose **Always block**, or register it in the connection's **Commands** tab |
+| Allow a command before the agent asks | Connection → **Commands → Add command** |
+| Stop something that's running | **Requests → Running → Cancel** |
+| See what ran and who approved it | **Requests → Completed**, then open the request |
+| Give the agent a secret without showing it | Connection → **Variables**, then tell the agent the variable's name |
+| Cut an agent's access | **Settings → Access tokens → Revoke** |
+| Change the console language | **Settings → Language** |
+| Stop all execution right away | **Settings → Pause all runs** |
 
 <p align="center">
-  <img src="docs/assets/screenshots/rule-form.png" alt="Registering a command ahead of time, with Permitir sempre or Bloquear sempre" width="900">
+  <img src="docs/assets/screenshots/rule-form.png" alt="Registering a command ahead of time, with Always allow or Always block" width="900">
 </p>
 
 ## MCP tools
@@ -307,7 +309,7 @@ Try *"How many orders are still open in the staging database?"* and approve the 
 
 **Does the agent need to know SQL or the API?** It writes the command itself, as it would in a terminal. `heimdall_list_connections` tells it which fields each kind of connection expects.
 
-**What if I approve something by mistake?** Cancel it under **Executando**. For good measure, use **Bloquear sempre** on it, and pause everything from **Configurações** if needed.
+**What if I approve something by mistake?** Cancel it under **Running**. For good measure, use **Always block** on it, and pause everything from **Settings** if needed.
 
 **Can I use Heimdall without the desktop app?** Yes. Run `heimdall-service` directly, or use Docker Compose. See [For developers](#for-developers).
 

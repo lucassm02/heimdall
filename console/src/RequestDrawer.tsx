@@ -4,11 +4,12 @@ import { connectorName } from './connectors'
 import { command, date, destination, label, relative, short } from './format'
 import { Badge, CommandView, Parameters } from './ui'
 import { commandSummary, commandText } from './commands'
+import { t } from './i18n'
 
 const cancellation = (kind?: string) => kind === 'postgres' || kind === 'sql_server'
-  ? 'O banco confirma a interrupção.'
-  : kind === 'sqlite' ? 'O motor SQLite interrompe a consulta local antes de confirmar.'
-    : 'A entrega local é interrompida; a execução remota pode continuar.'
+  ? t('The database confirms the stop.')
+  : kind === 'sqlite' ? t('The SQLite engine stops the local query before confirming.')
+    : t('Local delivery stops; the remote run may continue.')
 
 type Props = { token: string; id: string; connections: Connection[]; canDecide: boolean; close: () => void; changed: () => void; notify: (message: string) => void }
 
@@ -39,7 +40,7 @@ export function RequestDrawer({ token, id, connections, canDecide, close, change
         if (!controller.signal.aborted) setPreview(page)
       } else setPreview(null)
     }
-    void load().catch(() => notify('Não foi possível carregar o pedido.'))
+    void load().catch(() => notify(t('Could not load the request.')))
     const listen = async () => {
       while (!controller.signal.aborted) {
         try { await followProgress(token, id, last, event => { if (event.sequence > last) { last = event.sequence; void load().then(changed).catch(() => {}) } }, controller.signal) }
@@ -64,15 +65,15 @@ export function RequestDrawer({ token, id, connections, canDecide, close, change
   const act = async (path: string, message: string) => {
     setBusy(true)
     try { await post(token, `/v1/requests/${id}/${path}`); notify(message) }
-    catch { notify('Este pedido já mudou de estado. Os dados foram atualizados.') }
+    catch { notify(t('This request already changed state. The data was refreshed.')) }
     finally { setBusy(false); setDetail(await api<RequestDetail>(token, `/v1/console/requests/${id}`).catch(() => null)); changed() }
   }
 
   return <div className="scrim" onMouseDown={close}>
-    <aside className="drawer" role="dialog" aria-modal="true" aria-label="Detalhes do pedido" onMouseDown={event => event.stopPropagation()}>
+    <aside className="drawer" role="dialog" aria-modal="true" aria-label={t('Request details')} onMouseDown={event => event.stopPropagation()}>
       <header className="drawer-head">
-        <div>{detail && <Badge state={detail.state} />}<h2>{detail ? (detail.command ? `Comando em ${detail.connection_name}` : detail.operation_name) : 'Carregando…'}</h2>{detail && <p className="muted">{detail.agent_name} · {relative(detail.created_at)}</p>}</div>
-        <button className="close" onClick={close} aria-label="Fechar detalhes">×</button>
+        <div>{detail && <Badge state={detail.state} />}<h2>{detail ? (detail.command ? t('Command on {connection}', { connection: detail.connection_name }) : detail.operation_name) : t('Loading…')}</h2>{detail && <p className="muted">{detail.agent_name} · {relative(detail.created_at)}</p>}</div>
+        <button className="close" onClick={close} aria-label={t('Close details')}>×</button>
       </header>
       {detail && <div className="drawer-body">
         {detail.purpose && <blockquote className="purpose">{detail.purpose}</blockquote>}
@@ -81,26 +82,26 @@ export function RequestDrawer({ token, id, connections, canDecide, close, change
           <Parameters values={detail.parameters} />
         </>}
         {detail.state === 'awaiting_approval' && canDecide && <div className="decision-bar">
-          <p>Decisão válida até {date(detail.decision_valid_until_epoch)}.</p>
-          <div className="actions"><button className="button approve" disabled={busy} onClick={() => void act('approve', `Aprovado: ${title}`)}>Aprovar</button>{detail.command && <button className="button" disabled={busy} title="Aprova agora e não pergunta mais por este comando exato" onClick={() => void act('approve?always=true', 'Permitido sempre. Esse comando não vai mais pedir aprovação.')}>Permitir sempre</button>}<button className="button deny" disabled={busy} onClick={() => void act('deny', `Recusado: ${title}`)}>Recusar</button>{detail.command && <button className="button ghost" disabled={busy} title="Recusa e bloqueia este comando exato daqui em diante" onClick={() => void act('deny?always=true', 'Bloqueado sempre.')}>Bloquear sempre</button>}</div>
+          <p>{t('Decision valid until {date}.', { date: date(detail.decision_valid_until_epoch) })}</p>
+          <div className="actions"><button className="button approve" disabled={busy} onClick={() => void act('approve', t('Approved: {title}', { title }))}>{t('Approve')}</button>{detail.command && <button className="button" disabled={busy} title={t('Approves now and stops asking about this exact command')} onClick={() => void act('approve?always=true', t('Always allowed. This command will not ask for approval again.'))}>{t('Always allow')}</button>}<button className="button deny" disabled={busy} onClick={() => void act('deny', t('Denied: {title}', { title }))}>{t('Deny')}</button>{detail.command && <button className="button ghost" disabled={busy} title={t('Denies and blocks this exact command from now on')} onClick={() => void act('deny?always=true', t('Always blocked.'))}>{t('Always block')}</button>}</div>
         </div>}
         {['queued', 'executing'].includes(detail.state) && <div className="decision-bar">
-          <p>Executando. {cancellation(kind)}</p>
-          <button className="button ghost" disabled={busy} onClick={() => void act('cancel', 'Cancelamento solicitado.')}>Cancelar execução</button>
+          <p>{t('Running.')} {cancellation(kind)}</p>
+          <button className="button ghost" disabled={busy} onClick={() => void act('cancel', t('Cancellation requested.'))}>{t('Cancel run')}</button>
         </div>}
-        {events.some(event => event.kind === 'cancellation_requested') && detail.state !== 'cancelled_confirmed' && <p className="warning">Cancelamento solicitado; aguardando confirmação do destino.</p>}
+        {events.some(event => event.kind === 'cancellation_requested') && detail.state !== 'cancelled_confirmed' && <p className="warning">{t('Cancellation requested; waiting for the target to confirm.')}</p>}
 
         <dl className="detail-grid">
-          <Detail title="Conexão" value={`${connectorName(kind ?? '')} · ${destination(detail.endpoint)}`} />
-          <Detail title="Risco" value={label(detail.risk.level)} />
-          {!detail.command && <Detail title="Regra da política" value={label(detail.rule_class)} />}
-          {!detail.command && <Detail title="Revisão da operação" value={`${detail.revision} · política v${detail.policy_version}`} />}
-          <Detail title="Sessão do agente" value={short(detail.session_id)} />
+          <Detail title={t('Connection')} value={`${connectorName(kind ?? '')} · ${destination(detail.endpoint)}`} />
+          <Detail title={t('Risk')} value={label(detail.risk.level)} />
+          {!detail.command && <Detail title={t('Policy rule')} value={label(detail.rule_class)} />}
+          {!detail.command && <Detail title={t('Operation revision')} value={`${detail.revision} · ${t('policy v{version}', { version: detail.policy_version })}`} />}
+          <Detail title={t('Agent session')} value={short(detail.session_id)} />
         </dl>
-        {detail.risk.reasons.length > 0 && <section className="detail-section"><h3>Por que este risco</h3><ul className="reasons">{detail.risk.reasons.map(reason => <li key={reason}>{label(reason)}</li>)}</ul></section>}
-        <section className="detail-section"><h3>Linha do tempo</h3><ol className="timeline">{events.map(event => <li key={event.id}><strong>{label(event.kind)}</strong><small>{date(event.occurred_at)}</small></li>)}</ol></section>
-        {preview && <section className="detail-section"><h3>Resultado entregue ao agente</h3><p className="muted">{preview.coverage.partial ? 'Cobertura parcial' : 'Cobertura completa'} · {preview.coverage.stored_rows} linhas · {preview.budget.bytes} bytes</p><pre className="preview">{JSON.stringify(preview.rows, null, 2)}</pre>{preview.next_cursor && <small className="muted">Há mais páginas disponíveis.</small>}</section>}
-        <p className="correlation">Correlação {detail.correlation_id}</p>
+        {detail.risk.reasons.length > 0 && <section className="detail-section"><h3>{t('Why this risk')}</h3><ul className="reasons">{detail.risk.reasons.map(reason => <li key={reason}>{label(reason)}</li>)}</ul></section>}
+        <section className="detail-section"><h3>{t('Timeline')}</h3><ol className="timeline">{events.map(event => <li key={event.id}><strong>{label(event.kind)}</strong><small>{date(event.occurred_at)}</small></li>)}</ol></section>
+        {preview && <section className="detail-section"><h3>{t('Result delivered to the agent')}</h3><p className="muted">{preview.coverage.partial ? t('Partial coverage') : t('Full coverage')} · {t('{count} rows', { count: preview.coverage.stored_rows })} · {preview.budget.bytes} bytes</p><pre className="preview">{JSON.stringify(preview.rows, null, 2)}</pre>{preview.next_cursor && <small className="muted">{t('More pages are available.')}</small>}</section>}
+        <p className="correlation">{t('Correlation')} {detail.correlation_id}</p>
       </div>}
     </aside>
   </div>

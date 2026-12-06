@@ -5,6 +5,7 @@ import { Onboarding } from './Onboarding'
 import { RequestDrawer } from './RequestDrawer'
 import { Requests } from './Requests'
 import { Settings } from './Settings'
+import { t } from './i18n'
 import { Icon } from './ui'
 import './App.css'
 
@@ -69,7 +70,7 @@ function App() {
       waiting.forEach(row => {
         if (seen.current.has(row.id)) return
         seen.current.add(row.id)
-        if (updatedAt !== null && document.hidden && typeof Notification !== 'undefined' && Notification.permission === 'granted') new Notification(`Aprovação pendente · ${row.agent_name}`, { body: `${row.operation_name} em ${row.connection_name}`, tag: row.id })
+        if (updatedAt !== null && document.hidden && typeof Notification !== 'undefined' && Notification.permission === 'granted') new Notification(t('Approval pending · {agent}', { agent: row.agent_name }), { body: t('{operation} on {connection}', { operation: row.operation_name, connection: row.connection_name }), tag: row.id })
       })
       setPending(waiting); setRows(recent); setUpdatedAt(Date.now()); setOffline(false)
     } catch { setOffline(true) }
@@ -117,18 +118,18 @@ function App() {
   if (!token) return passwordSet ? <Login signIn={signIn} wiped={() => setPasswordSet(false)} /> : <CreatePassword signIn={value => { setPasswordSet(true); signIn(value) }} />
 
   const nav: { id: View; title: string; icon: 'inbox' | 'plug' | 'settings'; count?: number }[] = [
-    { id: 'requests', title: 'Pedidos', icon: 'inbox', count: pending.length },
-    { id: 'connections', title: 'Conexões', icon: 'plug' },
-    { id: 'settings', title: 'Configurações', icon: 'settings' },
+    { id: 'requests', title: t('Requests'), icon: 'inbox', count: pending.length },
+    { id: 'connections', title: t('Connections'), icon: 'plug' },
+    { id: 'settings', title: t('Settings'), icon: 'settings' },
   ]
   return <div className={`shell ${collapsed ? 'collapsed' : ''}`}>
     <aside className="rail">
       <div className="brand"><img src="/console/logo.png" alt="" width="22" height="22" /><span className="nav-label">Heimdall</span></div>
-      <nav aria-label="Navegação principal">{nav.map(item => <button key={item.id} className={`nav ${view === item.id ? 'active' : ''}`} data-tip={item.count ? `${item.title} · ${item.count} aguardando` : item.title} aria-current={view === item.id ? 'page' : undefined} onClick={() => setView(item.id)}>
-        <Icon name={item.icon} /><span className="nav-label">{item.title}</span>{item.count ? <span className="nav-count" aria-label={`${item.count} aguardando`}>{item.count}</span> : null}
+      <nav aria-label={t('Main navigation')}>{nav.map(item => <button key={item.id} className={`nav ${view === item.id ? 'active' : ''}`} data-tip={item.count ? `${item.title} · ${t('{count} waiting', { count: item.count })}` : item.title} aria-current={view === item.id ? 'page' : undefined} onClick={() => setView(item.id)}>
+        <Icon name={item.icon} /><span className="nav-label">{item.title}</span>{item.count ? <span className="nav-count" aria-label={t('{count} waiting', { count: item.count })}>{item.count}</span> : null}
       </button>)}</nav>
-      <button className="nav nav-toggle" data-tip={`Expandir menu (${SHORTCUT})`} aria-expanded={!collapsed} onClick={toggleRail}><Icon name={collapsed ? 'expand' : 'collapse'} /><span className="nav-label">{collapsed ? 'Expandir menu' : 'Recolher menu'}</span><kbd className="nav-kbd">{SHORTCUT}</kbd></button>
-      <button className="nav" data-tip="Sair" onClick={signOut}><Icon name="logout" /><span className="nav-label">Sair</span></button>
+      <button className="nav nav-toggle" data-tip={`${t('Expand menu')} (${SHORTCUT})`} aria-expanded={!collapsed} onClick={toggleRail}><Icon name={collapsed ? 'expand' : 'collapse'} /><span className="nav-label">{collapsed ? t('Expand menu') : t('Collapse menu')}</span><kbd className="nav-kbd">{SHORTCUT}</kbd></button>
+      <button className="nav" data-tip={t('Sign out')} onClick={signOut}><Icon name="logout" /><span className="nav-label">{t('Sign out')}</span></button>
     </aside>
     <main className="main">
       {view === 'requests' && <Requests token={token} rows={rows} pending={pending} connections={connections} updatedAt={updatedAt} offline={offline} canDecide={canDecide} open={setSelected} refresh={poke} notify={notify} setup={() => setGuide(true)} />}
@@ -137,7 +138,7 @@ function App() {
     </main>
     {selected && <RequestDrawer key={selected} token={token} id={selected} connections={connections} canDecide={canDecide} close={closeRequest} changed={poke} notify={notify} />}
     {guide && <Onboarding token={token} connections={connections} added={record => setConnections(current => [...current, record])} finish={finishGuide} />}
-    <div className="toast-region" role="status" aria-live="polite">{toast && <div className="toast">{toast}<button onClick={() => setToast('')} aria-label="Fechar aviso">×</button></div>}</div>
+    <div className="toast-region" role="status" aria-live="polite">{toast && <div className="toast">{toast}<button onClick={() => setToast('')} aria-label={t('Close notice')}>×</button></div>}</div>
   </div>
 }
 
@@ -158,13 +159,13 @@ function Login({ signIn, wiped }: { signIn: (token: string) => void; wiped: () =
   // Explain the lockout and warn before the erase threshold, from the server's count.
   const explain = useCallback(async (wrong: boolean) => {
     const state = await signInState().catch(() => null)
-    if (!state) { if (wrong) setError('Senha incorreta.'); return }
+    if (!state) { if (wrong) setError(t('Wrong password.')); return }
     if (!state.password_set) { wiped(); return }
     setHint(state.hint)
     const left = state.wipe_after === null ? null : state.wipe_after - state.failed_attempts
     const parts = [
-      state.retry_after ? `Muitas tentativas. Tente de novo em ${minutes(state.retry_after)} min.` : wrong ? 'Senha incorreta.' : '',
-      left !== null && state.failed_attempts > 0 && left <= 3 ? `Mais ${left} ${left === 1 ? 'tentativa errada apaga' : 'tentativas erradas apagam'} todos os dados do Heimdall.` : '',
+      state.retry_after ? t('Too many attempts. Try again in {minutes} min.', { minutes: minutes(state.retry_after) }) : wrong ? t('Wrong password.') : '',
+      left !== null && state.failed_attempts > 0 && left <= 3 ? (left === 1 ? t('One more wrong attempt erases all Heimdall data.') : t('{count} more wrong attempts erase all Heimdall data.', { count: left })) : '',
     ]
     setError(parts.filter(Boolean).join(' '))
   }, [wiped])
@@ -178,11 +179,11 @@ function Login({ signIn, wiped }: { signIn: (token: string) => void; wiped: () =
   return <div className="login">
     <form className="login-card" onSubmit={submit}>
       <img className="login-logo" src="/console/logo-horizontal.png" alt="Heimdall — AI Execution Gateway" width="720" height="259" />
-      <label className="field"><span>Senha</span><input type="password" autoComplete="current-password" value={password} onChange={event => setPassword(event.target.value)} required autoFocus /></label>
-      <button className="button primary" type="submit" disabled={busy}>{busy ? 'Entrando…' : 'Entrar'}</button>
+      <label className="field"><span>{t('Password')}</span><input type="password" autoComplete="current-password" value={password} onChange={event => setPassword(event.target.value)} required autoFocus /></label>
+      <button className="button primary" type="submit" disabled={busy}>{busy ? t('Signing in…') : t('Sign in')}</button>
       {error && <p role="alert" className="form-error">{error}</p>}
-      {hint && (showHint ? <p className="hint">Dica: {hint}</p> : <button type="button" className="link hint" onClick={() => setShowHint(true)}>Mostrar dica</button>)}
-      <details className="help"><summary>Esqueci a senha</summary><p>Feche o app Heimdall e rode <code>heimdall-service reset-password</code> com a mesma pasta de dados. Ao abrir o app de novo, ele pede uma senha nova. Suas conexões e variáveis continuam salvas.</p></details>
+      {hint && (showHint ? <p className="hint">{t('Hint: {hint}', { hint })}</p> : <button type="button" className="link hint" onClick={() => setShowHint(true)}>{t('Show hint')}</button>)}
+      <details className="help"><summary>{t('Forgot the password')}</summary><p>{t('Close the Heimdall app and run heimdall-service reset-password with the same data folder. When you open the app again, it asks for a new password. Your connections and variables stay saved.')}</p></details>
     </form>
   </div>
 }
@@ -196,23 +197,23 @@ function CreatePassword({ signIn }: { signIn: (token: string) => void }) {
   const [busy, setBusy] = useState(false)
   const submit = async (event: FormEvent) => {
     event.preventDefault()
-    if (password !== confirm) { setError('As senhas não conferem.'); return }
+    if (password !== confirm) { setError(t('The passwords do not match.')); return }
     setBusy(true); setError('')
     try { await post(bootstrap, '/v1/console/password', { new_password: password, hint }); signIn(await signInWith(password)) }
-    catch { setError('Não foi possível salvar a senha. Use pelo menos 8 caracteres e uma dica que não contenha a senha.') }
+    catch { setError(t('Could not save the password. Use at least 8 characters and a hint that does not contain the password.')) }
     finally { setBusy(false) }
   }
   return <div className="login">
     <form className="login-card" onSubmit={submit}>
       <img className="login-logo" src="/console/logo-horizontal.png" alt="Heimdall — AI Execution Gateway" width="720" height="259" />
       {bootstrap ? <>
-        <p className="muted">Crie a senha que protege o console e o cofre deste computador.</p>
-        <label className="field"><span>Senha</span><input type="password" autoComplete="new-password" minLength={8} value={password} onChange={event => setPassword(event.target.value)} required autoFocus /></label>
-        <label className="field"><span>Confirme a senha</span><input type="password" autoComplete="new-password" minLength={8} value={confirm} onChange={event => setConfirm(event.target.value)} required /></label>
-        <label className="field"><span>Dica da senha <span className="muted">(opcional)</span></span><input maxLength={100} autoComplete="off" value={hint} onChange={event => setHint(event.target.value)} /><small className="hint">Aparece na tela de login para qualquer pessoa. Não escreva a senha nem parte dela.</small></label>
-        <button className="button primary" type="submit" disabled={busy}>{busy ? 'Salvando…' : 'Criar senha'}</button>
+        <p className="muted">{t('Create the password that protects the console and the vault on this computer.')}</p>
+        <label className="field"><span>{t('Password')}</span><input type="password" autoComplete="new-password" minLength={8} value={password} onChange={event => setPassword(event.target.value)} required autoFocus /></label>
+        <label className="field"><span>{t('Confirm the password')}</span><input type="password" autoComplete="new-password" minLength={8} value={confirm} onChange={event => setConfirm(event.target.value)} required /></label>
+        <label className="field"><span>{t('Password hint')} <span className="muted">{t('(optional)')}</span></span><input maxLength={100} autoComplete="off" value={hint} onChange={event => setHint(event.target.value)} /><small className="hint">{t('Shown to anyone on the sign-in screen. Do not write the password or any part of it.')}</small></label>
+        <button className="button primary" type="submit" disabled={busy}>{busy ? t('Saving…') : t('Create password')}</button>
         {error && <p role="alert" className="form-error">{error}</p>}
-      </> : <p className="muted">Abra o console pelo app Heimdall deste computador para criar a senha.</p>}
+      </> : <p className="muted">{t('Open the console from the Heimdall app on this computer to create the password.')}</p>}
     </form>
   </div>
 }
