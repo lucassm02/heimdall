@@ -21,6 +21,9 @@ pub struct SoapEndpoint {
     pub port: u16,
     pub path: String,
     pub username: Option<String>,
+    /// HTTPS instead of HTTP; absent means HTTP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub https: Option<bool>,
 }
 
 fn identifier(value: &str) -> bool {
@@ -52,7 +55,13 @@ impl SoapEndpoint {
             return None;
         }
         let host = crate::bracket(&self.host);
-        reqwest::Url::parse(&format!("http://{host}:{}{}", self.port, self.path)).ok()
+        reqwest::Url::parse(&format!(
+            "{}://{host}:{}{}",
+            crate::scheme(self.https),
+            self.port,
+            self.path
+        ))
+        .ok()
     }
 }
 
@@ -462,6 +471,7 @@ mod tests {
             .parse()
             .unwrap();
         let endpoint = SoapEndpoint {
+            https: None,
             host: "127.0.0.1".into(),
             port,
             path: "/soap".into(),

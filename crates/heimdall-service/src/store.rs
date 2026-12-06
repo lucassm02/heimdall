@@ -76,6 +76,9 @@ pub struct PgEndpoint {
     pub port: u16,
     pub database: String,
     pub username: String,
+    /// disable, prefer, require or verify-full; absent (older connections) means disable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssl_mode: Option<String>,
 }
 
 impl PgEndpoint {
@@ -87,7 +90,14 @@ impl PgEndpoint {
                     byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b':')
                 })
         }
-        field(&self.host) && field(&self.database) && field(&self.username) && self.port != 0
+        field(&self.host)
+            && field(&self.database)
+            && field(&self.username)
+            && self.port != 0
+            && self
+                .ssl_mode
+                .as_deref()
+                .is_none_or(|mode| heimdall_connectors::PG_SSL_MODES.contains(&mode))
     }
 }
 
@@ -702,7 +712,13 @@ impl Store {
         password: String,
         test_target: bool,
     ) -> Result<ConnectionRecord, StoreError> {
-        if !endpoint.valid() || !password.is_empty() {
+        // Without SASL there is nothing to keep, but the vault holds a value for every connection.
+        let secret = match (endpoint.authenticated(), password.is_empty()) {
+            (true, false) if password.len() <= 4096 => password,
+            (false, true) => "kafka-local-unauthenticated".into(),
+            _ => return Err(StoreError::Invalid),
+        };
+        if !endpoint.valid() {
             return Err(StoreError::Invalid);
         }
         self.create_secret_connection(
@@ -710,7 +726,7 @@ impl Store {
             name,
             "kafka",
             serde_json::to_value(endpoint).map_err(internal)?,
-            "kafka-local-unauthenticated".into(),
+            secret,
             test_target,
         )
     }
@@ -1468,6 +1484,7 @@ mod tests {
             port: 5432,
             database: "test".into(),
             username: "test".into(),
+            ssl_mode: None,
         };
         let connection = store
             .create_connection(&admin, "A's database".into(), endpoint, secret.into())

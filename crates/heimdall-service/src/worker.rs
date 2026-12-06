@@ -81,6 +81,7 @@ pub async fn run_read(binary: &Path, store: Arc<Store>, job: ReservedJob) -> io:
             port: endpoint.port,
             database: endpoint.database.clone(),
             username: endpoint.username.clone(),
+            ssl_mode: endpoint.ssl_mode.clone(),
             password: job.password.to_string(),
             template: serde_json::to_value(template).map_err(io::Error::other)?,
             parameters: job.parameters.clone(),
@@ -237,6 +238,11 @@ pub async fn run_read(binary: &Path, store: Arc<Store>, job: ReservedJob) -> io:
             correlation_id: job.correlation_id,
             attempt_id: job.attempt_id,
             endpoint: serde_json::to_value(endpoint).map_err(io::Error::other)?,
+            password: if endpoint.authenticated() {
+                job.password.to_string()
+            } else {
+                String::new()
+            },
             template: serde_json::to_value(template).map_err(io::Error::other)?,
             parameters: job.parameters.clone(),
             idempotency_key: job.idempotency_key.clone(),
@@ -543,6 +549,7 @@ impl WorkerProcess {
             port: endpoint.port,
             database: endpoint.database,
             username: endpoint.username,
+            ssl_mode: endpoint.ssl_mode,
             password: password.to_string(),
             template,
             parameters,

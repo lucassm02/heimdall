@@ -313,6 +313,7 @@ mod tests {
             port: 5432,
             database: "app".into(),
             username: "app".into(),
+            ssl_mode: None,
         };
         let connection = store
             .create_connection(&admin, "App (staging)".into(), endpoint, "pw".into())

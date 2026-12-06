@@ -12,7 +12,6 @@ use serde_json::{json, Map, Value};
 use std::{path::PathBuf, time::SystemTime};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::TcpStream,
     sync::watch,
     time::{timeout_at, Duration, Instant},
 };
@@ -158,7 +157,10 @@ pub struct CommandJob {
 }
 
 pub enum CommandError {
+    /// Heimdall stopped waiting; the target may still finish the command.
     Cancelled,
+    /// The target itself confirmed it stopped the command.
+    CancelledConfirmed,
     Failed(String),
 }
 
@@ -219,6 +221,16 @@ pub async fn run(job: CommandJob, mut cancel: watch::Receiver<bool>) -> Rows {
         return fail("O prazo do pedido já passou.");
     }
     let deadline = Instant::now() + Duration::from_secs((job.deadline_epoch - now) as u64);
+    // PostgreSQL gets the cancel itself and confirms it, instead of being abandoned.
+    if job.kind == "postgres" {
+        let statement = field(&job.command, "statement").unwrap_or("").to_owned();
+        return timeout_at(
+            deadline,
+            postgres(&job.endpoint, &job.secret, &statement, cancel),
+        )
+        .await
+        .unwrap_or_else(|_| fail("Tempo esgotado."));
+    }
     tokio::select! {
         result = timeout_at(deadline, dispatch(job, deadline)) => result.unwrap_or_else(|_| fail("Tempo esgotado.")),
         _ = async {
@@ -238,14 +250,6 @@ async fn dispatch(job: CommandJob, deadline: Instant) -> Rows {
     let command = &job.command;
     let secret = job.secret.clone();
     match job.kind.as_str() {
-        "postgres" => {
-            postgres(
-                &job.endpoint,
-                &secret,
-                field(command, "statement").unwrap_or(""),
-            )
-            .await
-        }
         "sql_server" => {
             sql_server(
                 endpoint(&job.endpoint)?,
@@ -307,7 +311,8 @@ async fn dispatch(job: CommandJob, deadline: Instant) -> Rows {
                 return fail("Conexão inválida.");
             }
             let base = format!(
-                "http://{}:{}",
+                "{}://{}:{}",
+                crate::scheme(endpoint.https),
                 crate::bracket(&endpoint.host),
                 endpoint.port
             );
@@ -322,7 +327,8 @@ async fn dispatch(job: CommandJob, deadline: Instant) -> Rows {
                 return fail("Conexão inválida.");
             }
             let url = format!(
-                "http://{}:{}",
+                "{}://{}:{}",
+                crate::scheme(endpoint.https),
                 crate::bracket(&endpoint.host),
                 endpoint.port
             );
@@ -345,7 +351,8 @@ async fn dispatch(job: CommandJob, deadline: Instant) -> Rows {
                 return fail("Conexão inválida.");
             }
             let url = format!(
-                "http://{}:{}",
+                "{}://{}:{}",
+                crate::scheme(endpoint.https),
                 crate::bracket(&endpoint.host),
                 endpoint.port
             );
@@ -363,18 +370,18 @@ async fn dispatch(job: CommandJob, deadline: Instant) -> Rows {
         "redis" => redis(endpoint(&job.endpoint)?, &secret, command).await,
         "memcached" => memcached(endpoint(&job.endpoint)?, command).await,
         "dynamodb" | "sqs" => {
-            let (host, port, region, key) = if job.kind == "sqs" {
+            let (host, port, region, key, https) = if job.kind == "sqs" {
                 let e: SqsEndpoint = endpoint(&job.endpoint)?;
                 if !e.valid() {
                     return fail("Conexão inválida.");
                 }
-                (e.host, e.port, e.region, e.access_key_id)
+                (e.host, e.port, e.region, e.access_key_id, e.https)
             } else {
                 let e: crate::dynamodb::DynamoEndpoint = endpoint(&job.endpoint)?;
                 if !e.valid() {
                     return fail("Conexão inválida.");
                 }
-                (e.host, e.port, e.region, e.access_key_id)
+                (e.host, e.port, e.region, e.access_key_id, e.https)
             };
             let action = field(command, "action").unwrap_or("");
             if !action.bytes().all(|b| b.is_ascii_alphanumeric()) {
@@ -391,7 +398,11 @@ async fn dispatch(job: CommandJob, deadline: Instant) -> Rows {
                 secret: secret.to_string(),
                 service,
             };
-            let base = format!("http://{}:{port}", crate::bracket(&host));
+            let base = format!(
+                "{}://{}:{port}",
+                crate::scheme(https),
+                crate::bracket(&host)
+            );
             let headers = json!({"content-type":"application/x-amz-json-1.0","x-amz-target":format!("{target}.{action}")});
             web(&base, &json!({"method":"POST","path":"/","body":serde_json::to_string(&command["payload"])?,"headers":headers}), None, Some(signing)).await
         }
@@ -400,7 +411,12 @@ async fn dispatch(job: CommandJob, deadline: Instant) -> Rows {
             if !e.valid() {
                 return fail("Conexão inválida.");
             }
-            let base = format!("http://{}:{}", crate::bracket(&e.host), e.port);
+            let base = format!(
+                "{}://{}:{}",
+                crate::scheme(e.https),
+                crate::bracket(&e.host),
+                e.port
+            );
             let signing = Signing {
                 region: e.region,
                 key: e.access_key_id,
@@ -427,7 +443,7 @@ async fn dispatch(job: CommandJob, deadline: Instant) -> Rows {
             tokio::task::spawn_blocking(move || sftp(endpoint, &secret, &command, timeout)).await?
         }
         "rabbitmq" => rabbitmq(endpoint(&job.endpoint)?, &secret, command).await,
-        "kafka" => kafka(endpoint(&job.endpoint)?, command, deadline).await,
+        "kafka" => kafka(endpoint(&job.endpoint)?, &secret, command, deadline).await,
         _ => fail("Este tipo de conexão não aceita comandos."),
     }
 }
@@ -440,9 +456,16 @@ struct PgEndpoint {
     port: u16,
     database: String,
     username: String,
+    #[serde(default)]
+    ssl_mode: Option<String>,
 }
 
-async fn postgres(value: &Value, password: &str, statement: &str) -> Rows {
+async fn postgres(
+    value: &Value,
+    password: &str,
+    statement: &str,
+    mut cancel: watch::Receiver<bool>,
+) -> Rows {
     let target: PgEndpoint = endpoint(value)?;
     if !crate::valid_host(&target.host) || target.port == 0 {
         return fail("Conexão inválida.");
@@ -454,26 +477,54 @@ async fn postgres(value: &Value, password: &str, statement: &str) -> Rows {
         .dbname(&target.database)
         .user(&target.username)
         .password(password)
+        .application_name("heimdall_worker")
         .connect_timeout(Duration::from_secs(5));
-    let (client, connection) = config
-        .connect(tokio_postgres::NoTls)
+    let client = crate::pg_connect(&mut config, target.ssl_mode.as_deref())
         .await
         .map_err(pg_error)?;
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
+    if *cancel.borrow_and_update() {
+        return Err(CommandError::CancelledConfirmed);
+    }
+    // Describing the statement runs nothing; it only tells each column's type, so
+    // numbers and booleans come back as JSON values. Several statements can't be
+    // described, and their cells stay text.
+    let types: Vec<tokio_postgres::types::Type> = match client.prepare(statement).await {
+        Ok(prepared) => prepared
+            .columns()
+            .iter()
+            .map(|c| c.type_().clone())
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    let token = client.cancel_token();
+    let query = client.simple_query(statement);
+    tokio::pin!(query);
+    let messages = tokio::select! {
+        result = &mut query => result.map_err(pg_error)?,
+        _ = wait_cancel(&mut cancel) => {
+            token.cancel_query(tokio_postgres::NoTls).await.map_err(pg_error)?;
+            return match tokio::time::timeout(Duration::from_secs(5), &mut query).await {
+                Ok(Err(error)) if error.code() == Some(&tokio_postgres::error::SqlState::QUERY_CANCELED) => {
+                    Err(CommandError::CancelledConfirmed)
+                }
+                // The command finished before the cancel landed, or no answer came.
+                _ => Err(CommandError::Cancelled),
+            };
+        }
+    };
     let mut rows = Vec::new();
     let mut returned_rows = false;
-    for message in client.simple_query(statement).await.map_err(pg_error)? {
+    for message in messages {
         match message {
             tokio_postgres::SimpleQueryMessage::Row(row) => {
                 returned_rows = true;
                 let mut object = Map::new();
                 for (index, column) in row.columns().iter().enumerate() {
-                    object.insert(
-                        column.name().to_owned(),
-                        row.get(index).map_or(Value::Null, text),
-                    );
+                    let value = match row.get(index) {
+                        None => Value::Null,
+                        Some(cell) => pg_value(cell, types.get(index)),
+                    };
+                    object.insert(column.name().to_owned(), value);
                 }
                 push(&mut rows, Value::Object(object))?;
             }
@@ -484,6 +535,45 @@ async fn postgres(value: &Value, password: &str, statement: &str) -> Rows {
         }
     }
     Ok(rows)
+}
+
+/// Resolves once the operator asks to cancel; never if the sender is gone.
+async fn wait_cancel(cancel: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancel.borrow_and_update() {
+            return;
+        }
+        if cancel.changed().await.is_err() {
+            std::future::pending::<()>().await
+        }
+    }
+}
+
+/// A PostgreSQL text cell as JSON: numbers, booleans and JSON documents keep their type.
+fn pg_value(cell: &str, kind: Option<&tokio_postgres::types::Type>) -> Value {
+    use tokio_postgres::types::Type;
+    match kind {
+        Some(&Type::INT2 | &Type::INT4 | &Type::INT8 | &Type::OID) => {
+            cell.parse::<i64>().map_or_else(|_| text(cell), Value::from)
+        }
+        Some(&Type::FLOAT4 | &Type::FLOAT8) => cell
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map_or_else(|| text(cell), Value::Number),
+        // Only when the number survives the round trip; long decimals stay exact as text.
+        Some(&Type::NUMERIC) => cell
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.to_string() == cell)
+            .and_then(serde_json::Number::from_f64)
+            .map_or_else(|| text(cell), Value::Number),
+        Some(&Type::BOOL) => Value::Bool(cell == "t"),
+        Some(&Type::JSON | &Type::JSONB) => {
+            serde_json::from_str(cell).map_or_else(|_| text(cell), trim)
+        }
+        _ => text(cell),
+    }
 }
 
 fn pg_error(error: tokio_postgres::Error) -> CommandError {
@@ -875,16 +965,11 @@ async fn grpc(endpoint: GrpcEndpoint, bearer: &str, command: &Value, deadline: I
     let message = base64::engine::general_purpose::STANDARD
         .decode(field(command, "message_base64").unwrap_or(""))
         .map_err(|_| CommandError::Failed("message_base64 não é base64.".into()))?;
-    let uri = format!(
-        "http://{}:{}",
-        crate::bracket(&endpoint.host),
-        endpoint.port
-    );
+    let uri = endpoint.uri().unwrap_or_default();
     let channel = tonic::transport::Endpoint::from_shared(uri)?
         .connect_timeout(Duration::from_secs(5))
-        .timeout(deadline.saturating_duration_since(Instant::now()))
-        .connect()
-        .await?;
+        .timeout(deadline.saturating_duration_since(Instant::now()));
+    let channel = endpoint.channel(channel).await?;
     let mut client = tonic::client::Grpc::new(channel).max_decoding_message_size(MAX_BODY);
     client.ready().await?;
     let mut request = tonic::Request::new(message);
@@ -908,26 +993,12 @@ async fn grpc(endpoint: GrpcEndpoint, bearer: &str, command: &Value, deadline: I
 // --- Document and key-value stores ------------------------------------------------------------
 
 async fn mongo(endpoint: MongoEndpoint, password: &str, command: &Value) -> Rows {
-    use mongodb::{
-        bson::Bson,
-        options::{ClientOptions, Credential},
-        Client,
-    };
+    use mongodb::{bson::Bson, Client};
     if !endpoint.valid() {
         return fail("Conexão inválida.");
     }
-    let address = format!("{}:{}", crate::bracket(&endpoint.host), endpoint.port);
-    let mut options =
-        ClientOptions::parse(format!("mongodb://{address}/?directConnection=true")).await?;
-    options.credential = Some(
-        Credential::builder()
-            .username(endpoint.username.clone())
-            .password(password.to_owned())
-            .source(endpoint.database.clone())
-            .build(),
-    );
+    let mut options = endpoint.client_options(password).await?;
     options.server_selection_timeout = Some(Duration::from_secs(5));
-    options.app_name = Some("heimdall-worker".into());
     let client = Client::with_options(options)?;
     let Bson::Document(document) = Bson::try_from(command["command"].clone())? else {
         return fail("O comando precisa ser um documento.");
@@ -943,7 +1014,7 @@ async fn redis(endpoint: KeyValueEndpoint, password: &str, command: &Value) -> R
     if !endpoint.valid() {
         return fail("Conexão inválida.");
     }
-    let stream = TcpStream::connect((endpoint.host.as_str(), endpoint.port)).await?;
+    let stream = crate::open(&endpoint.host, endpoint.port, endpoint.tls.as_deref(), &[]).await?;
     let mut reader = BufReader::new(stream);
     let resp = |parts: &[&str]| {
         let mut out = format!("*{}\r\n", parts.len()).into_bytes();
@@ -954,17 +1025,15 @@ async fn redis(endpoint: KeyValueEndpoint, password: &str, command: &Value) -> R
         }
         out
     };
-    if !password.is_empty() {
-        reader
-            .get_mut()
-            .write_all(&resp(&["AUTH", password]))
-            .await?;
+    for login in endpoint.redis_login(password) {
+        let parts: Vec<&str> = login.iter().map(String::as_str).collect();
+        reader.get_mut().write_all(&resp(&parts)).await?;
         if let Value::Object(error) = resp_value(&mut reader, 0).await? {
             return fail(
                 error
                     .get("error")
                     .and_then(Value::as_str)
-                    .unwrap_or("AUTH recusado.")
+                    .unwrap_or("AUTH ou SELECT recusado.")
                     .to_owned(),
             );
         }
@@ -981,7 +1050,7 @@ async fn redis(endpoint: KeyValueEndpoint, password: &str, command: &Value) -> R
 
 /// Reads one RESP2 reply; errors come back as {"error": text}.
 fn resp_value<'a>(
-    reader: &'a mut BufReader<TcpStream>,
+    reader: &'a mut BufReader<crate::Stream>,
     depth: usize,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, CommandError>> + Send + 'a>> {
     Box::pin(async move {
@@ -1035,7 +1104,7 @@ async fn memcached(endpoint: KeyValueEndpoint, command: &Value) -> Rows {
     if line.contains(['\r', '\n']) {
         return fail("O comando é uma linha só.");
     }
-    let stream = TcpStream::connect((endpoint.host.as_str(), endpoint.port)).await?;
+    let stream = crate::open(&endpoint.host, endpoint.port, endpoint.tls.as_deref(), &[]).await?;
     let mut reader = BufReader::new(stream);
     let mut request = format!("{line}\r\n");
     if let Some(data) = field(command, "data") {
@@ -1138,11 +1207,11 @@ fn sftp(endpoint: SftpEndpoint, key: &str, command: &Value, timeout_ms: u64) -> 
 }
 
 async fn rabbitmq(endpoint: RabbitEndpoint, password: &str, command: &Value) -> Rows {
-    use lapin::{options::*, BasicProperties, Connection, ConnectionProperties};
-    let url = endpoint
-        .url(password)
-        .ok_or(CommandError::Failed("Conexão inválida.".into()))?;
-    let connection = Connection::connect(&url, ConnectionProperties::default()).await?;
+    use lapin::{options::*, BasicProperties};
+    if !endpoint.valid() || password.is_empty() {
+        return fail("Conexão inválida.");
+    }
+    let connection = endpoint.connect(password).await?;
     let channel = connection.create_channel().await?;
     let row = match field(command, "action").unwrap_or("") {
         "publish" => {
@@ -1181,21 +1250,29 @@ async fn rabbitmq(endpoint: RabbitEndpoint, password: &str, command: &Value) -> 
     Ok(vec![row])
 }
 
-async fn kafka(endpoint: KafkaEndpoint, command: &Value, deadline: Instant) -> Rows {
+async fn kafka(
+    endpoint: KafkaEndpoint,
+    password: &str,
+    command: &Value,
+    deadline: Instant,
+) -> Rows {
     use rdkafka::{
         consumer::{Consumer, StreamConsumer},
         producer::{FutureProducer, FutureRecord},
-        ClientConfig, Message,
+        Message,
     };
     if !endpoint.valid() {
         return fail("Conexão inválida.");
     }
-    let bootstrap = format!("{}:{}", crate::bracket(&endpoint.host), endpoint.port);
+    let client = || {
+        endpoint
+            .client(password)
+            .ok_or(CommandError::Failed("Informe a senha do SASL.".into()))
+    };
     let topic = field(command, "topic").unwrap_or("");
     match field(command, "action").unwrap_or("") {
         "produce" => {
-            let producer: FutureProducer = ClientConfig::new()
-                .set("bootstrap.servers", &bootstrap)
+            let producer: FutureProducer = client()?
                 .set("acks", "all")
                 .set("message.timeout.ms", "15000")
                 .create()?;
@@ -1218,8 +1295,7 @@ async fn kafka(endpoint: KafkaEndpoint, command: &Value, deadline: Instant) -> R
                 .and_then(Value::as_u64)
                 .unwrap_or(10)
                 .clamp(1, 1000) as usize;
-            let consumer: StreamConsumer = ClientConfig::new()
-                .set("bootstrap.servers", &bootstrap)
+            let consumer: StreamConsumer = client()?
                 .set(
                     "group.id",
                     field(command, "group_id").unwrap_or("heimdall-command"),
@@ -1251,6 +1327,235 @@ async fn kafka(endpoint: KafkaEndpoint, command: &Value, deadline: Instant) -> R
 
 #[cfg(test)]
 mod tests {
+    /// `HEIMDALL_TEST_PG_PLAIN`: host:port:database:user:password of a reachable PostgreSQL.
+    #[tokio::test]
+    #[ignore = "requires HEIMDALL_TEST_PG_PLAIN"]
+    async fn postgres_cancel_reaches_the_server_and_values_keep_their_type() {
+        let parts: Vec<String> = std::env::var("HEIMDALL_TEST_PG_PLAIN")
+            .unwrap()
+            .split(':')
+            .map(str::to_owned)
+            .collect();
+        let job = |statement: &str| CommandJob {
+            kind: "postgres".into(),
+            endpoint: serde_json::json!({"host": parts[0], "port": parts[1].parse::<u16>().unwrap(), "database": parts[2], "username": parts[3]}),
+            secret: Zeroizing::new(parts[4].clone()),
+            command: serde_json::json!({ "statement": statement }),
+            deadline_epoch: 4_000_000_000,
+            sqlite_root: None,
+        };
+        let (_keep, idle) = watch::channel(false);
+        let rows = match run(job("SELECT 7 AS n, 2.5::float8 AS f, true AS b, 'x' AS s, '{\"a\":1}'::jsonb AS j, 12345678901234567890.5::numeric AS big"), idle).await {
+            Ok(rows) => rows,
+            Err(_) => panic!("query failed"),
+        };
+        assert_eq!(
+            rows[0],
+            serde_json::json!({"n": 7, "f": 2.5, "b": true, "s": "x", "j": {"a": 1}, "big": "12345678901234567890.5"})
+        );
+        let (cancel, receiver) = watch::channel(false);
+        let started = std::time::Instant::now();
+        let running = tokio::spawn(run(job("SELECT pg_sleep(30)"), receiver));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        cancel.send(true).unwrap();
+        assert!(matches!(
+            running.await.unwrap(),
+            Err(CommandError::CancelledConfirmed)
+        ));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// Needs the containers from the advanced-options check: RabbitMQ on 5673
+    /// (vhost "loja"), Redis on 6380 (ACL user "hd"), MySQL on 3307, MongoDB on 27018.
+    #[tokio::test]
+    #[ignore]
+    async fn advanced_options_reach_real_servers() {
+        let call = |kind: &str, endpoint: Value, command: Value| {
+            let job = CommandJob {
+                kind: kind.into(),
+                endpoint,
+                secret: Zeroizing::new("hdpass".into()),
+                command,
+                deadline_epoch: 4_000_000_000,
+                sqlite_root: None,
+            };
+            async move {
+                let (_keep, idle) = watch::channel(false);
+                run(job, idle).await
+            }
+        };
+        let rabbit =
+            json!({"host": "127.0.0.1", "port": 5673, "username": "hd", "virtual_host": "loja"});
+        assert!(call(
+            "rabbitmq",
+            rabbit.clone(),
+            json!({"action": "publish", "routing_key": "nada", "body": "x"})
+        )
+        .await
+        .is_ok());
+        let wrong =
+            json!({"host": "127.0.0.1", "port": 5673, "username": "hd", "virtual_host": "outro"});
+        assert!(call(
+            "rabbitmq",
+            wrong,
+            json!({"action": "publish", "routing_key": "nada", "body": "x"})
+        )
+        .await
+        .is_err());
+
+        let redis = json!({"host": "127.0.0.1", "port": 6380, "username": "hd", "database": 3});
+        assert!(
+            call("redis", redis.clone(), json!({"args": ["SET", "k", "v3"]}))
+                .await
+                .is_ok()
+        );
+        let other = json!({"host": "127.0.0.1", "port": 6380, "username": "hd", "database": 0});
+        let rows = call("redis", other, json!({"args": ["EXISTS", "k"]}))
+            .await
+            .ok()
+            .unwrap();
+        assert!(rows[0].to_string().contains('0'), "{rows:?}");
+        let rows = call("redis", redis, json!({"args": ["GET", "k"]}))
+            .await
+            .ok()
+            .unwrap();
+        assert!(rows[0].to_string().contains("v3"), "{rows:?}");
+
+        let mongo = json!({"host": "127.0.0.1", "port": 27018, "database": "loja", "username": "hd", "auth_source": "admin"});
+        assert!(call("mongo", mongo, json!({"command": {"ping": 1}}))
+            .await
+            .is_ok());
+        let no_source =
+            json!({"host": "127.0.0.1", "port": 27018, "database": "loja", "username": "hd"});
+        assert!(call("mongo", no_source, json!({"command": {"ping": 1}}))
+            .await
+            .is_err());
+
+        let mysql = |mode: &str| json!({"host": "127.0.0.1", "port": 3307, "database": "hd", "username": "hd", "ssl_mode": mode});
+        for mode in ["disabled", "required"] {
+            let rows = call(
+                "mysql",
+                mysql(mode),
+                json!({"statement": "SHOW STATUS LIKE 'Ssl_cipher'"}),
+            )
+            .await
+            .ok()
+            .unwrap();
+            println!("mysql {mode}: {rows:?}");
+        }
+        assert!(call(
+            "mysql",
+            mysql("verify_identity"),
+            json!({"statement": "SELECT 1"})
+        )
+        .await
+        .is_err());
+    }
+
+    /// Needs the TLS containers from the TLS-options check: Redis TLS on 6381, RabbitMQ
+    /// amqps on 5674, SFTP on 2223 (`HEIMDALL_TEST_SFTP_KEYS`: host key SHA-256s, comma
+    /// separated), grpcbin TLS on 9101, Kafka SASL_SSL on 9193, Cassandra on `HEIMDALL_TEST_CASSANDRA_HOST`:9042 (dc_sul).
+    /// All servers use a self-signed certificate, so `verify` must fail.
+    #[tokio::test]
+    #[ignore]
+    async fn tls_and_sign_in_options_reach_real_servers() {
+        let call = |kind: &str, endpoint: Value, secret: &str, command: Value| {
+            let job = CommandJob {
+                kind: kind.into(),
+                endpoint,
+                secret: Zeroizing::new(secret.into()),
+                command,
+                deadline_epoch: 4_000_000_000,
+                sqlite_root: None,
+            };
+            async move {
+                let (_keep, idle) = watch::channel(false);
+                run(job, idle).await
+            }
+        };
+        let redis = |tls: Option<&str>| json!({"host": "localhost", "port": 6381, "tls": tls});
+        let ping = json!({"args": ["PING"]});
+        let rows = call("redis", redis(Some("require")), "hdpass", ping.clone())
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(rows[0]["reply"], "PONG", "{rows:?}");
+        assert!(call("redis", redis(Some("verify")), "hdpass", ping.clone())
+            .await
+            .is_err());
+        assert!(call("redis", redis(None), "hdpass", ping).await.is_err());
+
+        let rabbit =
+            |tls: &str| json!({"host": "localhost", "port": 5674, "username": "hd", "tls": tls});
+        let publish = json!({"action": "publish", "routing_key": "nada", "body": "x"});
+        assert!(
+            call("rabbitmq", rabbit("require"), "hdpass", publish.clone())
+                .await
+                .is_ok()
+        );
+        assert!(call("rabbitmq", rabbit("verify"), "hdpass", publish)
+            .await
+            .is_err());
+
+        let keys = std::env::var("HEIMDALL_TEST_SFTP_KEYS").unwrap();
+        let mut signed_in = false;
+        for key in keys.split(',') {
+            let sftp = json!({"host": "localhost", "port": 2223, "username": "hd", "root": "/upload", "host_key_sha256": key, "auth": "password"});
+            if call(
+                "sftp",
+                sftp,
+                "hdpass",
+                json!({"action": "list", "path": "."}),
+            )
+            .await
+            .is_ok()
+            {
+                signed_in = true;
+            }
+        }
+        assert!(signed_in);
+
+        let grpc =
+            |tls: &str| json!({"host": "localhost", "port": 9101, "bearer": false, "tls": tls});
+        let unary = json!({"method": "/grpcbin.GRPCBin/DummyUnary", "message_base64": "CgFh"});
+        let rows = match call("grpc", grpc("require"), "", unary.clone()).await {
+            Ok(rows) => rows,
+            Err(CommandError::Failed(error)) => panic!("grpc: {error}"),
+            Err(_) => panic!("grpc cancelled"),
+        };
+        println!("grpc: {rows:?}");
+        assert!(call("grpc", grpc("verify"), "", unary).await.is_err());
+
+        let kafka = |tls: &str| json!({"host": "localhost", "port": 9193, "tls": tls, "sasl_mechanism": "PLAIN", "username": "hd"});
+        let produce = json!({"action": "produce", "topic": "heimdall", "value": "x"});
+        let rows = call("kafka", kafka("require"), "hdpass", produce.clone())
+            .await
+            .ok()
+            .unwrap();
+        println!("kafka: {rows:?}");
+        assert!(call("kafka", kafka("require"), "errada", produce.clone())
+            .await
+            .is_err());
+        assert!(call("kafka", kafka("verify"), "hdpass", produce)
+            .await
+            .is_err());
+
+        let cassandra = json!({"host": std::env::var("HEIMDALL_TEST_CASSANDRA_HOST").unwrap(), "port": 9042, "keyspace": "system", "datacenter": "dc_sul"});
+        let rows = match call(
+            "cassandra",
+            cassandra,
+            "",
+            json!({"statement": "SELECT data_center FROM system.local"}),
+        )
+        .await
+        {
+            Ok(rows) => rows,
+            Err(CommandError::Failed(error)) => panic!("cassandra: {error}"),
+            Err(_) => panic!("cassandra cancelled"),
+        };
+        assert!(rows[0].to_string().contains("dc_sul"), "{rows:?}");
+    }
+
     use super::*;
 
     #[test]

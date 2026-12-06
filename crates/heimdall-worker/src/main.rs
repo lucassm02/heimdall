@@ -104,6 +104,7 @@ async fn main() -> io::Result<()> {
                         let (rows, outcome) = match heimdall_connectors::command::run(job, cancel_rx).await {
                             Ok(rows) => (rows, ReadOutcome::Completed),
                             Err(heimdall_connectors::command::CommandError::Cancelled) => (Vec::new(), cancelled),
+                            Err(heimdall_connectors::command::CommandError::CancelledConfirmed) => (Vec::new(), ReadOutcome::CancelledConfirmed),
                             Err(heimdall_connectors::command::CommandError::Failed(error)) => (vec![serde_json::json!({ "error": redact(error, &secret) })], ReadOutcome::Completed),
                         };
                         let mut row_count = 0u64;
@@ -117,7 +118,7 @@ async fn main() -> io::Result<()> {
                     None
                 }
             }
-            Ok(WorkerCommand::ExecuteRead { contract_version, correlation_id, attempt_id, host, port, database, username, password, template, parameters, deadline_epoch, result_policy }) => {
+            Ok(WorkerCommand::ExecuteRead { contract_version, correlation_id, attempt_id, host, port, database, username, password, template, parameters, deadline_epoch, result_policy, ssl_mode }) => {
                 if contract_version != CONTRACT_VERSION || active.is_some() {
                     Some(WorkerEvent::Rejected { contract_version: CONTRACT_VERSION, correlation_id, code: ErrorCode::InvalidRequest })
                 } else {
@@ -125,7 +126,7 @@ async fn main() -> io::Result<()> {
                     active = Some((attempt_id, cancel_tx));
                     let tx = events_tx.clone();
                     let finish_tx = events_tx.clone();
-                    let job = ReadJob { host, port, database, username, password: Zeroizing::new(password), template, parameters, result_policy, deadline_epoch };
+                    let job = ReadJob { host, port, database, username, password: Zeroizing::new(password), template, parameters, result_policy, deadline_epoch, ssl_mode };
                     tokio::spawn(async move {
                         let _ = tx.send(WorkerEvent::ReadStarted { contract_version: CONTRACT_VERSION, correlation_id, attempt_id }).await;
                         let (batch_tx, mut batch_rx) = mpsc::channel::<Vec<serde_json::Value>>(1);
@@ -507,7 +508,7 @@ async fn main() -> io::Result<()> {
                     None
                 }
             }
-            Ok(WorkerCommand::ExecuteKafka { contract_version, correlation_id, attempt_id, endpoint, template, parameters, idempotency_key, result_policy, deadline_epoch }) => {
+            Ok(WorkerCommand::ExecuteKafka { contract_version, correlation_id, attempt_id, endpoint, password, template, parameters, idempotency_key, result_policy, deadline_epoch }) => {
                 if contract_version != CONTRACT_VERSION || active.is_some() {
                     Some(WorkerEvent::Rejected { contract_version: CONTRACT_VERSION, correlation_id, code: ErrorCode::InvalidRequest })
                 } else {
@@ -519,7 +520,7 @@ async fn main() -> io::Result<()> {
                         let _ = tx.send(WorkerEvent::ReadStarted { contract_version: CONTRACT_VERSION, correlation_id, attempt_id }).await;
                         let parsed = serde_json::from_value::<KafkaEndpoint>(endpoint).ok().zip(serde_json::from_value::<KafkaTemplate>(template).ok());
                         let (outcome, row_count) = if let Some((endpoint, template)) = parsed {
-                            let job = KafkaJob { endpoint, template, parameters, idempotency_key, result_policy, deadline_epoch };
+                            let job = KafkaJob { endpoint, password: Zeroizing::new(password), template, parameters, idempotency_key, result_policy, deadline_epoch };
                             let (batch_tx, mut batch_rx) = mpsc::channel::<Vec<serde_json::Value>>(1);
                             let forward = tokio::spawn(async move {
                                 let mut sequence = 0u32;
@@ -692,14 +693,14 @@ async fn main() -> io::Result<()> {
                     None
                 }
             }
-            Ok(WorkerCommand::SimulateRead { contract_version, correlation_id, attempt_id, host, port, database, username, password, template, parameters, deadline_epoch, result_policy }) => {
+            Ok(WorkerCommand::SimulateRead { contract_version, correlation_id, attempt_id, host, port, database, username, password, template, parameters, deadline_epoch, result_policy, ssl_mode }) => {
                 if contract_version != CONTRACT_VERSION || active.is_some() {
                     Some(WorkerEvent::Rejected { contract_version: CONTRACT_VERSION, correlation_id, code: ErrorCode::InvalidRequest })
                 } else {
                     let (cancel_tx, cancel_rx) = watch::channel(false);
                     active = Some((attempt_id, cancel_tx));
                     let tx = events_tx.clone();
-                    let job = ReadJob { host, port, database, username, password: Zeroizing::new(password), template, parameters, result_policy, deadline_epoch };
+                    let job = ReadJob { host, port, database, username, password: Zeroizing::new(password), template, parameters, result_policy, deadline_epoch, ssl_mode };
                     tokio::spawn(async move {
                         let (batch_tx, mut batch_rx) = mpsc::channel::<Vec<serde_json::Value>>(1);
                         let drain = tokio::spawn(async move { while batch_rx.recv().await.is_some() {} });
@@ -808,6 +809,8 @@ struct PgTarget {
     port: u16,
     database: String,
     username: String,
+    #[serde(default)]
+    ssl_mode: Option<String>,
 }
 
 /// Reaches the destination once with the given endpoint and secret. Connectors that report
@@ -872,7 +875,9 @@ async fn test_target(
         "rabbitmq" => answered(
             rabbitmq::test_connection(parse(endpoint, RabbitEndpoint::valid)?, owned()).await,
         ),
-        "kafka" => answered(kafka::test_connection(parse(endpoint, KafkaEndpoint::valid)?).await),
+        "kafka" => {
+            answered(kafka::test_connection(parse(endpoint, KafkaEndpoint::valid)?, owned()).await)
+        }
         "graphql" => answered(
             graphql::test_connection(parse(endpoint, GraphQlEndpoint::valid)?, owned()).await,
         ),
@@ -900,9 +905,9 @@ async fn test_postgres(target: PgTarget, password: &str) -> Result<(), String> {
         .user(&target.username)
         .password(password)
         .connect_timeout(Duration::from_secs(5));
-    let (client, connection) = timeout(
+    let client = timeout(
         Duration::from_secs(8),
-        config.connect(tokio_postgres::NoTls),
+        heimdall_connectors::pg_connect(&mut config, target.ssl_mode.as_deref()),
     )
     .await
     .map_err(|_| {
@@ -912,9 +917,6 @@ async fn test_postgres(target: PgTarget, password: &str) -> Result<(), String> {
         )
     })?
     .map_err(pg_error)?;
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
     timeout(Duration::from_secs(5), client.simple_query("SELECT 1"))
         .await
         .map_err(|_| "Tempo esgotado em SELECT 1.".to_string())?

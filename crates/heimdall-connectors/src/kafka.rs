@@ -23,11 +23,77 @@ const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 pub struct KafkaEndpoint {
     pub host: String,
     pub port: u16,
+    /// TLS mode (`require` or `verify`); absent means plain text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<String>,
+    /// SASL mechanism (`PLAIN`, `SCRAM-SHA-256` or `SCRAM-SHA-512`), with `username` and
+    /// the connection's password; absent means no authentication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sasl_mechanism: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
 }
+
+pub const SASL_MECHANISMS: [&str; 3] = ["PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"];
 
 impl KafkaEndpoint {
     pub fn valid(&self) -> bool {
-        crate::valid_host(&self.host) && self.port != 0
+        crate::valid_host(&self.host)
+            && self.port != 0
+            && crate::valid_tls(&self.tls)
+            && match (&self.sasl_mechanism, &self.username) {
+                (None, None) => true,
+                (Some(mechanism), Some(user)) => {
+                    SASL_MECHANISMS.contains(&mechanism.as_str())
+                        && !user.is_empty()
+                        && user.len() <= 256
+                        && !user.chars().any(char::is_control)
+                }
+                _ => false,
+            }
+    }
+
+    /// Whether the connection signs in, and so needs a password in the vault.
+    pub fn authenticated(&self) -> bool {
+        self.sasl_mechanism.is_some()
+    }
+
+    /// librdkafka settings for the broker address, TLS and SASL.
+    pub(crate) fn client(&self, password: &str) -> Option<ClientConfig> {
+        let mut config = ClientConfig::new();
+        config.set("bootstrap.servers", self.bootstrap()?);
+        let protocol = match (self.tls.is_some(), self.authenticated()) {
+            (false, false) => "plaintext",
+            (true, false) => "ssl",
+            (false, true) => "sasl_plaintext",
+            (true, true) => "sasl_ssl",
+        };
+        config.set("security.protocol", protocol);
+        match self.tls.as_deref() {
+            Some("verify") => {
+                // The vendored OpenSSL knows no system store; probe finds it on Linux.
+                // Windows reads its own Root store by default.
+                #[cfg(not(windows))]
+                config.set("ssl.ca.location", "probe");
+                config.set("ssl.endpoint.identification.algorithm", "https");
+            }
+            Some(_) => {
+                config
+                    .set("enable.ssl.certificate.verification", "false")
+                    .set("ssl.endpoint.identification.algorithm", "none");
+            }
+            None => {}
+        }
+        if let (Some(mechanism), Some(user)) = (&self.sasl_mechanism, &self.username) {
+            if password.is_empty() || password.len() > 4096 {
+                return None;
+            }
+            config
+                .set("sasl.mechanism", mechanism)
+                .set("sasl.username", user)
+                .set("sasl.password", password);
+        }
+        Some(config)
     }
 
     fn bootstrap(&self) -> Option<String> {
@@ -120,6 +186,8 @@ impl KafkaTemplate {
 
 pub struct KafkaJob {
     pub endpoint: KafkaEndpoint,
+    /// The SASL password; empty when the connection does not sign in.
+    pub password: zeroize::Zeroizing<String>,
     pub template: KafkaTemplate,
     pub parameters: Value,
     pub idempotency_key: String,
@@ -127,10 +195,13 @@ pub struct KafkaJob {
     pub deadline_epoch: i64,
 }
 
-fn metadata(endpoint: &KafkaEndpoint, topic: Option<&str>) -> Option<rdkafka::metadata::Metadata> {
-    let mut config = ClientConfig::new();
+fn metadata(
+    endpoint: &KafkaEndpoint,
+    password: &str,
+    topic: Option<&str>,
+) -> Option<rdkafka::metadata::Metadata> {
+    let mut config = endpoint.client(password)?;
     config
-        .set("bootstrap.servers", endpoint.bootstrap()?)
         .set("group.id", "heimdall_metadata_probe")
         .set("allow.auto.create.topics", "false")
         .set("socket.timeout.ms", "3000");
@@ -153,11 +224,14 @@ fn metadata(endpoint: &KafkaEndpoint, topic: Option<&str>) -> Option<rdkafka::me
     Some(metadata)
 }
 
-pub async fn test_connection(endpoint: KafkaEndpoint) -> bool {
+pub async fn test_connection(
+    endpoint: KafkaEndpoint,
+    password: zeroize::Zeroizing<String>,
+) -> bool {
     if !endpoint.valid() {
         return false;
     }
-    tokio::task::spawn_blocking(move || metadata(&endpoint, None).is_some())
+    tokio::task::spawn_blocking(move || metadata(&endpoint, &password, None).is_some())
         .await
         .unwrap_or(false)
 }
@@ -188,21 +262,23 @@ pub async fn execute(
         + Duration::from_millis(job.template.timeout_ms)
             .min(Duration::from_secs((job.deadline_epoch - now) as u64));
     let endpoint = job.endpoint.clone();
+    let password = job.password.clone();
     let topic = job.template.topic.clone();
     let ready = tokio::select! {
-        result = timeout_at(cutoff, tokio::task::spawn_blocking(move || metadata(&endpoint, Some(&topic)).is_some())) => result.map_err(|_| ReadOutcome::Failed)?.map_err(|_| ReadOutcome::Failed)?,
+        result = timeout_at(cutoff, tokio::task::spawn_blocking(move || metadata(&endpoint, &password, Some(&topic)).is_some())) => result.map_err(|_| ReadOutcome::Failed)?.map_err(|_| ReadOutcome::Failed)?,
         _ = cancel.changed() => return Err(ReadOutcome::CancelledLocal),
     };
     if !ready {
         return Err(ReadOutcome::Failed);
     }
-    let bootstrap = job.endpoint.bootstrap().ok_or(ReadOutcome::Failed)?;
     let row = match job.template.action {
         KafkaAction::Publish => {
             let body = job.parameters["body"].as_str().ok_or(ReadOutcome::Failed)?;
-            let mut config = ClientConfig::new();
+            let mut config = job
+                .endpoint
+                .client(&job.password)
+                .ok_or(ReadOutcome::Failed)?;
             config
-                .set("bootstrap.servers", &bootstrap)
                 .set("acks", "all")
                 .set("enable.idempotence", "true")
                 .set("allow.auto.create.topics", "false")
@@ -223,9 +299,11 @@ pub async fn execute(
                 .group_id
                 .as_deref()
                 .ok_or(ReadOutcome::Failed)?;
-            let mut config = ClientConfig::new();
+            let mut config = job
+                .endpoint
+                .client(&job.password)
+                .ok_or(ReadOutcome::Failed)?;
             config
-                .set("bootstrap.servers", &bootstrap)
                 .set("group.id", group)
                 .set("enable.auto.commit", "false")
                 .set("enable.auto.offset.store", "false")
@@ -354,10 +432,13 @@ mod tests {
             .parse()
             .unwrap();
         let endpoint = KafkaEndpoint {
+            tls: None,
+            sasl_mechanism: None,
+            username: None,
             host: "127.0.0.1".into(),
             port,
         };
-        assert!(test_connection(endpoint.clone()).await);
+        assert!(test_connection(endpoint.clone(), Default::default()).await);
         let template = |action, group_id| KafkaTemplate {
             topic: "heimdall_fixture".into(),
             action,
@@ -377,6 +458,7 @@ mod tests {
                     + 25;
                 let outcome = execute(
                     KafkaJob {
+                        password: Default::default(),
                         endpoint,
                         template,
                         parameters,
@@ -448,6 +530,7 @@ mod tests {
         let (batch_tx, _batch_rx) = mpsc::channel(1);
         let cancelled = execute(
             KafkaJob {
+                password: Default::default(),
                 endpoint: endpoint.clone(),
                 template: template(KafkaAction::Consume, Some("heimdall_cancel_group".into())),
                 parameters: json!({}),

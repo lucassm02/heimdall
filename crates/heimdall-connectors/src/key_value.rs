@@ -11,7 +11,6 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, BufReader},
-    net::TcpStream,
     sync::{mpsc, watch},
     time::timeout,
 };
@@ -27,11 +26,41 @@ pub enum Protocol {
 pub struct KeyValueEndpoint {
     pub host: String,
     pub port: u16,
+    /// Redis only: the ACL user (Redis 6+); absent means the `default` user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Redis only: the logical database (`SELECT n`); absent means 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<u16>,
+    /// TLS mode (`require` or `verify`); absent means plain text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<String>,
 }
 
 impl KeyValueEndpoint {
     pub fn valid(&self) -> bool {
-        crate::valid_host(&self.host) && self.port != 0
+        crate::valid_host(&self.host)
+            && self.port != 0
+            && self.username.as_deref().is_none_or(|user| {
+                !user.is_empty() && user.len() <= 128 && !user.chars().any(char::is_whitespace)
+            })
+            && self.database.is_none_or(|db| db <= 1024)
+            && crate::valid_tls(&self.tls)
+    }
+
+    /// `AUTH [user] password` then `SELECT n`, as RESP commands, for whatever is set.
+    pub(crate) fn redis_login(&self, password: &str) -> Vec<Vec<String>> {
+        let mut commands = Vec::new();
+        if !password.is_empty() {
+            let mut auth = vec!["AUTH".to_owned()];
+            auth.extend(self.username.clone());
+            auth.push(password.to_owned());
+            commands.push(auth);
+        }
+        if let Some(database) = self.database.filter(|db| *db != 0) {
+            commands.push(vec!["SELECT".into(), database.to_string()]);
+        }
+        commands
     }
 }
 
@@ -117,7 +146,7 @@ fn resp_command(parts: &[&str]) -> Vec<u8> {
     result
 }
 
-async fn line(reader: &mut BufReader<TcpStream>, cap: usize) -> Result<String, ReadOutcome> {
+async fn line(reader: &mut BufReader<crate::Stream>, cap: usize) -> Result<String, ReadOutcome> {
     let mut bytes = Vec::new();
     loop {
         if bytes.len() >= cap {
@@ -137,7 +166,7 @@ async fn line(reader: &mut BufReader<TcpStream>, cap: usize) -> Result<String, R
 }
 
 async fn bulk(
-    reader: &mut BufReader<TcpStream>,
+    reader: &mut BufReader<crate::Stream>,
     max: usize,
 ) -> Result<Option<String>, ReadOutcome> {
     let header = line(reader, 32).await?;
@@ -167,7 +196,8 @@ async fn bulk(
 }
 
 async fn redis_read(
-    reader: &mut BufReader<TcpStream>,
+    endpoint: &KeyValueEndpoint,
+    reader: &mut BufReader<crate::Stream>,
     keys: &[String],
     template: &KeyValueTemplate,
     password: &str,
@@ -175,13 +205,16 @@ async fn redis_read(
     if password.is_empty() || password.len() > 4096 {
         return Err(ReadOutcome::Failed);
     }
-    reader
-        .get_mut()
-        .write_all(&resp_command(&["AUTH", password]))
-        .await
-        .map_err(|_| ReadOutcome::Failed)?;
-    if line(reader, 64).await? != "+OK" {
-        return Err(ReadOutcome::Failed);
+    for command in endpoint.redis_login(password) {
+        let parts: Vec<&str> = command.iter().map(String::as_str).collect();
+        reader
+            .get_mut()
+            .write_all(&resp_command(&parts))
+            .await
+            .map_err(|_| ReadOutcome::Failed)?;
+        if line(reader, 64).await? != "+OK" {
+            return Err(ReadOutcome::Failed);
+        }
     }
     let mut parts = vec![if template.command == "get" {
         "GET"
@@ -214,7 +247,7 @@ async fn redis_read(
 }
 
 async fn memcached_read(
-    reader: &mut BufReader<TcpStream>,
+    reader: &mut BufReader<crate::Stream>,
     keys: &[String],
     max: usize,
 ) -> Result<Vec<Option<String>>, ReadOutcome> {
@@ -260,17 +293,22 @@ async fn memcached_read(
 }
 
 async fn read(job: &KeyValueJob, keys: &[String]) -> Result<Vec<Value>, ReadOutcome> {
-    let address = format!(
-        "{}:{}",
-        crate::bracket(&job.endpoint.host),
-        job.endpoint.port
-    );
-    let stream = TcpStream::connect(address)
+    let endpoint = &job.endpoint;
+    let stream = crate::open(&endpoint.host, endpoint.port, endpoint.tls.as_deref(), &[])
         .await
         .map_err(|_| ReadOutcome::Failed)?;
     let mut reader = BufReader::new(stream);
     let values = match job.protocol {
-        Protocol::Redis => redis_read(&mut reader, keys, &job.template, &job.password).await?,
+        Protocol::Redis => {
+            redis_read(
+                &job.endpoint,
+                &mut reader,
+                keys,
+                &job.template,
+                &job.password,
+            )
+            .await?
+        }
         Protocol::Memcached => {
             memcached_read(&mut reader, keys, job.template.max_value_bytes).await?
         }
@@ -400,6 +438,9 @@ mod tests {
             let job = KeyValueJob {
                 protocol,
                 endpoint: KeyValueEndpoint {
+                    username: None,
+                    tls: None,
+                    database: None,
                     host: "127.0.0.1".into(),
                     port,
                 },
@@ -455,6 +496,9 @@ mod tests {
             let make_job = |template: KeyValueTemplate, keys: Value, password: &str| KeyValueJob {
                 protocol,
                 endpoint: KeyValueEndpoint {
+                    username: None,
+                    tls: None,
+                    database: None,
                     host: "127.0.0.1".into(),
                     port,
                 },

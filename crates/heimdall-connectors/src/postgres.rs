@@ -45,6 +45,7 @@ pub struct ReadJob {
     pub parameters: Value,
     pub result_policy: ResultPolicy,
     pub deadline_epoch: i64,
+    pub ssl_mode: Option<String>,
 }
 
 fn identifier(s: &str) -> bool {
@@ -174,13 +175,13 @@ pub async fn execute(
         .password(job.password.as_str())
         .application_name("heimdall_worker")
         .connect_timeout(Duration::from_secs(5));
-    let (client, connection) = timeout(Duration::from_secs(8), config.connect(NoTls))
-        .await
-        .map_err(|_| ReadOutcome::Failed)?
-        .map_err(|_| ReadOutcome::Failed)?;
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
+    let client = timeout(
+        Duration::from_secs(8),
+        crate::pg_connect(&mut config, job.ssl_mode.as_deref()),
+    )
+    .await
+    .map_err(|_| ReadOutcome::Failed)?
+    .map_err(|_| ReadOutcome::Failed)?;
     client
         .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await

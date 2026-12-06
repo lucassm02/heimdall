@@ -16,6 +16,21 @@ use std::sync::Arc;
 
 const PROTOCOL_VERSION: &str = "2025-11-25";
 
+/// Sent once at `initialize`; MCP clients pass it to the model.
+const INSTRUCTIONS: &str = "Heimdall runs commands on the user's systems (databases, APIs, queues, storage) on your behalf. A human operator reviews each new command before it runs, using the exact command plus two things you write: the objective (purpose) and your risk assessment (risk). The operator decides from them, so write both with care.
+
+Objective (purpose, up to 200 characters): what you want to achieve and why, tied to the user's task. Name the data you need or the change you make and its scope. Good: \"Count orders stuck in pending since yesterday to answer the user's question about the checkout outage.\" Bad: \"Run query\".
+
+Risk (risk.level and risk.reason): before sending, think through what the command can do on this connection, then pick one level:
+- low: reads a bounded amount of data with no side effects. Examples: SELECT with a selective WHERE on indexed columns or a small LIMIT, an HTTP GET, reading one key.
+- moderate: changes a few known rows or objects that are easy to undo, creates new objects, or reads that may be heavy (scan of a large table, unbounded result, aggregation over many rows, a query that holds locks for long).
+- high: changes or deletes many rows or anything hard to undo. Examples: UPDATE or DELETE without a tight WHERE, DROP, TRUNCATE, ALTER on a large or busy table, schema migrations, deleting files, buckets or queues, purging messages, anything that can lock production, affect other people or cost money.
+Weigh the connection's tags (production versus staging), table size, locks, transactions, how many rows change and whether it can be undone. When unsure, choose the higher level. In risk.reason (up to 400 characters) say what the command touches, roughly how much, and what could go wrong.
+
+Never understate the risk to get approval faster: the operator sees the exact command. Split risky work into small steps, and read before you write (for example, count the rows an UPDATE will touch first). If the operator denies a command, stop and ask the user; do not resend it reworded.
+
+Flow: heimdall_list_connections, then heimdall_run_command, then heimdall_get_request until the state is completed, denied, failed or cancelled_confirmed, then heimdall_get_result_page for the rows.";
+
 fn rpc_result(id: Value, result: Value) -> Value {
     json!({"jsonrpc":"2.0","id":id,"result":result})
 }
@@ -47,6 +62,17 @@ fn tool_error(error: StoreError) -> Value {
     json!({"isError":true,"content":[{"type":"text","text":json!({"code":code}).to_string()}]})
 }
 
+fn no_result_message(state: &str) -> &'static str {
+    match state {
+        "denied" => "The operator denied this request. It never ran, so it has no result. Do not resend it reworded; ask the user how to proceed.",
+        "awaiting_approval" => "The request is still waiting for the operator. Poll heimdall_get_request and read the result once it is completed.",
+        "queued" | "executing" => "The request is still running. Poll heimdall_get_request and read the result once it is completed.",
+        "cancelled_confirmed" => "The request was cancelled and the target confirmed it stopped. There is no result.",
+        "failed" => "The request did not finish (it failed or was cancelled before the target confirmed). There is no result; check heimdall_get_events.",
+        _ => "This request has no result to read.",
+    }
+}
+
 fn known_arguments(arguments: &Value, names: &[&str]) -> bool {
     arguments
         .as_object()
@@ -56,7 +82,7 @@ fn known_arguments(arguments: &Value, names: &[&str]) -> bool {
 fn tools_list() -> Value {
     json!({"tools":[
         {"name":"heimdall_list_connections","description":"List the connections this token may use: id, name, kind, non-secret endpoint, tags, the names of the connection's variables and the fields of a command for heimdall_run_command. Credentials and variable values are never returned. Pick the connection yourself (for example the one tagged staging rather than production).","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
-        {"name":"heimdall_run_command","description":"Run any command you write yourself on a connection: SQL (statement), HTTP/REST (method, path, body, headers), GraphQL, SOAP, gRPC, MongoDB (command document), Redis (args), Memcached, DynamoDB/SQS (action + payload), S3/MinIO (method, path), SFTP (action: list|read|write|delete|mkdir|rmdir|rename|stat), RabbitMQ (action: publish|get), Kafka (action: produce|consume). heimdall_list_connections shows the exact command fields of each connection. Reads and writes are both allowed. A command the operator has not allowed before waits for approval in the Heimdall panel; one allowed for good runs at once. Either way it is recorded and the operator can cancel it. Returns the request ID; follow it with heimdall_get_request and read rows with heimdall_get_result_page. A failed command completes with one row {\"error\": text}.","inputSchema":{"type":"object","required":["connection_id","command","purpose"],"properties":{"connection_id":{"type":"string"},"command":{"type":"object","description":"Fields as listed for the connection's kind, e.g. {\"statement\": \"SELECT 1\"}."},"purpose":{"type":"string","description":"Up to 200 characters: what you are doing and why. The operator decides from this."},"session_id":{"type":"string"},"idempotency_key":{"type":"string"},"deadline_epoch":{"type":"integer"}},"additionalProperties":false}},
+        {"name":"heimdall_run_command","description":"Run any command you write yourself on a connection: SQL (statement), HTTP/REST (method, path, body, headers), GraphQL, SOAP, gRPC, MongoDB (command document), Redis (args), Memcached, DynamoDB/SQS (action + payload), S3/MinIO (method, path), SFTP (action: list|read|write|delete|mkdir|rmdir|rename|stat), RabbitMQ (action: publish|get), Kafka (action: produce|consume). heimdall_list_connections shows the exact command fields of each connection. Reads and writes are both allowed. A command the operator has not allowed before waits for approval in the Heimdall panel; one allowed for good runs at once. Either way it is recorded and the operator can cancel it. Returns the request ID; follow it with heimdall_get_request and read rows with heimdall_get_result_page. A failed command completes with one row {\"error\": text}.","inputSchema":{"type":"object","required":["connection_id","command","purpose","risk"],"properties":{"connection_id":{"type":"string"},"command":{"type":"object","description":"Fields as listed for the connection's kind, e.g. {\"statement\": \"SELECT 1\"}."},"purpose":{"type":"string","description":"Objective, up to 200 characters: what you want to achieve and why, tied to the user's task. The operator decides from this."},"risk":{"type":"object","required":["level","reason"],"additionalProperties":false,"description":"Your own assessment of what this command can do; see the server instructions.","properties":{"level":{"type":"string","enum":["low","moderate","high"],"description":"low: bounded read, no side effects. moderate: few easily undone changes, or a heavy read. high: many rows or anything hard to undo, schema changes, possible locks on production. When unsure, pick the higher level."},"reason":{"type":"string","description":"Up to 400 characters: what the command touches, roughly how much, and what could go wrong."}}},"session_id":{"type":"string"},"idempotency_key":{"type":"string"},"deadline_epoch":{"type":"integer"}},"additionalProperties":false}},
         {"name":"heimdall_list_operations","description":"List the operations of one connection with their current revision and template, including each parameter's name, type and limits. Prefer heimdall_run_command for anything these do not cover.","inputSchema":{"type":"object","required":["connection_id"],"properties":{"connection_id":{"type":"string"}},"additionalProperties":false}},
         {"name":"heimdall_open_session","description":"Open a session for this agent run. Pass its id to heimdall_submit_request.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {"name":"heimdall_submit_request","description":"Submit a request to run one operation. Describe in purpose exactly what you are doing and why: the operator approves from that text and the parameter values. To use a connection variable without seeing it, pass {\"$var\": \"NAME\"} as the parameter value. Returns the request ID immediately; use heimdall_get_request to follow approval or execution.","inputSchema":{"type":"object","required":["session_id","connection_id","operation_id","revision","parameters","purpose","idempotency_key","deadline_epoch"],"properties":{"session_id":{"type":"string"},"connection_id":{"type":"string"},"operation_id":{"type":"string"},"revision":{"type":"integer"},"parameters":{"type":"object"},"purpose":{"type":"string"},"idempotency_key":{"type":"string"},"deadline_epoch":{"type":"integer"}},"additionalProperties":false}},
@@ -233,9 +259,21 @@ async fn call_tool(
             let query: PageQuery =
                 serde_json::from_value(Value::Object(object)).map_err(|_| StoreError::Invalid)?;
             run(store, move |store| {
-                store
-                    .result_page(&actor, &id, query)
-                    .and_then(|page| serde_json::to_value(page).map_err(|_| StoreError::Internal))
+                match store.result_page(&actor, &id, query) {
+                    Ok(page) => serde_json::to_value(page).map_err(|_| StoreError::Internal),
+                    // Say why there are no rows instead of a bare not_found.
+                    Err(StoreError::NotFound) => {
+                        let request = store.request(&actor, &id)?;
+                        Ok(json!({
+                            "code": "no_result",
+                            "request_id": id,
+                            "state": request.state,
+                            "reason": request.reason,
+                            "message": no_result_message(&request.state),
+                        }))
+                    }
+                    Err(error) => Err(error),
+                }
             })
             .await
         }
@@ -301,7 +339,7 @@ pub async fn handle(
     let result = match method {
         // Any requested version gets ours back; the client decides whether to go on.
         "initialize" => {
-            json!({"protocolVersion":PROTOCOL_VERSION,"capabilities":{"tools":{}},"serverInfo":{"name":"heimdall","version":env!("CARGO_PKG_VERSION")}})
+            json!({"protocolVersion":PROTOCOL_VERSION,"capabilities":{"tools":{}},"serverInfo":{"name":"heimdall","version":env!("CARGO_PKG_VERSION")},"instructions":INSTRUCTIONS})
         }
         "ping" => json!({}),
         "tools/list" => tools_list(),

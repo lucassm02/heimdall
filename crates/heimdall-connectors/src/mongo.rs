@@ -6,7 +6,6 @@ use heimdall_domain::{
 };
 use mongodb::{
     bson::{doc, Bson, Document},
-    options::{ClientOptions, Credential},
     Client,
 };
 use serde::{Deserialize, Serialize};
@@ -24,6 +23,16 @@ pub struct MongoEndpoint {
     pub port: u16,
     pub database: String,
     pub username: String,
+    /// The database that holds the user; absent means `database` (often `admin` in practice).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_source: Option<String>,
+    /// Replica set name; when set, the driver discovers the members instead of
+    /// talking only to `host`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replica_set: Option<String>,
+    /// TLS with the system's trusted roots (Atlas and most managed services need it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<bool>,
 }
 
 impl MongoEndpoint {
@@ -33,6 +42,47 @@ impl MongoEndpoint {
             && identifier(&self.database)
             && !self.username.is_empty()
             && self.username.len() <= 128
+            && self.auth_source.as_deref().is_none_or(identifier)
+            && self.replica_set.as_deref().is_none_or(|set| {
+                !set.is_empty()
+                    && set.len() <= 128
+                    && set
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+            })
+    }
+
+    /// Driver options shared by operations and free-form commands.
+    pub(crate) async fn client_options(
+        &self,
+        password: &str,
+    ) -> mongodb::error::Result<mongodb::options::ClientOptions> {
+        use mongodb::options::{ClientOptions, Credential, Tls, TlsOptions};
+        let address = format!("{}:{}", crate::bracket(&self.host), self.port);
+        let mut options = match &self.replica_set {
+            Some(set) => {
+                ClientOptions::parse(format!("mongodb://{address}/?replicaSet={set}")).await?
+            }
+            None => {
+                ClientOptions::parse(format!("mongodb://{address}/?directConnection=true")).await?
+            }
+        };
+        options.credential = Some(
+            Credential::builder()
+                .username(self.username.clone())
+                .password(password.to_owned())
+                .source(
+                    self.auth_source
+                        .clone()
+                        .unwrap_or_else(|| self.database.clone()),
+                )
+                .build(),
+        );
+        if self.tls == Some(true) {
+            options.tls = Some(Tls::Enabled(TlsOptions::default()));
+        }
+        options.app_name = Some("heimdall-worker".into());
+        Ok(options)
     }
 }
 
@@ -277,24 +327,13 @@ pub async fn execute(
     let max_time = Duration::from_millis(job.template.timeout_ms)
         .min(Duration::from_secs((job.deadline_epoch - now) as u64));
     let cutoff = Instant::now() + max_time;
-    let address = format!(
-        "{}:{}",
-        crate::bracket(&job.endpoint.host),
-        job.endpoint.port
-    );
-    let mut options = ClientOptions::parse(format!("mongodb://{address}/?directConnection=true"))
+    let mut options = job
+        .endpoint
+        .client_options(&job.password)
         .await
         .map_err(|_| ReadOutcome::Failed)?;
-    options.credential = Some(
-        Credential::builder()
-            .username(job.endpoint.username.clone())
-            .password(job.password.to_string())
-            .source(job.endpoint.database.clone())
-            .build(),
-    );
     options.server_selection_timeout = Some(max_time.min(Duration::from_secs(2)));
     options.connect_timeout = Some(max_time.min(Duration::from_secs(2)));
-    options.app_name = Some("heimdall-worker".into());
     let client = Client::with_options(options).map_err(|_| ReadOutcome::Failed)?;
     let collection = client
         .database(&job.endpoint.database)
@@ -448,6 +487,9 @@ mod tests {
         });
         let job = MongoJob {
             endpoint: MongoEndpoint {
+                auth_source: None,
+                replica_set: None,
+                tls: None,
                 host: "127.0.0.1".into(),
                 port,
                 database: "heimdall_test".into(),
@@ -490,6 +532,9 @@ mod tests {
             .parse()
             .unwrap();
         let endpoint = MongoEndpoint {
+            auth_source: None,
+            replica_set: None,
+            tls: None,
             host: "127.0.0.1".into(),
             port,
             database: "heimdall_test".into(),

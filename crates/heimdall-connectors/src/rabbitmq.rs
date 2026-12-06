@@ -26,6 +26,12 @@ pub struct RabbitEndpoint {
     pub host: String,
     pub port: u16,
     pub username: String,
+    /// The virtual host; absent means the default `/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_host: Option<String>,
+    /// TLS mode (`require` or `verify`) for amqps; absent means plain amqp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<String>,
 }
 
 impl RabbitEndpoint {
@@ -38,6 +44,10 @@ impl RabbitEndpoint {
                 .username
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            && self.virtual_host.as_deref().is_none_or(|vhost| {
+                !vhost.is_empty() && vhost.len() <= 255 && !vhost.chars().any(char::is_control)
+            })
+            && crate::valid_tls(&self.tls)
     }
 
     pub(crate) fn url(&self, password: &str) -> Option<String> {
@@ -45,10 +55,43 @@ impl RabbitEndpoint {
             return None;
         }
         let host = crate::bracket(&self.host);
-        let mut url = reqwest::Url::parse(&format!("amqp://{host}:{}/%2f", self.port)).ok()?;
+        let scheme = if self.tls.is_some() { "amqps" } else { "amqp" };
+        let mut url = reqwest::Url::parse(&format!("{scheme}://{host}:{}/", self.port)).ok()?;
+        // The whole virtual host is one path segment, so `/` becomes %2f.
+        url.path_segments_mut()
+            .ok()?
+            .pop()
+            .push(self.virtual_host.as_deref().unwrap_or("/"));
         url.set_username(&self.username).ok()?;
         url.set_password(Some(password)).ok()?;
         Some(url.to_string())
+    }
+
+    /// Connects in the endpoint's TLS mode, with Heimdall's own rustls settings
+    /// (lapin's default would check the certificate and pick the process-wide provider).
+    // lapin fixes the connector's error type (tcp-stream's HandshakeError).
+    #[allow(clippy::result_large_err)]
+    pub(crate) async fn connect(&self, password: &str) -> lapin::Result<Connection> {
+        let url = self
+            .url(password)
+            .ok_or(lapin::Error::InvalidConnectionState(
+                lapin::ConnectionState::Error,
+            ))?;
+        let uri: lapin::uri::AMQPUri = url
+            .parse()
+            .map_err(|_| lapin::Error::InvalidConnectionState(lapin::ConnectionState::Error))?;
+        let Some(verify) = self.tls.as_deref().map(|mode| mode == "verify") else {
+            return Connection::connect_uri(uri, ConnectionProperties::default()).await;
+        };
+        let connector = lapin::tcp::RustlsConnector::from(crate::tls_config(verify));
+        let connect = move |uri: &lapin::uri::AMQPUri| {
+            let address = format!("{}:{}", uri.authority.host, uri.authority.port);
+            let stream = lapin::tcp::TcpStream::connect(address)?
+                .into_rustls(&connector, &uri.authority.host)?;
+            stream.set_nonblocking(true)?;
+            Ok(stream)
+        };
+        Connection::connector(uri, Box::new(connect), ConnectionProperties::default()).await
     }
 }
 
@@ -121,15 +164,9 @@ pub struct RabbitJob {
 }
 
 pub async fn test_connection(endpoint: RabbitEndpoint, password: Zeroizing<String>) -> bool {
-    let Some(url) = endpoint.url(&password) else {
-        return false;
-    };
-    timeout(
-        Duration::from_secs(5),
-        Connection::connect(&url, ConnectionProperties::default()),
-    )
-    .await
-    .is_ok_and(|result| result.is_ok())
+    timeout(Duration::from_secs(5), endpoint.connect(&password))
+        .await
+        .is_ok_and(|result| result.is_ok())
 }
 
 pub async fn execute(
@@ -144,7 +181,6 @@ pub async fn execute(
     if *cancel.borrow() {
         return Err(ReadOutcome::CancelledLocal);
     }
-    let url = job.endpoint.url(&job.password).ok_or(ReadOutcome::Failed)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| ReadOutcome::Failed)?
@@ -156,7 +192,7 @@ pub async fn execute(
         + Duration::from_millis(job.template.timeout_ms)
             .min(Duration::from_secs((job.deadline_epoch - now) as u64));
     let connection = tokio::select! {
-        result = timeout_at(cutoff, Connection::connect(&url, ConnectionProperties::default())) => result.map_err(|_| ReadOutcome::Failed)?.map_err(|_| ReadOutcome::Failed)?,
+        result = timeout_at(cutoff, job.endpoint.connect(&job.password)) => result.map_err(|_| ReadOutcome::Failed)?.map_err(|_| ReadOutcome::Failed)?,
         _ = cancel.changed() => return Err(ReadOutcome::CancelledLocal),
     };
     let channel = timeout_at(cutoff, connection.create_channel())
@@ -306,6 +342,8 @@ mod tests {
             .parse()
             .unwrap();
         let endpoint = RabbitEndpoint {
+            tls: None,
+            virtual_host: None,
             host: "127.0.0.1".into(),
             port,
             username: "heimdall".into(),

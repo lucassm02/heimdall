@@ -43,19 +43,43 @@ pub struct GrpcEndpoint {
     pub host: String,
     pub port: u16,
     pub bearer: bool,
+    /// TLS mode (`require` or `verify`); absent means plain-text HTTP/2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<String>,
 }
 
 impl GrpcEndpoint {
     pub fn valid(&self) -> bool {
-        crate::valid_host(&self.host) && self.port != 0
+        crate::valid_host(&self.host) && self.port != 0 && crate::valid_tls(&self.tls)
     }
 
-    fn uri(&self) -> Option<String> {
+    pub(crate) fn uri(&self) -> Option<String> {
         if !self.valid() {
             return None;
         }
         let host = crate::bracket(&self.host);
-        Some(format!("http://{host}:{}", self.port))
+        let scheme = if self.tls.is_some() { "https" } else { "http" };
+        Some(format!("{scheme}://{host}:{}", self.port))
+    }
+
+    /// Plain HTTP/2 through tonic, or TLS through Heimdall's rustls settings with ALPN h2.
+    pub(crate) async fn channel(
+        &self,
+        endpoint: Endpoint,
+    ) -> Result<tonic::transport::Channel, tonic::transport::Error> {
+        let Some(mode) = self.tls.clone() else {
+            return endpoint.connect().await;
+        };
+        let (host, port) = (self.host.clone(), self.port);
+        let connector = tower::service_fn(move |_| {
+            let (host, mode) = (host.clone(), mode.clone());
+            async move {
+                crate::open(&host, port, Some(&mode), &[b"h2"])
+                    .await
+                    .map(hyper_util::rt::TokioIo::new)
+            }
+        });
+        endpoint.connect_with_connector(connector).await
     }
 }
 
@@ -146,7 +170,7 @@ pub async fn execute(
         .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_millis(job.template.timeout_ms));
     let channel = tokio::select! {
-        result = timeout_at(cutoff, endpoint.connect()) => result.map_err(|_| ReadOutcome::Failed)?.map_err(|_| ReadOutcome::Failed)?,
+        result = timeout_at(cutoff, job.endpoint.channel(endpoint)) => result.map_err(|_| ReadOutcome::Failed)?.map_err(|_| ReadOutcome::Failed)?,
         _ = cancel.changed() => return Err(ReadOutcome::CancelledLocal),
     };
     let mut client = tonic::client::Grpc::new(channel).max_decoding_message_size(MAX_MESSAGE_BYTES);
@@ -266,6 +290,7 @@ mod tests {
             .parse()
             .unwrap();
         let endpoint = GrpcEndpoint {
+            tls: None,
             host: "127.0.0.1".into(),
             port,
             bearer: true,

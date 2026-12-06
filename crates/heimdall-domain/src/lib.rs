@@ -131,6 +131,9 @@ pub enum WorkerCommand {
         parameters: Value,
         result_policy: inspector::ResultPolicy,
         deadline_epoch: i64,
+        /// PostgreSQL SSL mode as libpq names it; absent means disable.
+        #[serde(default)]
+        ssl_mode: Option<String>,
     },
     ExecuteHttp {
         contract_version: u16,
@@ -249,6 +252,9 @@ pub enum WorkerCommand {
         correlation_id: Uuid,
         attempt_id: Uuid,
         endpoint: Value,
+        /// The SASL password; empty when the connection does not sign in.
+        #[serde(default)]
+        password: String,
         template: Value,
         parameters: Value,
         idempotency_key: String,
@@ -347,6 +353,9 @@ pub enum WorkerCommand {
         parameters: Value,
         result_policy: inspector::ResultPolicy,
         deadline_epoch: i64,
+        /// PostgreSQL SSL mode as libpq names it; absent means disable.
+        #[serde(default)]
+        ssl_mode: Option<String>,
     },
     SimulateHttp {
         contract_version: u16,

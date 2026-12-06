@@ -85,7 +85,11 @@ The agent lists the connections it may use with `heimdall_list_connections`, the
   "command": {
     "statement": "UPDATE orders\nSET status = 'refunded', refunded_at = now()\nWHERE id = 48213 AND customer_id = 1907"
   },
-  "purpose": "Customer 1907 asked for a refund of order 48213 in ticket SUP-1204. Mark it as refunded."
+  "purpose": "Customer 1907 asked for a refund of order 48213 in ticket SUP-1204. Mark it as refunded.",
+  "risk": {
+    "level": "moderate",
+    "reason": "Changes one row in production, found by its primary key. Reversible by setting the status back."
+  }
 }
 ```
 
@@ -98,13 +102,14 @@ The agent lists the connections it may use with `heimdall_list_connections`, the
     "headers": { "Authorization": { "$var": "PAYMENTS_API_KEY" } },   // filled in by Heimdall, never shown to the agent
     "body": "{\"order_id\": 48213, \"amount\": 189.90, \"reason\": \"SUP-1204\"}"
   },
-  "purpose": "Refund $189.90 for order 48213 in the payment gateway."
+  "purpose": "Refund $189.90 for order 48213 in the payment gateway.",
+  "risk": { "level": "high", "reason": "Moves real money to the customer; a refund can't be undone from here." }
 }
 ```
 
 ### 2. You review exactly what will run
 
-All three land under **Requests**, and the desktop app raises a notification. Open one to see the full command, the connection, the risk and the timeline. Then choose:
+All three land under **Requests**, and the desktop app raises a notification. Each command arrives with the agent's **objective** (what it wants and why) and its own **risk** assessment: low, moderate or high, with the reason. Heimdall's MCP instructions tell agents how to judge it. Open a request to see the full command, the connection, both blocks and the timeline. Then choose:
 
 | Button | What happens |
 | --- | --- |
@@ -358,7 +363,7 @@ Administrators create operator or agent identities, issue and revoke tokens, cre
 
 Each connection can hold named **variables** (`POST /v1/connections/{id}/variables` with `name` and `value`, `DELETE …/variables/{name}`): values go to the vault like connection passwords, and agents and the console only ever see names. An agent passes `{"$var": "NAME"}` as a parameter value; the value reaches only the worker job. The console shows the parameter values an agent sent, with variable references by name.
 
-The console signs in its single local user with a password stored as an Argon2id hash (`POST /v1/console/login` returns a 12-hour token; `POST /v1/console/password` sets or changes it; `POST /v1/console/logout` revokes the session). Changing the password ends every password session; an optional hint, shown on the sign-in screen, must not contain the password. After five consecutive wrong passwords sign-in waits 1, 2, 4 … up to 60 minutes per attempt (`GET /v1/console/auth` reports the wait). The owner can opt in to erasing all data after 5–100 consecutive failures (`POST /v1/console/protection`) or erase it on demand (`POST /v1/console/wipe`, password required): connections, vault secrets and variables, operations, requests, results, audit and access tokens are deleted and the console asks for a new password. The connection test endpoint supports PostgreSQL, SQL Server, MySQL, MariaDB, Oracle, Cassandra, DynamoDB and GraphQL on loopback; it probes the target in the worker and returns only `{"ok":true|false}`. Remote database targets require a later TLS implementation or an authenticated local tunnel. Keep the API behind a trusted local or TLS-terminating proxy when exposing it beyond the host, because bearer tokens use the HTTP Authorization header.
+The console signs in its single local user with a password stored as an Argon2id hash (`POST /v1/console/login` returns a 12-hour token; `POST /v1/console/password` sets or changes it; `POST /v1/console/logout` revokes the session). Changing the password ends every password session; an optional hint, shown on the sign-in screen, must not contain the password. After five consecutive wrong passwords sign-in waits 1, 2, 4 … up to 60 minutes per attempt (`GET /v1/console/auth` reports the wait). The owner can opt in to erasing all data after 5–100 consecutive failures (`POST /v1/console/protection`) or erase it on demand (`POST /v1/console/wipe`, password required): connections, vault secrets and variables, operations, requests, results, audit and access tokens are deleted and the console asks for a new password. The connection test endpoint supports PostgreSQL, SQL Server, MySQL, MariaDB, Oracle, Cassandra, DynamoDB and GraphQL on loopback; it probes the target in the worker and returns only `{"ok":true|false}`. PostgreSQL connections take an optional `ssl_mode` with libpq's names: `disable`, `prefer` (the console's default), `require` and `verify-full`, which also checks the certificate against the system's trusted roots and the host name. MySQL and MariaDB take `ssl_mode` (`disabled`, `required`, `verify_identity`); MongoDB takes `tls`, `auth_source` and `replica_set`; Elasticsearch, OpenSearch, GraphQL, SOAP, S3, MinIO, DynamoDB and SQS take `https`. Redis, Memcached, RabbitMQ (amqps), gRPC, Cassandra and Kafka take `tls`: `require` encrypts without checking the certificate, `verify` also checks it against the system's trusted roots and the host name. Redis also takes `username` (ACL) and `database`; RabbitMQ `virtual_host`; Cassandra `datacenter`; Kafka `sasl_mechanism` (`PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`) with `username` and the connection's password; SFTP `auth` (`password`, or `key` for an unencrypted private key). Keep the API behind a trusted local or TLS-terminating proxy when exposing it beyond the host, because bearer tokens use the HTTP Authorization header.
 
 Operation templates are structured reads with a table, selected columns, optional source-to-output `aliases`, typed equality parameters and a row limit of at most 10 million. Administrators create them at `POST /v1/connections/{id}/operations` and create immutable revisions at `POST /v1/operations/{id}/revisions`. A versioned policy is posted to `/v1/connections/{id}/policy` as `{"rules":[{"operation_id":"...","revision":1,"class":"preapproved"}],"result":{"fields":[{"path":["secret"],"action":"mask"},{"path":["payload","safe"],"action":"allow"}]}}`. Output paths name source columns, even when an alias is used. Allowed scalar columns remain available under a policy without `result.fields`; JSON leaves require explicit paths, and unclassified JSON and arrays are suppressed. Automatic authorization classes require an explicit revision; a new revision needs a new policy version. Agents submit to `POST /v1/requests` with a session, connection, operation, revision, typed parameters, purpose, idempotency key and Unix deadline. An unknown operation within scope waits at `awaiting_approval`; an operator with the `approve` role (and, on a restricted connection, its `approve` grant) calls `POST /v1/requests/{id}/approve` or `/deny`. A refused request never enters the worker queue.
 

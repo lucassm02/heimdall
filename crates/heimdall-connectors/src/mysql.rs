@@ -19,6 +19,10 @@ pub struct MySqlEndpoint {
     pub port: u16,
     pub database: String,
     pub username: String,
+    /// `disabled` (absent), `required` (encrypted, certificate not checked) or
+    /// `verify_identity` (certificate chain and host name checked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssl_mode: Option<String>,
 }
 
 impl MySqlEndpoint {
@@ -28,6 +32,10 @@ impl MySqlEndpoint {
             && identifier(&self.database)
             && !self.username.is_empty()
             && self.username.len() <= 128
+            && self
+                .ssl_mode
+                .as_deref()
+                .is_none_or(|mode| matches!(mode, "disabled" | "required" | "verify_identity"))
     }
 }
 
@@ -184,12 +192,27 @@ pub(crate) async fn connect_detailed(
     if password.is_empty() || password.len() > 4096 {
         return Err("Informe a senha.".into());
     }
+    let ssl = match endpoint.ssl_mode.as_deref() {
+        Some("required") => Some(
+            mysql_async::SslOpts::default()
+                .with_danger_accept_invalid_certs(true)
+                .with_danger_skip_domain_validation(true),
+        ),
+        Some("verify_identity") => Some(mysql_async::SslOpts::default()),
+        _ => None,
+    };
+    if ssl.is_some() {
+        // mysql_async takes the process-wide rustls provider, and the tree builds
+        // both ring and aws-lc, so one must be chosen. Err means one is already set.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
     let opts = OptsBuilder::default()
         .ip_or_hostname(endpoint.host.clone())
         .tcp_port(endpoint.port)
         .user(Some(endpoint.username.clone()))
         .pass(Some(password.to_owned()))
-        .db_name(Some(endpoint.database.clone()));
+        .db_name(Some(endpoint.database.clone()))
+        .ssl_opts(ssl);
     timeout(Duration::from_secs(5), Conn::new(opts))
         .await
         .map_err(|_| {
@@ -451,6 +474,7 @@ mod tests {
 
     async fn real_read(port: u16) {
         let endpoint = MySqlEndpoint {
+            ssl_mode: None,
             host: "127.0.0.1".into(),
             port,
             database: "heimdall_test".into(),

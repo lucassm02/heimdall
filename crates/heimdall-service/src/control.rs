@@ -241,6 +241,7 @@ mod tests {
                     port: 5432,
                     database: "test".into(),
                     username: "reader".into(),
+                    ssl_mode: None,
                 },
                 "secret".into(),
             )

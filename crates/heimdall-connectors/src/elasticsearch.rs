@@ -25,6 +25,9 @@ pub struct ElasticsearchEndpoint {
     pub port: u16,
     #[serde(default)]
     pub username: Option<String>,
+    /// HTTPS instead of HTTP; absent means HTTP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub https: Option<bool>,
 }
 
 impl ElasticsearchEndpoint {
@@ -302,8 +305,10 @@ async fn fetch(job: &ElasticsearchJob) -> Result<Vec<Value>, ReadOutcome> {
         .map_err(|_| ReadOutcome::Failed)?;
     let host = crate::bracket(&job.endpoint.host);
     let url = format!(
-        "http://{host}:{}/{}/_search",
-        job.endpoint.port, job.template.index
+        "{}://{host}:{}/{}/_search",
+        crate::scheme(job.endpoint.https),
+        job.endpoint.port,
+        job.template.index
     );
     let body = query_body(&job.template, &job.parameters).ok_or(ReadOutcome::Failed)?;
     let mut request = client.post(url).json(&body);
@@ -483,6 +488,7 @@ mod tests {
         template.timeout_ms = 100;
         let make_job = || ElasticsearchJob {
             endpoint: ElasticsearchEndpoint {
+                https: None,
                 host: "127.0.0.1".into(),
                 port,
                 username: None,
@@ -520,6 +526,7 @@ mod tests {
         };
         let port: u16 = port.parse().unwrap();
         let endpoint = ElasticsearchEndpoint {
+            https: None,
             host: "127.0.0.1".into(),
             port,
             username: None,

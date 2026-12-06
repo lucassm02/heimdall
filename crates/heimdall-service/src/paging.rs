@@ -5,7 +5,6 @@ use heimdall_domain::transform::TRANSFORM_VERSION;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
     sync::OnceLock,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -132,27 +131,25 @@ fn kind(value: &Value) -> &'static str {
     }
 }
 
+/// Columns in the order the source returned them.
 fn schema(rows: &[Value]) -> Vec<SchemaField> {
-    let mut fields = BTreeMap::<String, &'static str>::new();
+    let mut fields = Vec::<SchemaField>::new();
     for row in rows {
         if let Some(object) = row.as_object() {
             for (name, value) in object {
                 let detected = kind(value);
-                fields
-                    .entry(name.clone())
-                    .and_modify(|existing| {
-                        if *existing == "unknown" {
-                            *existing = detected;
-                        }
-                    })
-                    .or_insert(detected);
+                match fields.iter_mut().find(|field| &field.name == name) {
+                    Some(field) if field.value_kind == "unknown" => field.value_kind = detected,
+                    Some(_) => {}
+                    None => fields.push(SchemaField {
+                        name: name.clone(),
+                        value_kind: detected,
+                    }),
+                }
             }
         }
     }
     fields
-        .into_iter()
-        .map(|(name, value_kind)| SchemaField { name, value_kind })
-        .collect()
 }
 
 fn measure(response: &mut PageResponse, known: bool) -> Result<(), StoreError> {

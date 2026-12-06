@@ -19,6 +19,9 @@ pub struct GraphQlEndpoint {
     pub port: u16,
     pub path: String,
     pub bearer: bool,
+    /// HTTPS instead of HTTP; absent means HTTP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub https: Option<bool>,
 }
 
 impl GraphQlEndpoint {
@@ -40,7 +43,13 @@ impl GraphQlEndpoint {
             return None;
         }
         let host = crate::bracket(&self.host);
-        reqwest::Url::parse(&format!("http://{host}:{}{}", self.port, self.path)).ok()
+        reqwest::Url::parse(&format!(
+            "{}://{host}:{}{}",
+            crate::scheme(self.https),
+            self.port,
+            self.path
+        ))
+        .ok()
     }
 }
 
@@ -450,6 +459,7 @@ mod tests {
             .parse()
             .unwrap();
         let endpoint = GraphQlEndpoint {
+            https: None,
             host: "127.0.0.1".into(),
             port,
             path: "/graphql".into(),

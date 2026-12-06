@@ -6,6 +6,13 @@ export function Badge({ state }: { state: string }) {
   return <span className={`state state-${state}`}>{label(state)}</span>
 }
 
+/** Low, moderate or high, from the agent's own assessment or Heimdall's template review. */
+export function RiskLevel({ level }: { level: string }) {
+  const tone = level === 'low' ? 'low' : level === 'high' ? 'high' : 'moderate'
+  const name = level === 'low' ? t('Low risk') : level === 'high' ? t('High risk') : level === 'moderate' || level === 'medium' ? t('Moderate risk') : label(level)
+  return <span className={`risk risk-${tone}`}>{name}</span>
+}
+
 export function CommandView({ value, loading }: { value: Command | null; loading?: boolean }) {
   if (loading) return <pre className="command command-loading" aria-busy="true">{t('Loading query…')}</pre>
   if (!value) return <pre className="command command-empty">{t('Query unavailable for this request.')}</pre>

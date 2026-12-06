@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { api, post, type Connection, type RequestView, type RevisionView } from './api'
 import { connectorName } from './connectors'
 import { command, destination, label, relative } from './format'
-import { Badge, CommandView, Empty, Parameters } from './ui'
+import { Badge, CommandView, Empty, Parameters, RiskLevel } from './ui'
 import { commandSummary, commandText } from './commands'
 import { t } from './i18n'
 
@@ -60,9 +60,10 @@ export function Requests({ token, rows, pending, connections, updatedAt, offline
   }
   const cancel = async (row: RequestView) => {
     setDeciding(state => ({ ...state, [row.id]: 'cancel' }))
+    // On success the row keeps "Cancelling…" until it leaves Running; only a refused cancel brings the button back.
     try { await post(token, `/v1/requests/${row.id}/cancel`); notify(t('Cancellation requested.')) }
-    catch { notify(t('This request already finished.')) }
-    finally { refresh(); setDeciding(state => { const next = { ...state }; delete next[row.id]; return next }) }
+    catch { notify(t('This request already finished.')); setDeciding(state => { const next = { ...state }; delete next[row.id]; return next }) }
+    finally { refresh() }
   }
 
   return <section className="page" aria-labelledby="requests-title">
@@ -90,6 +91,7 @@ export function Requests({ token, rows, pending, connections, updatedAt, offline
           <span className="meta">{row.agent_name} · {relative(row.created_at)} · <span className={expiring ? 'expiring' : ''}>{row.deadline_epoch < now ? t('expired {time}', { time: relative(row.deadline_epoch) }) : t('expires {time}', { time: relative(row.deadline_epoch) })}</span></span>
         </div>
         {row.purpose && <p className="ticket-purpose">{row.purpose}</p>}
+        {row.command && row.agent_risk && <p className="ticket-risk"><RiskLevel level={row.agent_risk} />{row.agent_risk_reason && <span className="muted"> {row.agent_risk_reason}</span>}</p>}
         {row.command ? <CommandView value={commandText(row.parameters)} /> : <>
           <CommandView value={command(kind(row.connection_id), revision?.template)} loading={!revision && !!kind(row.connection_id)} />
           <Parameters values={row.parameters} />

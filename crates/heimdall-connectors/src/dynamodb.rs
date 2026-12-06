@@ -21,6 +21,9 @@ pub struct DynamoEndpoint {
     pub port: u16,
     pub region: String,
     pub access_key_id: String,
+    /// HTTPS instead of HTTP; absent means HTTP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub https: Option<bool>,
 }
 
 impl DynamoEndpoint {
@@ -49,7 +52,11 @@ impl DynamoEndpoint {
         let config = aws_sdk_dynamodb::Config::builder()
             .behavior_version(BehaviorVersion::latest())
             .region(Region::new(self.region.clone()))
-            .endpoint_url(format!("http://{host}:{}", self.port))
+            .endpoint_url(format!(
+                "{}://{host}:{}",
+                crate::scheme(self.https),
+                self.port
+            ))
             .credentials_provider(Credentials::new(
                 self.access_key_id.clone(),
                 secret.to_owned(),
@@ -321,6 +328,7 @@ mod tests {
 
     fn endpoint() -> DynamoEndpoint {
         DynamoEndpoint {
+            https: None,
             host: "127.0.0.1".into(),
             port: 18000,
             region: "us-east-1".into(),

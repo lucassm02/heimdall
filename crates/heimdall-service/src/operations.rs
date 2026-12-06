@@ -465,6 +465,23 @@ pub struct SubmitInput {
     pub deadline_epoch: i64,
 }
 
+/// The agent's own reading of what its command could do: `low`, `moderate` or `high`,
+/// with the reason. The operator sees it next to the command; policy never trusts it.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentRisk {
+    pub level: String,
+    pub reason: String,
+}
+
+impl AgentRisk {
+    fn valid(&self) -> bool {
+        matches!(self.level.as_str(), "low" | "moderate" | "high")
+            && !self.reason.trim().is_empty()
+            && self.reason.len() <= 400
+    }
+}
+
 /// What an agent sends to run a command it wrote itself.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -473,6 +490,7 @@ pub struct CommandInput {
     pub connection_id: String,
     pub command: Value,
     pub purpose: String,
+    pub risk: AgentRisk,
     pub idempotency_key: Option<String>,
     pub deadline_epoch: Option<i64>,
 }
@@ -707,6 +725,18 @@ impl Store {
         actor: &Principal,
         input: SubmitInput,
     ) -> Result<RequestRecord, StoreError> {
+        self.submit(actor, input, None)
+    }
+
+    fn submit(
+        &self,
+        actor: &Principal,
+        input: SubmitInput,
+        risk: Option<&AgentRisk>,
+    ) -> Result<RequestRecord, StoreError> {
+        if risk.is_some_and(|risk| !risk.valid()) {
+            return Err(StoreError::Invalid);
+        }
         if actor.kind != IdentityKind::Agent || !actor.has(Role::Execute) {
             return Err(StoreError::Forbidden);
         }
@@ -750,6 +780,13 @@ impl Store {
             ))
             .map_err(internal)?,
         );
+        // A retry that changes the stated risk is a different request.
+        let idem = match risk {
+            Some(risk) => {
+                digest(&serde_json::to_vec(&(&idem, &risk.level, &risk.reason)).map_err(internal)?)
+            }
+            None => idem,
+        };
         let session: i64 = tx.query_row("SELECT count(*) FROM sessions WHERE id=?1 AND agent_id=?2 AND revoked_at IS NULL AND expires_at>CURRENT_TIMESTAMP",params![input.session_id,actor.id],|row|row.get(0)).map_err(internal)?;
         if session == 0 {
             return Err(StoreError::Forbidden);
@@ -867,7 +904,7 @@ impl Store {
             Decision::AwaitingApproval => "awaiting_approval",
             Decision::Denied => "denied",
         };
-        tx.execute("INSERT INTO requests(id,correlation_id,session_id,connection_id,operation_id,revision,idempotency_key,payload_hash,protected_payload,purpose,state,deadline_epoch,idempotency_hash) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",params![id,correlation_id,input.session_id,input.connection_id,input.operation_id,input.revision,input.idempotency_key,payload_hash,encrypted,input.purpose,state,input.deadline_epoch,idem]).map_err(internal)?;
+        tx.execute("INSERT INTO requests(id,correlation_id,session_id,connection_id,operation_id,revision,idempotency_key,payload_hash,protected_payload,purpose,state,deadline_epoch,idempotency_hash,agent_risk,agent_risk_reason) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",params![id,correlation_id,input.session_id,input.connection_id,input.operation_id,input.revision,input.idempotency_key,payload_hash,encrypted,input.purpose,state,input.deadline_epoch,idem,risk.map(|r| &r.level),risk.map(|r| &r.reason)]).map_err(internal)?;
         if consume_once {
             tx.execute("INSERT INTO policy_once_uses(policy_id,policy_version,operation_id,revision,request_id) VALUES (?1,?2,?3,?4,?5)",params![policy_id,version,input.operation_id,input.revision,id]).map_err(internal)?;
         }
@@ -1067,7 +1104,7 @@ impl Store {
             Some(id) => id,
             None => self.create_session(actor)?,
         };
-        self.submit_request(
+        self.submit(
             actor,
             SubmitInput {
                 session_id,
@@ -1083,6 +1120,7 @@ impl Store {
                     .deadline_epoch
                     .unwrap_or_else(|| epoch() + COMMAND_MAX_SECONDS - 60),
             },
+            Some(&input.risk),
         )
     }
 
@@ -1610,6 +1648,7 @@ mod tests {
                     port: 5432,
                     database: "test".into(),
                     username: "test".into(),
+                    ssl_mode: None,
                 },
                 "secret".into(),
             )
@@ -1673,6 +1712,44 @@ mod tests {
             )
             .unwrap();
     }
+    #[test]
+    fn command_keeps_the_agents_risk_and_rejects_an_unknown_level() {
+        let f = fixture();
+        let command = |level: &str| CommandInput {
+            session_id: None,
+            connection_id: f.connection_id.clone(),
+            command: serde_json::json!({"statement": "SELECT 1"}),
+            purpose: "Check the connection answers".into(),
+            risk: AgentRisk {
+                level: level.into(),
+                reason: "Constant read, no table touched".into(),
+            },
+            idempotency_key: None,
+            deadline_epoch: None,
+        };
+        assert!(matches!(
+            f.store.submit_command(&f.agent, command("tiny")),
+            Err(StoreError::Invalid)
+        ));
+        let record = f.store.submit_command(&f.agent, command("low")).unwrap();
+        let listed = f
+            .store
+            .console_requests(&f.approver, crate::console::RequestFilter::default())
+            .unwrap();
+        let listed = serde_json::to_value(listed).unwrap();
+        let shown = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == record.id.as_str())
+            .unwrap();
+        assert_eq!(shown["agent_risk"], "low");
+        assert_eq!(
+            shown["agent_risk_reason"],
+            "Constant read, no table touched"
+        );
+    }
+
     #[test]
     fn repeated_requests_and_session_budget_leave_polling_available() {
         let f = fixture();

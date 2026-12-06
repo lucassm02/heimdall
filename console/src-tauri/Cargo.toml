@@ -22,5 +22,7 @@ ureq = { version = "3", default-features = false, features = ["json"] }
 [target.'cfg(windows)'.dependencies]
 # Title bar colors through DWM; already in the tree via Tauri.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm"] }
+# Clickable toasts; already in the tree via tauri-plugin-notification.
+tauri-winrt-notification = "0.8"
 
 [workspace]

@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use ssh2::{HashType, Session, Sftp};
 use std::{
     io::Read,
-    net::{IpAddr, SocketAddr, TcpStream},
+    net::{SocketAddr, TcpStream, ToSocketAddrs},
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -26,6 +26,10 @@ pub struct SftpEndpoint {
     pub username: String,
     pub root: String,
     pub host_key_sha256: String,
+    /// `password` or `key` (an unencrypted private key in PEM or OpenSSH format);
+    /// absent means `key`, as connections made before the option.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<String>,
 }
 
 impl SftpEndpoint {
@@ -47,11 +51,15 @@ impl SftpEndpoint {
                 .host_key_sha256
                 .bytes()
                 .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            && matches!(self.auth.as_deref(), None | Some("password" | "key"))
     }
 
+    /// The first address the host resolves to. The pinned host key still has to match.
     fn address(&self) -> Option<SocketAddr> {
-        let host = self.host.parse::<IpAddr>().ok()?;
-        Some(SocketAddr::new(host, self.port))
+        (self.host.as_str(), self.port)
+            .to_socket_addrs()
+            .ok()?
+            .next()
     }
 }
 
@@ -119,9 +127,12 @@ pub(crate) fn connect(
     if actual != endpoint.host_key_sha256 {
         return Err(ReadOutcome::Failed);
     }
-    session
-        .userauth_pubkey_memory(&endpoint.username, None, private_key, None)
-        .map_err(|_| ReadOutcome::Failed)?;
+    let signed_in = if endpoint.auth.as_deref() == Some("password") {
+        session.userauth_password(&endpoint.username, private_key)
+    } else {
+        session.userauth_pubkey_memory(&endpoint.username, None, private_key, None)
+    };
+    signed_in.map_err(|_| ReadOutcome::Failed)?;
     if !session.authenticated() {
         return Err(ReadOutcome::Failed);
     }
@@ -260,6 +271,7 @@ mod tests {
 
     fn fixture() -> (SftpEndpoint, Zeroizing<String>) {
         let endpoint = SftpEndpoint {
+            auth: None,
             host: "127.0.0.1".into(),
             port: std::env::var("HEIMDALL_TEST_SFTP_PORT")
                 .unwrap()
@@ -286,6 +298,7 @@ mod tests {
     #[test]
     fn fixed_relative_path_and_host_pin_are_required() {
         let endpoint = SftpEndpoint {
+            auth: None,
             host: "127.0.0.1".into(),
             port: 19022,
             username: "heimdalltest".into(),

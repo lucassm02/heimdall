@@ -2,11 +2,12 @@ import { useEffect, useState } from 'react'
 import { api, followProgress, post, type Connection, type ProgressEvent, type RequestDetail, type ResultPage, type RevisionView } from './api'
 import { connectorName } from './connectors'
 import { command, date, destination, label, relative, short } from './format'
-import { Badge, CommandView, Parameters } from './ui'
+import { Badge, CommandView, Parameters, RiskLevel } from './ui'
 import { commandSummary, commandText } from './commands'
 import { t } from './i18n'
 
-const cancellation = (kind?: string) => kind === 'postgres' || kind === 'sql_server'
+// Only these targets confirm a stop; free-form SQL Server commands are abandoned, not stopped.
+const cancellation = (kind: string | undefined, command: boolean) => kind === 'postgres' || (kind === 'sql_server' && !command)
   ? t('The database confirms the stop.')
   : kind === 'sqlite' ? t('The SQLite engine stops the local query before confirming.')
     : t('Local delivery stops; the remote run may continue.')
@@ -76,29 +77,35 @@ export function RequestDrawer({ token, id, connections, canDecide, close, change
         <button className="close" onClick={close} aria-label={t('Close details')}>×</button>
       </header>
       {detail && <div className="drawer-body">
-        {detail.purpose && <blockquote className="purpose">{detail.purpose}</blockquote>}
+        {detail.purpose && <section className="detail-section"><h3>{t('Objective')}</h3><p className="purpose">{detail.purpose}</p></section>}
         {detail.command ? <CommandView value={commandText(detail.parameters)} /> : <>
           <CommandView value={command(kind, revision?.template)} loading={revision === undefined} />
           <Parameters values={detail.parameters} />
         </>}
+        <section className="detail-section"><h3>{t('Risk')}</h3>
+          {detail.command
+            ? detail.agent_risk
+              ? <><p><RiskLevel level={detail.agent_risk} /> <small className="muted">{t('as assessed by the agent')}</small></p>{detail.agent_risk_reason && <p className="risk-reason">{detail.agent_risk_reason}</p>}</>
+              : <p className="muted">{t('The agent did not assess the risk of this command.')}</p>
+            : <><p><RiskLevel level={detail.risk.level} /> <small className="muted">{t('as assessed by Heimdall from the operation')}</small></p>{detail.risk.reasons.length > 0 && <ul className="reasons">{detail.risk.reasons.map(reason => <li key={reason}>{label(reason)}</li>)}</ul>}</>}
+        </section>
         {detail.state === 'awaiting_approval' && canDecide && <div className="decision-bar">
           <p>{t('Decision valid until {date}.', { date: date(detail.decision_valid_until_epoch) })}</p>
           <div className="actions"><button className="button approve" disabled={busy} onClick={() => void act('approve', t('Approved: {title}', { title }))}>{t('Approve')}</button>{detail.command && <button className="button" disabled={busy} title={t('Approves now and stops asking about this exact command')} onClick={() => void act('approve?always=true', t('Always allowed. This command will not ask for approval again.'))}>{t('Always allow')}</button>}<button className="button deny" disabled={busy} onClick={() => void act('deny', t('Denied: {title}', { title }))}>{t('Deny')}</button>{detail.command && <button className="button ghost" disabled={busy} title={t('Denies and blocks this exact command from now on')} onClick={() => void act('deny?always=true', t('Always blocked.'))}>{t('Always block')}</button>}</div>
         </div>}
         {['queued', 'executing'].includes(detail.state) && <div className="decision-bar">
-          <p>{t('Running.')} {cancellation(kind)}</p>
+          <p>{t('Running.')} {cancellation(kind, detail.command)}</p>
           <button className="button ghost" disabled={busy} onClick={() => void act('cancel', t('Cancellation requested.'))}>{t('Cancel run')}</button>
         </div>}
-        {events.some(event => event.kind === 'cancellation_requested') && detail.state !== 'cancelled_confirmed' && <p className="warning">{t('Cancellation requested; waiting for the target to confirm.')}</p>}
+        {events.some(event => event.kind === 'cancellation_requested') && ['queued', 'executing'].includes(detail.state) && <p className="warning">{t('Cancellation requested; waiting for the target to confirm.')}</p>}
+        {events.some(event => event.kind === 'cancelled_local') && <p className="warning">{t('Cancelled in Heimdall. The target did not confirm it stopped, so the command may have finished there.')}</p>}
 
         <dl className="detail-grid">
           <Detail title={t('Connection')} value={`${connectorName(kind ?? '')} · ${destination(detail.endpoint)}`} />
-          <Detail title={t('Risk')} value={label(detail.risk.level)} />
           {!detail.command && <Detail title={t('Policy rule')} value={label(detail.rule_class)} />}
           {!detail.command && <Detail title={t('Operation revision')} value={`${detail.revision} · ${t('policy v{version}', { version: detail.policy_version })}`} />}
           <Detail title={t('Agent session')} value={short(detail.session_id)} />
         </dl>
-        {detail.risk.reasons.length > 0 && <section className="detail-section"><h3>{t('Why this risk')}</h3><ul className="reasons">{detail.risk.reasons.map(reason => <li key={reason}>{label(reason)}</li>)}</ul></section>}
         <section className="detail-section"><h3>{t('Timeline')}</h3><ol className="timeline">{events.map(event => <li key={event.id}><strong>{label(event.kind)}</strong><small>{date(event.occurred_at)}</small></li>)}</ol></section>
         {preview && <section className="detail-section"><h3>{t('Result delivered to the agent')}</h3><p className="muted">{preview.coverage.partial ? t('Partial coverage') : t('Full coverage')} · {t('{count} rows', { count: preview.coverage.stored_rows })} · {preview.budget.bytes} bytes</p><pre className="preview">{JSON.stringify(preview.rows, null, 2)}</pre>{preview.next_cursor && <small className="muted">{t('More pages are available.')}</small>}</section>}
         <p className="correlation">{t('Correlation')} {detail.correlation_id}</p>

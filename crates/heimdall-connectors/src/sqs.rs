@@ -22,6 +22,9 @@ pub struct SqsEndpoint {
     pub port: u16,
     pub region: String,
     pub access_key_id: String,
+    /// HTTPS instead of HTTP; absent means HTTP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub https: Option<bool>,
 }
 
 impl SqsEndpoint {
@@ -50,7 +53,11 @@ impl SqsEndpoint {
         let config = aws_sdk_sqs::Config::builder()
             .behavior_version(BehaviorVersion::latest())
             .region(Region::new(self.region.clone()))
-            .endpoint_url(format!("http://{host}:{}", self.port))
+            .endpoint_url(format!(
+                "{}://{host}:{}",
+                crate::scheme(self.https),
+                self.port
+            ))
             .credentials_provider(Credentials::new(
                 self.access_key_id.clone(),
                 secret.to_owned(),
@@ -68,7 +75,7 @@ impl SqsEndpoint {
             return None;
         };
         let segments = url.path_segments()?.collect::<Vec<_>>();
-        if url.scheme() != "http"
+        if url.scheme() != crate::scheme(self.https)
             || !url.username().is_empty()
             || url.password().is_some()
             || url.query().is_some()
@@ -81,7 +88,12 @@ impl SqsEndpoint {
             return None;
         }
         let host = crate::bracket(&self.host);
-        Some(format!("http://{host}:{}{}", self.port, url.path()))
+        Some(format!(
+            "{}://{host}:{}{}",
+            crate::scheme(self.https),
+            self.port,
+            url.path()
+        ))
     }
 }
 
@@ -341,6 +353,7 @@ mod tests {
             .parse()
             .unwrap();
         let endpoint = SqsEndpoint {
+            https: None,
             host: "127.0.0.1".into(),
             port,
             region: "us-east-1".into(),

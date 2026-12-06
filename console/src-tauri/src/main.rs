@@ -75,7 +75,7 @@ fn main() {
             let minimized = std::env::args().any(|arg| arg == "--minimized");
             thread::spawn(move || {
                 if let Err(error) = run(&handle, minimized) {
-                    notify(&handle, "Heimdall não iniciou", &error);
+                    notify(&handle, "Heimdall não iniciou", &error, None);
                     set_status(&handle, &format!("Heimdall · erro: {error}"));
                 }
             });
@@ -336,6 +336,7 @@ fn watch(app: &AppHandle, paths: &Paths, token: &str) {
                                 request.connection_name,
                                 clip(&request.purpose, 180)
                             ),
+                            Some(&request.id),
                         );
                     }
                 }
@@ -345,6 +346,7 @@ fn watch(app: &AppHandle, paths: &Paths, token: &str) {
                             app,
                             "Execução falhou",
                             &format!("{} em {}", request.operation_name, request.connection_name),
+                            Some(&request.id),
                         );
                     }
                 }
@@ -391,7 +393,27 @@ fn clip(text: &str, limit: usize) -> String {
     }
 }
 
-fn notify(app: &AppHandle, title: &str, body: &str) {
+/// Clicking the notification opens the console, on `request` when given.
+fn notify(app: &AppHandle, title: &str, body: &str, request: Option<&str>) {
+    // The plugin ignores clicks on Windows; the toast's own activation event does not.
+    #[cfg(windows)]
+    {
+        let handle = app.clone();
+        let request = request.map(str::to_owned);
+        let shown = tauri_winrt_notification::Toast::new(&app.config().identifier)
+            .title(title)
+            .text1(body)
+            .on_activated(move |_| {
+                show_console(&handle, request.as_deref());
+                Ok(())
+            })
+            .show();
+        if shown.is_ok() {
+            return;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = request;
     let _ = app.notification().builder().title(title).body(body).show();
 }
 

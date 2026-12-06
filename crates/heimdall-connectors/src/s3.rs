@@ -22,6 +22,9 @@ pub struct S3Endpoint {
     pub port: u16,
     pub region: String,
     pub access_key_id: String,
+    /// HTTPS instead of HTTP; absent means HTTP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub https: Option<bool>,
 }
 
 impl S3Endpoint {
@@ -50,7 +53,11 @@ impl S3Endpoint {
         let config = aws_sdk_s3::Config::builder()
             .behavior_version(BehaviorVersion::latest())
             .region(Region::new(self.region.clone()))
-            .endpoint_url(format!("http://{host}:{}", self.port))
+            .endpoint_url(format!(
+                "{}://{host}:{}",
+                crate::scheme(self.https),
+                self.port
+            ))
             .force_path_style(true)
             .credentials_provider(Credentials::new(
                 self.access_key_id.clone(),
@@ -212,6 +219,7 @@ mod tests {
 
     fn endpoint(port: u16) -> S3Endpoint {
         S3Endpoint {
+            https: None,
             host: "127.0.0.1".into(),
             port,
             region: "us-east-1".into(),

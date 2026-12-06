@@ -22,6 +22,12 @@ pub struct CassandraEndpoint {
     pub port: u16,
     pub keyspace: String,
     pub username: Option<String>,
+    /// TLS mode (`require` or `verify`); absent means plain text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<String>,
+    /// The local datacenter, whose nodes are tried first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datacenter: Option<String>,
 }
 
 impl CassandraEndpoint {
@@ -30,6 +36,10 @@ impl CassandraEndpoint {
             && self.port != 0
             && identifier(&self.keyspace)
             && self.username.as_ref().is_none_or(|name| identifier(name))
+            && crate::valid_tls(&self.tls)
+            && self.datacenter.as_deref().is_none_or(|dc| {
+                !dc.is_empty() && dc.len() <= 128 && !dc.chars().any(char::is_control)
+            })
     }
 }
 
@@ -138,6 +148,13 @@ pub(crate) async fn connect(
         SessionBuilder::new().known_node(format!("{}:{}", endpoint.host, endpoint.port));
     if let Some(username) = &endpoint.username {
         builder = builder.user(username, password);
+    }
+    if let Some(mode) = &endpoint.tls {
+        let config = std::sync::Arc::new(crate::tls_config(mode == "verify"));
+        builder = builder.tls_context(Some(config));
+    }
+    if let Some(datacenter) = &endpoint.datacenter {
+        builder = builder.prefer_datacenter(datacenter.clone());
     }
     timeout(Duration::from_secs(5), builder.build())
         .await
@@ -314,6 +331,8 @@ mod tests {
 
     fn endpoint() -> CassandraEndpoint {
         CassandraEndpoint {
+            tls: None,
+            datacenter: None,
             host: "127.0.0.1".into(),
             port: 9042,
             keyspace: "heimdall_test".into(),

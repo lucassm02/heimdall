@@ -100,7 +100,15 @@ export function CreateConnection({ token, close, created }: { token: string; clo
         <label className="field"><span>Tags <em> {t('optional')}</em></span><input value={tags} placeholder={t('dev, staging, production')} onChange={event => setTags(event.target.value)} /><small>{t('Separate with commas.')}</small></label>
       </div>
       <div className="grid-2">{spec.fields.filter(field => !field.advanced).map(input)}
-        {spec.secret && <label className="field"><span>{spec.secret.label}{spec.secret.optional && <em> {t('optional')}</em>}</span><input required={!spec.secret.optional} type="password" autoComplete="new-password" value={secret} onChange={event => { setSecret(event.target.value); setTested(null) }} /><small>{t('Goes to the vault and is not shown again.')}</small></label>}
+        {spec.secret && (() => {
+          const alternative = spec.secret.when && values[spec.secret.when.key] === spec.secret.when.value ? spec.secret.when : null
+          const typed = (event: { target: { value: string } }) => { setSecret(event.target.value); setTested(null) }
+          return <label className={`field ${alternative?.multiline ? 'span-2' : ''}`}><span>{alternative?.label ?? spec.secret.label}{spec.secret.optional && <em> {t('optional')}</em>}</span>
+            {alternative?.multiline
+              ? <textarea className="code" required rows={6} spellCheck={false} autoComplete="off" value={secret} onChange={typed} />
+              : <input required={!spec.secret.optional} type="password" autoComplete="new-password" value={secret} onChange={typed} />}
+            <small>{t('Goes to the vault and is not shown again.')}</small></label>
+        })()}
       </div>
       {advanced.length > 0 && <details className="advanced"><summary>{t('Advanced options')}</summary><div className="grid-2">{advanced.map(input)}</div></details>}
       <TestOutcome result={tested} />
