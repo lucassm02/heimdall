@@ -1,6 +1,6 @@
 # SFTP connector sheet
 
-Version under test: Sentry workspace `0.1.0`, `ssh2` crate `0.9.7` with vendored OpenSSL, and OpenSSH `10.2p1` on the local fixture.
+Version under test: Heimdall workspace `0.1.0`, `ssh2` crate `0.9.7` with vendored OpenSSL, and OpenSSH `10.2p1` on the local fixture.
 
 | Capability | Supported subset |
 | --- | --- |
@@ -15,4 +15,4 @@ Version under test: Sentry workspace `0.1.0`, `ssh2` crate `0.9.7` with vendored
 
 The template rejects absolute paths, empty segments, `.` and `..` segments, backslashes and controls. The connector resolves the remote root and file before opening, and rejects a resolved file outside the root. A remote actor able to replace a symlink between resolution and opening can still change the target; operators should use a dedicated, restricted SFTP account and directory. Binary files, writes, deletes, listings, password authentication, remote endpoints, alternate key formats and host-key rotation are outside this subset.
 
-Run `bash scripts/sftp_fixture.sh`, source the generated `.sentry-toolchain/sftp-fixture/metadata.env`, and start `sshd -D -e -f .sentry-toolchain/sftp-fixture/sshd_config` to reproduce the local fixture. The direct ignored test covers host-key pinning, invalid credentials, content masking, byte-limit refusal, symlink escape and pre-start cancellation. The gateway smoke covers connection probing, unsafe-template rejection, grants and policy, worker execution, inspected paging and revocation. The dedicated `sftp` CI job repeats these scenarios on OpenSSH.
+Run `bash scripts/sftp_fixture.sh`, source the generated `.heimdall-toolchain/sftp-fixture/metadata.env`, and start `sshd -D -e -f .heimdall-toolchain/sftp-fixture/sshd_config` to reproduce the local fixture. The direct ignored test covers host-key pinning, invalid credentials, content masking, byte-limit refusal, symlink escape and pre-start cancellation. The gateway smoke covers connection probing, unsafe-template rejection, grants and policy, worker execution, inspected paging and revocation. The dedicated `sftp` CI job repeats these scenarios on OpenSSH.

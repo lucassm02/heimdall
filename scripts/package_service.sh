@@ -18,7 +18,7 @@ if any(value != expected for value in versions.values()):
     raise SystemExit(f'version mismatch: {versions}')
 PY
 build_dir="${CARGO_TARGET_DIR:-$PWD/target}/release"
-[[ -x "$build_dir/sentry-service" && -x "$build_dir/sentry-worker" && -f console/dist/index.html ]] || {
+[[ -x "$build_dir/heimdall-service" && -x "$build_dir/heimdall-worker" && -f console/dist/index.html ]] || {
   echo 'build release binaries and browser assets before packaging' >&2; exit 2;
 }
 umask 077
@@ -26,9 +26,9 @@ mkdir -p "$output_dir"
 output_dir=$(realpath "$output_dir")
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-package="sentry-$version-linux-$(uname -m)"
+package="heimdall-$version-linux-$(uname -m)"
 mkdir -p "$stage/$package/bin" "$stage/$package/console/dist" "$stage/$package/docs"
-cp "$build_dir/sentry-service" "$build_dir/sentry-worker" "$stage/$package/bin/"
+cp "$build_dir/heimdall-service" "$build_dir/heimdall-worker" "$stage/$package/bin/"
 cp -a console/dist/. "$stage/$package/console/dist/"  # the service default, relative to the package root
 cp README.md LICENSE "$stage/$package/"
 cp docs/operations/release-1.0.md "$stage/$package/docs/operator-guide.md"

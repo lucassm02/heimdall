@@ -1,6 +1,6 @@
 # Connector SDK contract v1
 
-The Rust crate [`sentry-connector-sdk`](../../crates/sentry-connector-sdk) defines the public connector lifecycle. Its version is independent of the REST and worker protocols. Connector implementations depend on this crate and declare a `ConnectorManifest` before accepting work. The [echo example](../../examples/connector-echo) is a separate workspace package; neither the Sentry service nor worker imports it.
+The Rust crate [`heimdall-connector-sdk`](../../crates/heimdall-connector-sdk) defines the public connector lifecycle. Its version is independent of the REST and worker protocols. Connector implementations depend on this crate and declare a `ConnectorManifest` before accepting work. The [echo example](../../examples/connector-echo) is a separate workspace package; neither the Heimdall service nor worker imports it.
 
 ## Manifest
 
@@ -35,6 +35,6 @@ Cancellation labels are about the destination. `confirmed` requires proof from t
 
 ## Test kit
 
-Run `cargo test -p sentry-connector-echo` to execute the independent example. Its test covers a permitted read, an undeclared operation rejected before execution, an excessive row budget, an oversized value and local cancellation. Connectors targeting real services must also run the repository's [conformance suite](../PLANO.md#su%C3%ADte-de-conformidade-de-conectores) with a service fixture, wrong or revoked credential, failure after dispatch, response inspection and any native pagination or consistency caveats. Attach that evidence to the connector's capability sheet.
+Run `cargo test -p heimdall-connector-echo` to execute the independent example. Its test covers a permitted read, an undeclared operation rejected before execution, an excessive row budget, an oversized value and local cancellation. Connectors targeting real services must also run the repository's [conformance suite](../PLANO.md#su%C3%ADte-de-conformidade-de-conectores) with a service fixture, wrong or revoked credential, failure after dispatch, response inspection and any native pagination or consistency caveats. Attach that evidence to the connector's capability sheet.
 
-The SDK is an in-process Rust contract and conformance kit. A separately deployed connector can expose its bounded operations over HTTP and use Sentry's existing HTTP connection kind. The echo example does this on loopback: Sentry stores a bearer credential, pins the destination and GET operation, applies identity grants and policy, runs the worker, inspects the response and revokes subsequent result access. The example is not a native connection kind or a dynamic plugin loader. Its `/manifest` endpoint is informational; an administrator must still register matching operations and limits in Sentry.
+The SDK is an in-process Rust contract and conformance kit. A separately deployed connector can expose its bounded operations over HTTP and use Heimdall's existing HTTP connection kind. The echo example does this on loopback: Heimdall stores a bearer credential, pins the destination and GET operation, applies identity grants and policy, runs the worker, inspects the response and revokes subsequent result access. The example is not a native connection kind or a dynamic plugin loader. Its `/manifest` endpoint is informational; an administrator must still register matching operations and limits in Heimdall.

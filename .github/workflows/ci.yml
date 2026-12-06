@@ -16,34 +16,34 @@ jobs:
       postgres:
         image: postgres:16-alpine
         env:
-          POSTGRES_USER: sentry_test
-          POSTGRES_PASSWORD: sentry_test
-          POSTGRES_DB: sentry_test
+          POSTGRES_USER: heimdall_test
+          POSTGRES_PASSWORD: heimdall_test
+          POSTGRES_DB: heimdall_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U sentry_test -d sentry_test"
+          --health-cmd "pg_isready -U heimdall_test -d heimdall_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
       sqlserver:
         image: mcr.microsoft.com/mssql/server:2022-latest
         env:
           ACCEPT_EULA: Y
           MSSQL_PID: Developer
-          MSSQL_SA_PASSWORD: SentryTest!2026
+          MSSQL_SA_PASSWORD: HeimdallTest!2026
         ports:
           - 1433:1433
         options: >-
-          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P 'SentryTest!2026' -C -Q 'SELECT 1' || exit 1"
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P 'HeimdallTest!2026' -C -Q 'SELECT 1' || exit 1"
           --health-interval 5s --health-timeout 5s --health-retries 20
       mongo:
         image: mongo:8.0
         env:
           MONGO_INITDB_ROOT_USERNAME: root
-          MONGO_INITDB_ROOT_PASSWORD: SentryMongoRoot2026
+          MONGO_INITDB_ROOT_PASSWORD: HeimdallMongoRoot2026
         ports:
           - 27017:27017
         options: >-
-          --health-cmd "mongosh --quiet --username root --password SentryMongoRoot2026 --authenticationDatabase admin --eval 'db.adminCommand({ping:1})' || exit 1"
+          --health-cmd "mongosh --quiet --username root --password HeimdallMongoRoot2026 --authenticationDatabase admin --eval 'db.adminCommand({ping:1})' || exit 1"
           --health-interval 5s --health-timeout 5s --health-retries 20
       redis:
         image: redis:7.4-alpine
@@ -54,11 +54,11 @@ jobs:
         ports:
           - 11211:11211
     env:
-      SENTRY_TEST_PG_URL: postgres://sentry_test:sentry_test@127.0.0.1:5432/sentry_test
-      SENTRY_TEST_MSSQL_PORT: 1433
-      SENTRY_TEST_MONGO_PORT: 27017
-      SENTRY_TEST_REDIS_PORT: 6379
-      SENTRY_TEST_MEMCACHED_PORT: 11211
+      HEIMDALL_TEST_PG_URL: postgres://heimdall_test:heimdall_test@127.0.0.1:5432/heimdall_test
+      HEIMDALL_TEST_MSSQL_PORT: 1433
+      HEIMDALL_TEST_MONGO_PORT: 27017
+      HEIMDALL_TEST_REDIS_PORT: 6379
+      HEIMDALL_TEST_MEMCACHED_PORT: 11211
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -82,14 +82,14 @@ jobs:
       - name: Seed SQL Server conformance fixture
         run: bash scripts/sqlserver_fixture.sh
         env:
-          SENTRY_TEST_MSSQL_CONTAINER: ${{ job.services.sqlserver.id }}
+          HEIMDALL_TEST_MSSQL_CONTAINER: ${{ job.services.sqlserver.id }}
       - name: Seed MongoDB conformance fixture
         run: bash scripts/mongo_fixture.sh
         env:
-          SENTRY_TEST_MONGO_CONTAINER: ${{ job.services.mongo.id }}
+          HEIMDALL_TEST_MONGO_CONTAINER: ${{ job.services.mongo.id }}
       - name: Seed key-value conformance fixtures
         run: bash scripts/key_value_fixture.sh
-      - run: 'cargo test -p sentry-connectors -- --ignored --skip mysql:: --skip oracle:: --skip cassandra:: --skip dynamodb:: --skip elasticsearch::tests::real_elasticsearch --skip elasticsearch::tests::real_opensearch --skip graphql:: --skip soap:: --skip grpc:: --skip s3:: --skip sftp:: --skip sqs:: --skip rabbitmq:: --skip kafka::'
+      - run: 'cargo test -p heimdall-connectors -- --ignored --skip mysql:: --skip oracle:: --skip cassandra:: --skip dynamodb:: --skip elasticsearch::tests::real_elasticsearch --skip elasticsearch::tests::real_opensearch --skip graphql:: --skip soap:: --skip grpc:: --skip s3:: --skip sftp:: --skip sqs:: --skip rabbitmq:: --skip kafka::'
       - run: cargo build --workspace
       - name: Smoke test service and persistence
         run: bash scripts/smoke.sh
@@ -107,7 +107,7 @@ jobs:
       - name: Stage placeholder bundled binaries
         run: |
           mkdir -p console/dist console/src-tauri/binaries
-          touch console/src-tauri/binaries/sentry-service-x86_64-unknown-linux-gnu console/src-tauri/binaries/sentry-worker-x86_64-unknown-linux-gnu
+          touch console/src-tauri/binaries/heimdall-service-x86_64-unknown-linux-gnu console/src-tauri/binaries/heimdall-worker-x86_64-unknown-linux-gnu
       - run: cargo clippy --manifest-path console/src-tauri/Cargo.toml --locked -- -D warnings
 
   mysql_mariadb:
@@ -116,42 +116,42 @@ jobs:
       postgres:
         image: postgres:16-alpine
         env:
-          POSTGRES_USER: sentry_test
-          POSTGRES_PASSWORD: sentry_test
-          POSTGRES_DB: sentry_test
+          POSTGRES_USER: heimdall_test
+          POSTGRES_PASSWORD: heimdall_test
+          POSTGRES_DB: heimdall_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U sentry_test -d sentry_test"
+          --health-cmd "pg_isready -U heimdall_test -d heimdall_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
       mysql:
         image: mysql:8.4
         env:
-          MYSQL_ROOT_PASSWORD: sentry_root_test
-          MYSQL_DATABASE: sentry_test
-          MYSQL_USER: sentry_test
-          MYSQL_PASSWORD: sentry_test
+          MYSQL_ROOT_PASSWORD: heimdall_root_test
+          MYSQL_DATABASE: heimdall_test
+          MYSQL_USER: heimdall_test
+          MYSQL_PASSWORD: heimdall_test
         ports:
           - 3306:3306
         options: >-
-          --health-cmd "mysqladmin ping -h 127.0.0.1 -usentry_test -psentry_test"
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uheimdall_test -pheimdall_test"
           --health-interval 5s --health-timeout 5s --health-retries 20
       mariadb:
         image: mariadb:11.8
         env:
-          MARIADB_ROOT_PASSWORD: sentry_root_test
-          MARIADB_DATABASE: sentry_test
-          MARIADB_USER: sentry_test
-          MARIADB_PASSWORD: sentry_test
+          MARIADB_ROOT_PASSWORD: heimdall_root_test
+          MARIADB_DATABASE: heimdall_test
+          MARIADB_USER: heimdall_test
+          MARIADB_PASSWORD: heimdall_test
         ports:
           - 3307:3306
         options: >-
-          --health-cmd "mariadb-admin ping -h 127.0.0.1 -usentry_test -psentry_test"
+          --health-cmd "mariadb-admin ping -h 127.0.0.1 -uheimdall_test -pheimdall_test"
           --health-interval 5s --health-timeout 5s --health-retries 20
     env:
-      SENTRY_TEST_PG_URL: postgres://sentry_test:sentry_test@127.0.0.1:5432/sentry_test
-      SENTRY_TEST_MYSQL_PORT: 3306
-      SENTRY_TEST_MARIADB_PORT: 3307
+      HEIMDALL_TEST_PG_URL: postgres://heimdall_test:heimdall_test@127.0.0.1:5432/heimdall_test
+      HEIMDALL_TEST_MYSQL_PORT: 3306
+      HEIMDALL_TEST_MARIADB_PORT: 3307
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -171,9 +171,9 @@ jobs:
       - name: Seed MySQL and MariaDB conformance fixtures
         run: bash scripts/mysql_fixture.sh
         env:
-          SENTRY_TEST_MYSQL_CONTAINER: ${{ job.services.mysql.id }}
-          SENTRY_TEST_MARIADB_CONTAINER: ${{ job.services.mariadb.id }}
-      - run: cargo test -p sentry-connectors mysql::tests::real_ -- --ignored
+          HEIMDALL_TEST_MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+          HEIMDALL_TEST_MARIADB_CONTAINER: ${{ job.services.mariadb.id }}
+      - run: cargo test -p heimdall-connectors mysql::tests::real_ -- --ignored
       - run: cargo build --workspace
       - run: bash scripts/smoke.sh
 
@@ -183,28 +183,28 @@ jobs:
       postgres:
         image: postgres:16-alpine
         env:
-          POSTGRES_USER: sentry_test
-          POSTGRES_PASSWORD: sentry_test
-          POSTGRES_DB: sentry_test
+          POSTGRES_USER: heimdall_test
+          POSTGRES_PASSWORD: heimdall_test
+          POSTGRES_DB: heimdall_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U sentry_test -d sentry_test"
+          --health-cmd "pg_isready -U heimdall_test -d heimdall_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
       oracle:
         image: gvenzl/oracle-free:23.26.4-slim
         env:
-          ORACLE_PASSWORD: SentryOracleTest2026
-          APP_USER: sentry_reader
-          APP_USER_PASSWORD: SentryOracleReader2026
+          ORACLE_PASSWORD: HeimdallOracleTest2026
+          APP_USER: heimdall_reader
+          APP_USER_PASSWORD: HeimdallOracleReader2026
         ports:
           - 1521:1521
         options: >-
           --health-cmd "healthcheck.sh"
           --health-interval 10s --health-timeout 5s --health-retries 30 --health-start-period 30s
     env:
-      SENTRY_TEST_PG_URL: postgres://sentry_test:sentry_test@127.0.0.1:5432/sentry_test
-      SENTRY_TEST_ORACLE_PORT: 1521
+      HEIMDALL_TEST_PG_URL: postgres://heimdall_test:heimdall_test@127.0.0.1:5432/heimdall_test
+      HEIMDALL_TEST_ORACLE_PORT: 1521
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -224,8 +224,8 @@ jobs:
       - name: Seed Oracle conformance fixture
         run: bash scripts/oracle_fixture.sh
         env:
-          SENTRY_TEST_ORACLE_CONTAINER: ${{ job.services.oracle.id }}
-      - run: cargo test -p sentry-connectors oracle::tests::real_oracle_read_is_bounded_and_inspected -- --ignored
+          HEIMDALL_TEST_ORACLE_CONTAINER: ${{ job.services.oracle.id }}
+      - run: cargo test -p heimdall-connectors oracle::tests::real_oracle_read_is_bounded_and_inspected -- --ignored
       - run: cargo build --workspace
       - run: bash scripts/smoke.sh
 
@@ -235,13 +235,13 @@ jobs:
       postgres:
         image: postgres:16-alpine
         env:
-          POSTGRES_USER: sentry_test
-          POSTGRES_PASSWORD: sentry_test
-          POSTGRES_DB: sentry_test
+          POSTGRES_USER: heimdall_test
+          POSTGRES_PASSWORD: heimdall_test
+          POSTGRES_DB: heimdall_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U sentry_test -d sentry_test"
+          --health-cmd "pg_isready -U heimdall_test -d heimdall_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
       cassandra:
         image: cassandra:5.0
@@ -255,8 +255,8 @@ jobs:
           --health-cmd "cqlsh -e 'DESCRIBE KEYSPACES'"
           --health-interval 10s --health-timeout 10s --health-retries 30 --health-start-period 30s
     env:
-      SENTRY_TEST_PG_URL: postgres://sentry_test:sentry_test@127.0.0.1:5432/sentry_test
-      SENTRY_TEST_CASSANDRA_PORT: 9042
+      HEIMDALL_TEST_PG_URL: postgres://heimdall_test:heimdall_test@127.0.0.1:5432/heimdall_test
+      HEIMDALL_TEST_CASSANDRA_PORT: 9042
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -276,8 +276,8 @@ jobs:
       - name: Seed Cassandra conformance fixture
         run: bash scripts/cassandra_fixture.sh
         env:
-          SENTRY_TEST_CASSANDRA_CONTAINER: ${{ job.services.cassandra.id }}
-      - run: cargo test -p sentry-connectors cassandra::tests::real_cassandra_reads_pages_masks_and_rejects_large_cells -- --ignored
+          HEIMDALL_TEST_CASSANDRA_CONTAINER: ${{ job.services.cassandra.id }}
+      - run: cargo test -p heimdall-connectors cassandra::tests::real_cassandra_reads_pages_masks_and_rejects_large_cells -- --ignored
       - run: cargo build --workspace
       - run: bash scripts/smoke.sh
 
@@ -287,21 +287,21 @@ jobs:
       postgres:
         image: postgres:16-alpine
         env:
-          POSTGRES_USER: sentry_test
-          POSTGRES_PASSWORD: sentry_test
-          POSTGRES_DB: sentry_test
+          POSTGRES_USER: heimdall_test
+          POSTGRES_PASSWORD: heimdall_test
+          POSTGRES_DB: heimdall_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U sentry_test -d sentry_test"
+          --health-cmd "pg_isready -U heimdall_test -d heimdall_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
       dynamodb:
         image: amazon/dynamodb-local@sha256:6ada631ec7aa5fc83446855eb17233e3dad184fec47477e8140c6c569cfe0c86
         ports:
           - 8000:8000
     env:
-      SENTRY_TEST_PG_URL: postgres://sentry_test:sentry_test@127.0.0.1:5432/sentry_test
-      SENTRY_TEST_DYNAMODB_PORT: 8000
+      HEIMDALL_TEST_PG_URL: postgres://heimdall_test:heimdall_test@127.0.0.1:5432/heimdall_test
+      HEIMDALL_TEST_DYNAMODB_PORT: 8000
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -320,7 +320,7 @@ jobs:
       - run: cargo test --workspace
       - name: Seed DynamoDB Local conformance fixture
         run: bash scripts/dynamodb_fixture.sh
-      - run: cargo test -p sentry-connectors dynamodb::tests::real_dynamodb_queries_pages_masks_and_rejects_large_cells -- --ignored
+      - run: cargo test -p heimdall-connectors dynamodb::tests::real_dynamodb_queries_pages_masks_and_rejects_large_cells -- --ignored
       - run: cargo build --workspace
       - run: bash scripts/smoke.sh
 
@@ -330,13 +330,13 @@ jobs:
       postgres:
         image: postgres:16-alpine
         env:
-          POSTGRES_USER: sentry_test
-          POSTGRES_PASSWORD: sentry_test
-          POSTGRES_DB: sentry_test
+          POSTGRES_USER: heimdall_test
+          POSTGRES_PASSWORD: heimdall_test
+          POSTGRES_DB: heimdall_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U sentry_test -d sentry_test"
+          --health-cmd "pg_isready -U heimdall_test -d heimdall_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
       elasticsearch:
         image: docker.elastic.co/elasticsearch/elasticsearch:8.17.0
@@ -350,8 +350,8 @@ jobs:
           --health-cmd "curl -fsS http://127.0.0.1:9200/_cluster/health || exit 1"
           --health-interval 5s --health-timeout 5s --health-retries 30
     env:
-      SENTRY_TEST_PG_URL: postgres://sentry_test:sentry_test@127.0.0.1:5432/sentry_test
-      SENTRY_TEST_ELASTICSEARCH_PORT: 9200
+      HEIMDALL_TEST_PG_URL: postgres://heimdall_test:heimdall_test@127.0.0.1:5432/heimdall_test
+      HEIMDALL_TEST_ELASTICSEARCH_PORT: 9200
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -369,7 +369,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: bash scripts/elasticsearch_fixture.sh
-      - run: cargo test -p sentry-connectors elasticsearch::tests::real_elasticsearch_enforces_projection_pagination_and_aggregation -- --ignored
+      - run: cargo test -p heimdall-connectors elasticsearch::tests::real_elasticsearch_enforces_projection_pagination_and_aggregation -- --ignored
       - run: cargo build --workspace
       - run: bash scripts/smoke.sh
 
@@ -379,13 +379,13 @@ jobs:
       postgres:
         image: postgres:16-alpine
         env:
-          POSTGRES_USER: sentry_test
-          POSTGRES_PASSWORD: sentry_test
-          POSTGRES_DB: sentry_test
+          POSTGRES_USER: heimdall_test
+          POSTGRES_PASSWORD: heimdall_test
+          POSTGRES_DB: heimdall_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U sentry_test -d sentry_test"
+          --health-cmd "pg_isready -U heimdall_test -d heimdall_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
       opensearch:
         image: opensearchproject/opensearch@sha256:02358b2be62b268a404a54581184d027ac0dfa8f875be15fe4c4fa3f8884f464
@@ -400,8 +400,8 @@ jobs:
           --health-cmd "curl -fsS http://127.0.0.1:9200/_cluster/health || exit 1"
           --health-interval 5s --health-timeout 5s --health-retries 30
     env:
-      SENTRY_TEST_PG_URL: postgres://sentry_test:sentry_test@127.0.0.1:5432/sentry_test
-      SENTRY_TEST_OPENSEARCH_PORT: 9200
+      HEIMDALL_TEST_PG_URL: postgres://heimdall_test:heimdall_test@127.0.0.1:5432/heimdall_test
+      HEIMDALL_TEST_OPENSEARCH_PORT: 9200
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -419,7 +419,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: bash scripts/opensearch_fixture.sh
-      - run: cargo test -p sentry-connectors elasticsearch::tests::real_opensearch_enforces_projection_pagination_and_aggregation -- --ignored
+      - run: cargo test -p heimdall-connectors elasticsearch::tests::real_opensearch_enforces_projection_pagination_and_aggregation -- --ignored
       - run: cargo build --workspace
       - run: bash scripts/smoke.sh
 
@@ -429,17 +429,17 @@ jobs:
       postgres:
         image: postgres:16-alpine
         env:
-          POSTGRES_USER: sentry_test
-          POSTGRES_PASSWORD: sentry_test
-          POSTGRES_DB: sentry_test
+          POSTGRES_USER: heimdall_test
+          POSTGRES_PASSWORD: heimdall_test
+          POSTGRES_DB: heimdall_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U sentry_test -d sentry_test"
+          --health-cmd "pg_isready -U heimdall_test -d heimdall_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
     env:
-      SENTRY_TEST_PG_URL: postgres://sentry_test:sentry_test@127.0.0.1:5432/sentry_test
-      SENTRY_TEST_GRAPHQL_PORT: 18084
+      HEIMDALL_TEST_PG_URL: postgres://heimdall_test:heimdall_test@127.0.0.1:5432/heimdall_test
+      HEIMDALL_TEST_GRAPHQL_PORT: 18084
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -466,7 +466,7 @@ jobs:
             sleep 0.1
           done
           curl -fsS http://127.0.0.1:18084/health
-          cargo test -p sentry-connectors graphql::tests::real_graphql_query_masks_and_rejects_errors -- --ignored
+          cargo test -p heimdall-connectors graphql::tests::real_graphql_query_masks_and_rejects_errors -- --ignored
           cargo build --workspace
           bash scripts/smoke.sh
 
@@ -476,17 +476,17 @@ jobs:
       postgres:
         image: postgres:16-alpine
         env:
-          POSTGRES_USER: sentry_test
-          POSTGRES_PASSWORD: sentry_test
-          POSTGRES_DB: sentry_test
+          POSTGRES_USER: heimdall_test
+          POSTGRES_PASSWORD: heimdall_test
+          POSTGRES_DB: heimdall_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U sentry_test -d sentry_test"
+          --health-cmd "pg_isready -U heimdall_test -d heimdall_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
     env:
-      SENTRY_TEST_PG_URL: postgres://sentry_test:sentry_test@127.0.0.1:5432/sentry_test
-      SENTRY_TEST_SOAP_PORT: 18085
+      HEIMDALL_TEST_PG_URL: postgres://heimdall_test:heimdall_test@127.0.0.1:5432/heimdall_test
+      HEIMDALL_TEST_SOAP_PORT: 18085
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -511,7 +511,7 @@ jobs:
             sleep 0.1
           done
           curl -fsS http://127.0.0.1:18085/health
-          cargo test -p sentry-connectors soap::tests::real_soap_reads_masks_and_rejects_faults -- --ignored
+          cargo test -p heimdall-connectors soap::tests::real_soap_reads_masks_and_rejects_faults -- --ignored
           cargo build --workspace
           bash scripts/smoke.sh
 
@@ -521,17 +521,17 @@ jobs:
       postgres:
         image: postgres:16-alpine
         env:
-          POSTGRES_USER: sentry_test
-          POSTGRES_PASSWORD: sentry_test
-          POSTGRES_DB: sentry_test
+          POSTGRES_USER: heimdall_test
+          POSTGRES_PASSWORD: heimdall_test
+          POSTGRES_DB: heimdall_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U sentry_test -d sentry_test"
+          --health-cmd "pg_isready -U heimdall_test -d heimdall_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
     env:
-      SENTRY_TEST_PG_URL: postgres://sentry_test:sentry_test@127.0.0.1:5432/sentry_test
-      SENTRY_TEST_GRPC_PORT: 18086
+      HEIMDALL_TEST_PG_URL: postgres://heimdall_test:heimdall_test@127.0.0.1:5432/heimdall_test
+      HEIMDALL_TEST_GRPC_PORT: 18086
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -560,7 +560,7 @@ jobs:
             sleep 0.1
           done
           python -c 'import socket; socket.create_connection(("127.0.0.1",18086),1).close()'
-          cargo test -p sentry-connectors grpc::tests::real_grpc_reads_masks_and_classifies_timeouts -- --ignored
+          cargo test -p heimdall-connectors grpc::tests::real_grpc_reads_masks_and_classifies_timeouts -- --ignored
           cargo build --workspace
           bash scripts/smoke.sh
 
@@ -570,17 +570,17 @@ jobs:
       postgres:
         image: postgres:16-alpine
         env:
-          POSTGRES_USER: sentry_test
-          POSTGRES_PASSWORD: sentry_test
-          POSTGRES_DB: sentry_test
+          POSTGRES_USER: heimdall_test
+          POSTGRES_PASSWORD: heimdall_test
+          POSTGRES_DB: heimdall_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U sentry_test -d sentry_test"
+          --health-cmd "pg_isready -U heimdall_test -d heimdall_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
     env:
-      SENTRY_TEST_PG_URL: postgres://sentry_test:sentry_test@127.0.0.1:5432/sentry_test
-      SENTRY_TEST_MINIO_PORT: 19000
+      HEIMDALL_TEST_PG_URL: postgres://heimdall_test:heimdall_test@127.0.0.1:5432/heimdall_test
+      HEIMDALL_TEST_MINIO_PORT: 19000
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -609,7 +609,7 @@ jobs:
             sleep 0.2
           done
           curl -fsS http://127.0.0.1:19000/minio/health/live
-          cargo test -p sentry-connectors s3::tests::real_minio_inspects_a_fixed_object_and_enforces_size -- --ignored
+          cargo test -p heimdall-connectors s3::tests::real_minio_inspects_a_fixed_object_and_enforces_size -- --ignored
           cargo build --workspace
           bash scripts/smoke.sh
 
@@ -619,16 +619,16 @@ jobs:
       postgres:
         image: postgres:16-alpine
         env:
-          POSTGRES_USER: sentry_test
-          POSTGRES_PASSWORD: sentry_test
-          POSTGRES_DB: sentry_test
+          POSTGRES_USER: heimdall_test
+          POSTGRES_PASSWORD: heimdall_test
+          POSTGRES_DB: heimdall_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U sentry_test -d sentry_test"
+          --health-cmd "pg_isready -U heimdall_test -d heimdall_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
     env:
-      SENTRY_TEST_PG_URL: postgres://sentry_test:sentry_test@127.0.0.1:5432/sentry_test
+      HEIMDALL_TEST_PG_URL: postgres://heimdall_test:heimdall_test@127.0.0.1:5432/heimdall_test
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -647,11 +647,11 @@ jobs:
       - name: SFTP conformance and API smoke
         run: |
           sudo mkdir -p /run/sshd
-          bash scripts/sftp_fixture.sh "$RUNNER_TEMP/sentry-sftp"
+          bash scripts/sftp_fixture.sh "$RUNNER_TEMP/heimdall-sftp"
           set -a
-          source "$RUNNER_TEMP/sentry-sftp/metadata.env"
+          source "$RUNNER_TEMP/heimdall-sftp/metadata.env"
           set +a
-          /usr/sbin/sshd -D -e -f "$RUNNER_TEMP/sentry-sftp/sshd_config" &
+          /usr/sbin/sshd -D -e -f "$RUNNER_TEMP/heimdall-sftp/sshd_config" &
           fixture_pid=$!
           trap 'kill "$fixture_pid" 2>/dev/null || true' EXIT
           for i in {1..50}; do
@@ -659,7 +659,7 @@ jobs:
             sleep 0.2
           done
           bash -c 'echo > /dev/tcp/127.0.0.1/19022'
-          cargo test -p sentry-connectors sftp::tests::real_sftp_pins_host_inspects_and_rejects_escapes -- --ignored
+          cargo test -p heimdall-connectors sftp::tests::real_sftp_pins_host_inspects_and_rejects_escapes -- --ignored
           cargo build --workspace
           bash scripts/smoke.sh
 
@@ -669,21 +669,21 @@ jobs:
       postgres:
         image: postgres:16-alpine
         env:
-          POSTGRES_USER: sentry_test
-          POSTGRES_PASSWORD: sentry_test
-          POSTGRES_DB: sentry_test
+          POSTGRES_USER: heimdall_test
+          POSTGRES_PASSWORD: heimdall_test
+          POSTGRES_DB: heimdall_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U sentry_test -d sentry_test"
+          --health-cmd "pg_isready -U heimdall_test -d heimdall_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
       elasticmq:
         image: softwaremill/elasticmq-native:1.6.16
         ports:
           - 19324:9324
     env:
-      SENTRY_TEST_PG_URL: postgres://sentry_test:sentry_test@127.0.0.1:5432/sentry_test
-      SENTRY_TEST_SQS_PORT: 19324
+      HEIMDALL_TEST_PG_URL: postgres://heimdall_test:heimdall_test@127.0.0.1:5432/heimdall_test
+      HEIMDALL_TEST_SQS_PORT: 19324
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -701,11 +701,11 @@ jobs:
       - name: SQS conformance and API smoke
         run: |
           for i in {1..50}; do
-            if curl -fsS -X POST -d 'Action=CreateQueue&QueueName=sentry-fixture' http://127.0.0.1:19324/ >/dev/null; then break; fi
+            if curl -fsS -X POST -d 'Action=CreateQueue&QueueName=heimdall-fixture' http://127.0.0.1:19324/ >/dev/null; then break; fi
             sleep 0.2
           done
-          curl -fsS -X POST -d 'Action=CreateQueue&QueueName=sentry-fixture' http://127.0.0.1:19324/ >/dev/null
-          cargo test -p sentry-connectors sqs::tests::real_sqs_publishes_consumes_and_acknowledges_separately -- --ignored
+          curl -fsS -X POST -d 'Action=CreateQueue&QueueName=heimdall-fixture' http://127.0.0.1:19324/ >/dev/null
+          cargo test -p heimdall-connectors sqs::tests::real_sqs_publishes_consumes_and_acknowledges_separately -- --ignored
           cargo build --workspace
           bash scripts/smoke.sh
 
@@ -715,19 +715,19 @@ jobs:
       postgres:
         image: postgres:16-alpine
         env:
-          POSTGRES_USER: sentry_test
-          POSTGRES_PASSWORD: sentry_test
-          POSTGRES_DB: sentry_test
+          POSTGRES_USER: heimdall_test
+          POSTGRES_PASSWORD: heimdall_test
+          POSTGRES_DB: heimdall_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U sentry_test -d sentry_test"
+          --health-cmd "pg_isready -U heimdall_test -d heimdall_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
       rabbitmq:
         image: rabbitmq:4.1.8-management-alpine
         env:
-          RABBITMQ_DEFAULT_USER: sentry
-          RABBITMQ_DEFAULT_PASS: sentrypass
+          RABBITMQ_DEFAULT_USER: heimdall
+          RABBITMQ_DEFAULT_PASS: heimdallpass
         ports:
           - 15673:5672
           - 19572:15672
@@ -735,8 +735,8 @@ jobs:
           --health-cmd "rabbitmq-diagnostics -q ping"
           --health-interval 5s --health-timeout 5s --health-retries 20
     env:
-      SENTRY_TEST_PG_URL: postgres://sentry_test:sentry_test@127.0.0.1:5432/sentry_test
-      SENTRY_TEST_RABBIT_PORT: 15673
+      HEIMDALL_TEST_PG_URL: postgres://heimdall_test:heimdall_test@127.0.0.1:5432/heimdall_test
+      HEIMDALL_TEST_RABBIT_PORT: 15673
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -753,8 +753,8 @@ jobs:
       - run: cargo test --workspace
       - name: RabbitMQ conformance and API smoke
         run: |
-          curl -fsS --retry 20 --retry-connrefused --retry-delay 1 -u sentry:sentrypass -H 'Content-Type: application/json' -X PUT -d '{"durable":true,"auto_delete":false,"arguments":{}}' http://127.0.0.1:19572/api/queues/%2F/sentry_fixture
-          cargo test -p sentry-connectors rabbitmq::tests::real_rabbitmq_separates_publish_consume_and_confirmation -- --ignored
+          curl -fsS --retry 20 --retry-connrefused --retry-delay 1 -u heimdall:heimdallpass -H 'Content-Type: application/json' -X PUT -d '{"durable":true,"auto_delete":false,"arguments":{}}' http://127.0.0.1:19572/api/queues/%2F/heimdall_fixture
+          cargo test -p heimdall-connectors rabbitmq::tests::real_rabbitmq_separates_publish_consume_and_confirmation -- --ignored
           cargo build --workspace
           bash scripts/smoke.sh
 
@@ -764,21 +764,21 @@ jobs:
       postgres:
         image: postgres:16-alpine
         env:
-          POSTGRES_USER: sentry_test
-          POSTGRES_PASSWORD: sentry_test
-          POSTGRES_DB: sentry_test
+          POSTGRES_USER: heimdall_test
+          POSTGRES_PASSWORD: heimdall_test
+          POSTGRES_DB: heimdall_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U sentry_test -d sentry_test"
+          --health-cmd "pg_isready -U heimdall_test -d heimdall_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
       kafka:
         image: apache/kafka:4.3.1
         ports:
           - 9092:9092
     env:
-      SENTRY_TEST_PG_URL: postgres://sentry_test:sentry_test@127.0.0.1:5432/sentry_test
-      SENTRY_TEST_KAFKA_PORT: 9092
+      HEIMDALL_TEST_PG_URL: postgres://heimdall_test:heimdall_test@127.0.0.1:5432/heimdall_test
+      HEIMDALL_TEST_KAFKA_PORT: 9092
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -802,8 +802,8 @@ jobs:
             if docker exec "$kafka_container" /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1; then break; fi
             sleep 2
           done
-          docker exec "$kafka_container" /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic sentry_fixture --partitions 1 --replication-factor 1
-          docker exec "$kafka_container" /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic sentry_gateway_fixture --partitions 1 --replication-factor 1
-          cargo test -p sentry-connectors kafka::tests::real_kafka_publishes_consumes_and_commits_one_offset -- --ignored
+          docker exec "$kafka_container" /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic heimdall_fixture --partitions 1 --replication-factor 1
+          docker exec "$kafka_container" /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic heimdall_gateway_fixture --partitions 1 --replication-factor 1
+          cargo test -p heimdall-connectors kafka::tests::real_kafka_publishes_consumes_and_commits_one_offset -- --ignored
           cargo build --workspace
           bash scripts/smoke.sh

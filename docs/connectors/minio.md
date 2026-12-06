@@ -1,6 +1,6 @@
 # MinIO connector sheet
 
-Version under test: Sentry workspace `0.1.0`, AWS SDK for Rust `aws-sdk-s3` `1.152.0`, and MinIO community `RELEASE.2025-09-07T16-13-09Z` from its [official release](https://github.com/minio/minio/releases/tag/RELEASE.2025-09-07T16-13-09Z).
+Version under test: Heimdall workspace `0.1.0`, AWS SDK for Rust `aws-sdk-s3` `1.152.0`, and MinIO community `RELEASE.2025-09-07T16-13-09Z` from its [official release](https://github.com/minio/minio/releases/tag/RELEASE.2025-09-07T16-13-09Z).
 
 | Capability | Supported subset |
 | --- | --- |

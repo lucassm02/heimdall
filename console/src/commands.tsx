@@ -3,7 +3,7 @@ import { api, post, type Connection } from './api'
 import { date, type Command } from './format'
 import { CommandView } from './ui'
 
-/** One input of a free-form command. Mirrors `shape()` in crates/sentry-connectors/src/command.rs. */
+/** One input of a free-form command. Mirrors `shape()` in crates/heimdall-connectors/src/command.rs. */
 type Input = { name: string; label: string; type: 'line' | 'long' | 'json' | 'words' | 'number'; required?: boolean; options?: string[]; hint?: string }
 
 const sql: Input[] = [{ name: 'statement', label: 'Comando', type: 'long', required: true }]
@@ -95,7 +95,7 @@ export function CommandRules({ token, admin, connection, notify }: { token: stri
       await post(token, `/v1/console/connections/${connection.id}/commands`, { command, decision, note })
       notify(decision === 'allow' ? 'Comando liberado. O agente roda esse comando sem perguntar.' : 'Comando bloqueado. O agente não consegue mais rodá-lo.')
       setValues(blank()); setNote(''); setAdding(false); await load()
-    } catch { notify('O Sentry recusou o comando. Confira os campos obrigatórios.') }
+    } catch { notify('O Heimdall recusou o comando. Confira os campos obrigatórios.') }
     finally { setBusy(false) }
   }
   const remove = async (rule: Rule) => {

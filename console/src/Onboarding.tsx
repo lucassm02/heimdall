@@ -16,8 +16,8 @@ export function Onboarding({ token, connections, added, finish }: Props) {
   return <div className="onboarding" role="dialog" aria-modal="true" aria-labelledby="onboarding-title">
     <div className="onboarding-card">
       <header className="onboarding-head">
-        <img src="/console/favicon.svg" alt="" width="28" height="28" />
-        <div><h1 id="onboarding-title">Configurar o Sentry</h1><p className="muted">Três passos para seu agente pedir e você aprovar.</p></div>
+        <img src="/console/logo.png" alt="" width="28" height="28" />
+        <div><h1 id="onboarding-title">Configurar o Heimdall</h1><p className="muted">Três passos para seu agente pedir e você aprovar.</p></div>
         <button className="button ghost small" onClick={finish}>Pular</button>
       </header>
       <ol className="stepper">{steps.map((title, index) => <li key={title} className={index === step ? 'current' : index < step ? 'done' : ''}><button onClick={() => setStep(index)} aria-current={index === step ? 'step' : undefined}><span className="step-n">{index + 1}</span>{title}</button></li>)}</ol>

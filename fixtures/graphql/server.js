@@ -1,8 +1,8 @@
 import { createServer } from 'node:http'
 import { buildSchema, graphql } from 'graphql'
 
-const port = Number(process.env.SENTRY_TEST_GRAPHQL_PORT || 18084)
-const token = process.env.SENTRY_TEST_GRAPHQL_TOKEN || 'sentry-graphql-token'
+const port = Number(process.env.HEIMDALL_TEST_GRAPHQL_PORT || 18084)
+const token = process.env.HEIMDALL_TEST_GRAPHQL_TOKEN || 'heimdall-graphql-token'
 const schema = buildSchema(`
   type Order { status: String!, paid: Boolean! }
   type Query { orders(customer_id: Int!, limit: Int!): [Order!]! }

@@ -2003,6 +2003,118 @@ dependencies = [
 ]
 
 [[package]]
+name = "heimdall-connector-echo"
+version = "0.5.0"
+dependencies = [
+ "axum",
+ "heimdall-connector-sdk",
+ "serde_json",
+ "tokio",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "heimdall-connector-sdk"
+version = "0.5.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "heimdall-connectors"
+version = "0.5.0"
+dependencies = [
+ "aws-credential-types",
+ "aws-sdk-dynamodb",
+ "aws-sdk-s3",
+ "aws-sdk-sqs",
+ "aws-sigv4",
+ "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "heimdall-domain",
+ "lapin",
+ "mongodb",
+ "mssql",
+ "mysql_async",
+ "oracledb",
+ "prost",
+ "rdkafka",
+ "reqwest",
+ "roxmltree",
+ "rusqlite",
+ "scylla",
+ "serde",
+ "serde_json",
+ "ssh2",
+ "tempfile",
+ "tokio",
+ "tokio-postgres",
+ "tokio-util",
+ "tonic",
+ "tonic-prost",
+ "zeroize",
+]
+
+[[package]]
+name = "heimdall-domain"
+version = "0.5.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "heimdall-service"
+version = "0.5.0"
+dependencies = [
+ "argon2",
+ "axum",
+ "base64 0.22.1",
+ "chacha20poly1305",
+ "futures-util",
+ "heimdall-connectors",
+ "heimdall-domain",
+ "ipnet",
+ "libc",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tiktoken-rs",
+ "tokio",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
+name = "heimdall-worker"
+version = "0.5.0"
+dependencies = [
+ "heimdall-connectors",
+ "heimdall-domain",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-postgres",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "hermit-abi"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4136,118 +4248,6 @@ name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
-
-[[package]]
-name = "sentry-connector-echo"
-version = "0.5.0"
-dependencies = [
- "axum",
- "sentry-connector-sdk",
- "serde_json",
- "tokio",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "sentry-connector-sdk"
-version = "0.5.0"
-dependencies = [
- "serde",
- "serde_json",
- "tokio",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "sentry-connectors"
-version = "0.5.0"
-dependencies = [
- "aws-credential-types",
- "aws-sdk-dynamodb",
- "aws-sdk-s3",
- "aws-sdk-sqs",
- "aws-sigv4",
- "base64 0.22.1",
- "bytes",
- "futures-util",
- "lapin",
- "mongodb",
- "mssql",
- "mysql_async",
- "oracledb",
- "prost",
- "rdkafka",
- "reqwest",
- "roxmltree",
- "rusqlite",
- "scylla",
- "sentry-domain",
- "serde",
- "serde_json",
- "ssh2",
- "tempfile",
- "tokio",
- "tokio-postgres",
- "tokio-util",
- "tonic",
- "tonic-prost",
- "zeroize",
-]
-
-[[package]]
-name = "sentry-domain"
-version = "0.5.0"
-dependencies = [
- "serde",
- "serde_json",
- "uuid",
-]
-
-[[package]]
-name = "sentry-service"
-version = "0.5.0"
-dependencies = [
- "argon2",
- "axum",
- "base64 0.22.1",
- "chacha20poly1305",
- "futures-util",
- "ipnet",
- "libc",
- "reqwest",
- "rusqlite",
- "sentry-connectors",
- "sentry-domain",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tiktoken-rs",
- "tokio",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "uuid",
- "windows-sys 0.61.2",
- "zeroize",
-]
-
-[[package]]
-name = "sentry-worker"
-version = "0.5.0"
-dependencies = [
- "sentry-connectors",
- "sentry-domain",
- "serde",
- "serde_json",
- "tokio",
- "tokio-postgres",
- "uuid",
- "zeroize",
-]
 
 [[package]]
 name = "serde"

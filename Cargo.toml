@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/sentry-domain", "crates/sentry-connectors", "crates/sentry-connector-sdk", "crates/sentry-service", "crates/sentry-worker", "examples/connector-echo"]
+members = ["crates/heimdall-domain", "crates/heimdall-connectors", "crates/heimdall-connector-sdk", "crates/heimdall-service", "crates/heimdall-worker", "examples/connector-echo"]
 resolver = "2"
 
 [workspace.package]

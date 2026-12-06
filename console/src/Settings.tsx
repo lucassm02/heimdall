@@ -30,7 +30,7 @@ type Client = 'claude' | 'codex' | 'other'
 export function McpSetup({ agentToken }: { agentToken?: string }) {
   const [client, setClient] = useState<Client>('claude')
   const [where, setWhere] = useState<'local' | 'remote'>('local')
-  const [remote, setRemote] = useState('https://sentry.exemplo.com')
+  const [remote, setRemote] = useState('https://heimdall.exemplo.com')
   const url = `${(where === 'local' ? gateway() : remote).replace(/\/$/, '')}/mcp`
   const secret = agentToken ?? placeholder
   return <div className="mcp">
@@ -39,22 +39,22 @@ export function McpSetup({ agentToken }: { agentToken?: string }) {
     {where === 'local'
       ? <p className="hint">O gateway escuta em {gateway()}. Agente rodando no WSL? Ligue Compatibilidade com WSL, mais abaixo: ela conecta pelo próprio WSL, sem rede nem firewall.</p>
       : <label className="field"><span>Endereço público do gateway</span><input value={remote} onChange={event => setRemote(event.target.value)} /><small>O gateway só escuta em 127.0.0.1. Para outra máquina, publique-o atrás de um proxy HTTPS (Caddy, Tailscale Serve) e use esse endereço.</small></label>}
-    {client === 'claude' && <Snippet title="Terminal" text={`claude mcp add --transport http --scope user sentry ${url} --header "Authorization: Bearer ${secret}"`} note="--scope user deixa o Sentry disponível em todos os projetos. Confira com claude mcp list." />}
+    {client === 'claude' && <Snippet title="Terminal" text={`claude mcp add --transport http --scope user heimdall ${url} --header "Authorization: Bearer ${secret}"`} note="--scope user deixa o Heimdall disponível em todos os projetos. Confira com claude mcp list." />}
     {client === 'codex' && <>
-      <Snippet title="~/.codex/config.toml (Windows: %USERPROFILE%\.codex\config.toml)" text={`[mcp_servers.sentry]\nurl = "${url}"\nbearer_token_env_var = "SENTRY_AGENT_TOKEN"`} />
-      <Snippet title="Linux e WSL (~/.bashrc ou ~/.zshrc)" text={`export SENTRY_AGENT_TOKEN="${secret}"`} />
-      <Snippet title="Windows (PowerShell)" text={`setx SENTRY_AGENT_TOKEN "${secret}"`} note="Abra um novo terminal antes de iniciar o Codex para ele ler a variável." />
+      <Snippet title="~/.codex/config.toml (Windows: %USERPROFILE%\.codex\config.toml)" text={`[mcp_servers.heimdall]\nurl = "${url}"\nbearer_token_env_var = "HEIMDALL_AGENT_TOKEN"`} />
+      <Snippet title="Linux e WSL (~/.bashrc ou ~/.zshrc)" text={`export HEIMDALL_AGENT_TOKEN="${secret}"`} />
+      <Snippet title="Windows (PowerShell)" text={`setx HEIMDALL_AGENT_TOKEN "${secret}"`} note="Abra um novo terminal antes de iniciar o Codex para ele ler a variável." />
     </>}
-    {client === 'other' && <Snippet title="Clientes que só aceitam stdio (Claude Desktop, Cursor e outros)" text={JSON.stringify({ mcpServers: { sentry: { command: 'npx', args: ['-y', 'mcp-remote', url, '--header', 'Authorization:${SENTRY_AUTH}'], env: { SENTRY_AUTH: `Bearer ${secret}` } } } }, null, 2)} note="O mcp-remote faz a ponte entre stdio e o endpoint HTTP do Sentry. Precisa de Node.js." />}
+    {client === 'other' && <Snippet title="Clientes que só aceitam stdio (Claude Desktop, Cursor e outros)" text={JSON.stringify({ mcpServers: { heimdall: { command: 'npx', args: ['-y', 'mcp-remote', url, '--header', 'Authorization:${HEIMDALL_AUTH}'], env: { HEIMDALL_AUTH: `Bearer ${secret}` } } } }, null, 2)} note="O mcp-remote faz a ponte entre stdio e o endpoint HTTP do Heimdall. Precisa de Node.js." />}
     {!agentToken && <p className="hint">Troque {placeholder} por um token de acesso. Crie um token acima para ele já vir preenchido.</p>}
   </div>
 }
 
 type Wsl = { enabled: boolean; installable: boolean; executable: string }
-/** C:\Program Files\Sentry\x.exe → /mnt/c/Program Files/Sentry/x.exe */
+/** C:\Program Files\Heimdall\x.exe → /mnt/c/Program Files/Heimdall/x.exe */
 const wslPath = (path: string) => path.replace(/^([A-Za-z]):\\/, (_, drive: string) => `/mnt/${drive.toLowerCase()}/`).replaceAll('\\', '/')
 
-/** Opt-in: lets agents inside WSL reach Sentry through WSL interop (stdio), with no network. */
+/** Opt-in: lets agents inside WSL reach Heimdall through WSL interop (stdio), with no network. */
 function WslCompat({ token, agentToken, notify }: { token: string; agentToken?: string; notify: (message: string) => void }) {
   const [wsl, setWsl] = useState<Wsl | null>(null)
   const [secret, setSecret] = useState(agentToken ?? '')
@@ -69,30 +69,30 @@ function WslCompat({ token, agentToken, notify }: { token: string; agentToken?: 
   const install = async (event: FormEvent) => {
     event.preventDefault()
     setInstalling(true); setOutput(null)
-    try { const result = await post<{ ok: boolean; output: string }>(token, '/v1/control/wsl/install', { token: secret.trim() }); setOutput({ ok: result.ok, text: result.output.trim() }); notify(result.ok ? 'Sentry registrado no WSL.' : 'O WSL respondeu com erro. Veja a saída.') }
+    try { const result = await post<{ ok: boolean; output: string }>(token, '/v1/control/wsl/install', { token: secret.trim() }); setOutput({ ok: result.ok, text: result.output.trim() }); notify(result.ok ? 'Heimdall registrado no WSL.' : 'O WSL respondeu com erro. Veja a saída.') }
     catch { setOutput({ ok: false, text: 'Não deu certo. Confira se o token é de um agente ativo e se o WSL está instalado.' }) }
     finally { setInstalling(false) }
   }
-  const exe = wslPath(wsl.executable || 'C:\\Program Files\\Sentry\\sentry-service.exe')
+  const exe = wslPath(wsl.executable || 'C:\\Program Files\\Heimdall\\heimdall-service.exe')
   const shown = secret.trim() || placeholder
-  return <section className="block" aria-labelledby="s-wsl"><div className="block-head"><h2 id="s-wsl">Compatibilidade com WSL</h2><p>Para agentes (Claude Code, Codex) que rodam dentro do WSL. Eles abrem o Sentry do Windows pelo próprio WSL e conversam por stdio: não precisa de rede, firewall nem modo mirrored.</p></div>
+  return <section className="block" aria-labelledby="s-wsl"><div className="block-head"><h2 id="s-wsl">Compatibilidade com WSL</h2><p>Para agentes (Claude Code, Codex) que rodam dentro do WSL. Eles abrem o Heimdall do Windows pelo próprio WSL e conversam por stdio: não precisa de rede, firewall nem modo mirrored.</p></div>
     <label className="check"><input type="checkbox" checked={wsl.enabled} onChange={event => void toggle(event.target.checked)} /> Habilitar compatibilidade com WSL</label>
     {wsl.enabled && <>
       <form className="form" onSubmit={event => void install(event)}>
         <label className="field"><span>Token do agente</span><input required type="password" autoComplete="off" spellCheck={false} placeholder="Cole um token de acesso ou crie um acima" value={secret} onChange={event => setSecret(event.target.value)} /><small>O token vai para o WSL por variável de ambiente, nunca pela linha de comando.</small></label>
         {wsl.installable
-          ? <div className="actions"><button className="button primary" disabled={installing || !secret.trim()}>{installing ? 'Configurando…' : 'Configurar no WSL'}</button><p className="hint">Usa o wsl.exe para registrar o Sentry no Claude Code e no Codex da distribuição padrão.</p></div>
-          : <p className="hint">A configuração automática roda no Sentry para Windows. Aqui, use os comandos abaixo dentro do WSL.</p>}
+          ? <div className="actions"><button className="button primary" disabled={installing || !secret.trim()}>{installing ? 'Configurando…' : 'Configurar no WSL'}</button><p className="hint">Usa o wsl.exe para registrar o Heimdall no Claude Code e no Codex da distribuição padrão.</p></div>
+          : <p className="hint">A configuração automática roda no Heimdall para Windows. Aqui, use os comandos abaixo dentro do WSL.</p>}
       </form>
       {output && <pre className={`preview ${output.ok ? '' : 'form-error'}`}>{output.text || (output.ok ? 'Pronto.' : 'Sem saída.')}</pre>}
-      <Snippet title="Claude Code no WSL (manual)" text={`claude mcp add --scope user sentry -e WSLENV=SENTRY_MCP_TOKEN -e SENTRY_MCP_TOKEN=${shown} -- "${exe}" mcp-stdio`} note="Confira com claude mcp list. O Sentry precisa estar aberto no Windows." />
-      <Snippet title="Codex no WSL (manual)" text={`codex mcp add sentry --env WSLENV=SENTRY_MCP_TOKEN --env SENTRY_MCP_TOKEN=${shown} -- "${exe}" mcp-stdio`} />
+      <Snippet title="Claude Code no WSL (manual)" text={`claude mcp add --scope user heimdall -e WSLENV=HEIMDALL_MCP_TOKEN -e HEIMDALL_MCP_TOKEN=${shown} -- "${exe}" mcp-stdio`} note="Confira com claude mcp list. O Heimdall precisa estar aberto no Windows." />
+      <Snippet title="Codex no WSL (manual)" text={`codex mcp add heimdall --env WSLENV=HEIMDALL_MCP_TOKEN --env HEIMDALL_MCP_TOKEN=${shown} -- "${exe}" mcp-stdio`} />
     </>}
   </section>
 }
 
 type Network = { saved: 'local' | 'network'; active: 'local' | 'network'; configurable: boolean; restartable: boolean; allowlist: { enabled: boolean; entries: string[] } }
-const scopes = [['local', 'Só este computador', 'Escuta em 127.0.0.1. Nada de fora do computador alcança o Sentry.'], ['network', 'Qualquer máquina da rede', 'Escuta em todas as interfaces. Serve para clientes no WSL em modo NAT ou em outras máquinas; cada pedido continua exigindo token e a sua aprovação.']] as const
+const scopes = [['local', 'Só este computador', 'Escuta em 127.0.0.1. Nada de fora do computador alcança o Heimdall.'], ['network', 'Qualquer máquina da rede', 'Escuta em todas as interfaces. Serve para clientes no WSL em modo NAT ou em outras máquinas; cada pedido continua exigindo token e a sua aprovação.']] as const
 
 /** Who can reach the gateway. Saved now, applied when the service starts again. */
 function NetworkAccess({ token, notify }: { token: string; notify: (message: string) => void }) {
@@ -114,10 +114,10 @@ function NetworkAccess({ token, notify }: { token: string; notify: (message: str
       // The service exits and the desktop app starts it again; wait until it answers.
       for (let i = 0; i < 60; i++) {
         await new Promise(resolve => window.setTimeout(resolve, 500))
-        if (await fetch('/health/ready', { cache: 'no-store' }).then(r => r.ok, () => false)) { await load(); notify('Sentry reiniciado.'); return }
+        if (await fetch('/health/ready', { cache: 'no-store' }).then(r => r.ok, () => false)) { await load(); notify('Heimdall reiniciado.'); return }
       }
-      notify('O Sentry não voltou em 30 s. Abra o app de novo pela bandeja.')
-    } catch { notify('Não foi possível reiniciar o Sentry.') }
+      notify('O Heimdall não voltou em 30 s. Abra o app de novo pela bandeja.')
+    } catch { notify('Não foi possível reiniciar o Heimdall.') }
     finally { setRestarting(false) }
   }
   const saveAllow = async (event: FormEvent) => {
@@ -128,16 +128,16 @@ function NetworkAccess({ token, notify }: { token: string; notify: (message: str
     catch { notify('Algum endereço é inválido. Use um IP (192.168.0.10) ou uma faixa (172.16.0.0/12).') }
   }
   const pending = network.saved !== network.active
-  return <section className="block" aria-labelledby="s-network"><div className="block-head"><h2 id="s-network">Acesso pela rede</h2><p>Define quem alcança o Sentry na porta {window.location.port || '47821'}. A mudança vale depois de reiniciar o Sentry.</p></div>
-    {!network.configurable ? <p className="hint">O endereço foi fixado na instalação (SENTRY_BIND, por exemplo no Docker). Mude por lá.</p> : <>
-      <div className="segmented" role="radiogroup" aria-label="Quem alcança o Sentry">{scopes.map(([id, title]) => <button key={id} role="radio" aria-checked={network.saved === id} className={network.saved === id ? 'on' : ''} onClick={() => void choose(id)}>{title}</button>)}</div>
+  return <section className="block" aria-labelledby="s-network"><div className="block-head"><h2 id="s-network">Acesso pela rede</h2><p>Define quem alcança o Heimdall na porta {window.location.port || '47821'}. A mudança vale depois de reiniciar o Heimdall.</p></div>
+    {!network.configurable ? <p className="hint">O endereço foi fixado na instalação (HEIMDALL_BIND, por exemplo no Docker). Mude por lá.</p> : <>
+      <div className="segmented" role="radiogroup" aria-label="Quem alcança o Heimdall">{scopes.map(([id, title]) => <button key={id} role="radio" aria-checked={network.saved === id} className={network.saved === id ? 'on' : ''} onClick={() => void choose(id)}>{title}</button>)}</div>
       <p className="hint">{scopes.find(([id]) => id === network.saved)?.[2]}</p>
       {network.saved === 'network' && <form className="form" onSubmit={event => void saveAllow(event)}>
         <label className="check"><input type="checkbox" checked={allow.enabled} onChange={event => setAllow({ ...allow, enabled: event.target.checked })} /> Liberar só IPs da lista</label>
         {allow.enabled && <label className="field"><span>IPs e faixas liberados</span><textarea rows={4} spellCheck={false} placeholder={'172.16.0.0/12\n192.168.0.10'} value={allow.text} onChange={event => setAllow({ ...allow, text: event.target.value })} /><small>Um por linha. 172.16.0.0/12 cobre o WSL em modo NAT. Este computador sempre tem acesso. Vale na hora, sem reiniciar.</small></label>}
         <div className="actions"><button className="button" disabled={allow.enabled === network.allowlist.enabled && allow.text === network.allowlist.entries.join('\n')}>Salvar IPs liberados</button></div>
       </form>}
-      {pending && <div className="actions"><p className="hint">Salvo. Agora o Sentry escuta em: {scopes.find(([id]) => id === network.active)?.[1].toLowerCase()}.</p>{network.restartable ? <button className="button primary" disabled={restarting} onClick={() => void restart()}>{restarting ? 'Reiniciando…' : 'Reiniciar o Sentry'}</button> : <p className="hint">Reinicie o serviço para aplicar.</p>}</div>}
+      {pending && <div className="actions"><p className="hint">Salvo. Agora o Heimdall escuta em: {scopes.find(([id]) => id === network.active)?.[1].toLowerCase()}.</p>{network.restartable ? <button className="button primary" disabled={restarting} onClick={() => void restart()}>{restarting ? 'Reiniciando…' : 'Reiniciar o Heimdall'}</button> : <p className="hint">Reinicie o serviço para aplicar.</p>}</div>}
     </>}
   </section>
 }
@@ -224,7 +224,7 @@ export function Settings({ token, admin, openGuide, notify, sessionEnded }: Prop
       <p className="hint">Ao alterar, todas as sessões abertas são encerradas e você entra de novo com a senha nova.</p>
     </section>
 
-    {admin && <section className="block" aria-labelledby="s-protection"><div className="block-head"><h2 id="s-protection">Proteção contra tentativas</h2><p>Depois de 5 senhas erradas seguidas, o login espera 1, 2, 4… até 60 minutos entre tentativas. Opcionalmente, o Sentry apaga todos os dados ao chegar a um limite.</p></div>
+    {admin && <section className="block" aria-labelledby="s-protection"><div className="block-head"><h2 id="s-protection">Proteção contra tentativas</h2><p>Depois de 5 senhas erradas seguidas, o login espera 1, 2, 4… até 60 minutos entre tentativas. Opcionalmente, o Heimdall apaga todos os dados ao chegar a um limite.</p></div>
       <form className="form" onSubmit={event => void saveProtection(event)}>
         <label className="check"><input type="checkbox" checked={protection.enabled} onChange={event => setProtection({ ...protection, enabled: event.target.checked })} /> Apagar todos os dados após senhas erradas seguidas</label>
         <div className="grid-2">
@@ -236,7 +236,7 @@ export function Settings({ token, admin, openGuide, notify, sessionEnded }: Prop
       <p className="hint">{wipeAfter === null ? 'Hoje: desligada.' : `Hoje: ${wipeAfter} senhas erradas seguidas apagam tudo.`} Quem tiver acesso à porta do console pode disparar o apagamento errando a senha de propósito.</p>
     </section>}
 
-    {admin && <section className="block danger-zone" aria-labelledby="s-erase"><div className="block-head"><h2 id="s-erase">Apagar todos os dados</h2><p>Remove conexões, senhas e variáveis do cofre, operações, pedidos, resultados, histórico e tokens de acesso. Não dá para desfazer. O Sentry volta à primeira abertura e pede uma senha nova.</p></div>
+    {admin && <section className="block danger-zone" aria-labelledby="s-erase"><div className="block-head"><h2 id="s-erase">Apagar todos os dados</h2><p>Remove conexões, senhas e variáveis do cofre, operações, pedidos, resultados, histórico e tokens de acesso. Não dá para desfazer. O Heimdall volta à primeira abertura e pede uma senha nova.</p></div>
       <form className="form" onSubmit={event => void eraseAll(event)}>
         <div className="grid-2">
           <label className="field"><span>Sua senha</span><input type="password" autoComplete="current-password" required value={erase.password} onChange={event => setErase({ ...erase, password: event.target.value })} /></label>

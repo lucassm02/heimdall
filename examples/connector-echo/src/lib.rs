@@ -1,5 +1,5 @@
 //! External SDK example. This crate is not imported by the supervisor or worker.
-use sentry_connector_sdk::{
+use heimdall_connector_sdk::{
     BatchSink, Cancellation, Connector, ConnectorFailure, ConnectorManifest, Consistency, Effect,
     ExecutionRequest, ExecutionSummary, OperationCapability, Outcome, Pagination, CONTRACT_VERSION,
 };
@@ -62,7 +62,7 @@ impl Connector for EchoConnector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sentry_connector_sdk::{run_conformance, ConformanceError};
+    use heimdall_connector_sdk::{run_conformance, ConformanceError};
     use serde_json::{json, Value};
     use std::time::{SystemTime, UNIX_EPOCH};
     use uuid::Uuid;

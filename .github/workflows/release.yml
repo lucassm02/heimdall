@@ -92,7 +92,7 @@ jobs:
           context: .
           push: true
           tags: ghcr.io/${{ github.repository }}:${{ needs.verify.outputs.version }}
-          build-args: SENTRY_VERSION=${{ needs.verify.outputs.version }}
+          build-args: HEIMDALL_VERSION=${{ needs.verify.outputs.version }}
           provenance: true
           sbom: true
 
@@ -111,9 +111,9 @@ jobs:
           merge-multiple: true
       - run: |
           find dist -maxdepth 1 -type f ! -name '*.sha256' ! -name 'SHA256SUMS*' -print0 | sort -z | xargs -0 sha256sum > dist/SHA256SUMS
-          cp docs/release-notes-1.0.md /tmp/sentry-release-notes.md
-          echo >> /tmp/sentry-release-notes.md
-          echo "Container: ghcr.io/${GITHUB_REPOSITORY}@${{ needs.image.outputs.digest }}" >> /tmp/sentry-release-notes.md
-          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "Sentry ${{ needs.verify.outputs.version }}" --notes-file /tmp/sentry-release-notes.md
+          cp docs/release-notes-1.0.md /tmp/heimdall-release-notes.md
+          echo >> /tmp/heimdall-release-notes.md
+          echo "Container: ghcr.io/${GITHUB_REPOSITORY}@${{ needs.image.outputs.digest }}" >> /tmp/heimdall-release-notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "Heimdall ${{ needs.verify.outputs.version }}" --notes-file /tmp/heimdall-release-notes.md
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

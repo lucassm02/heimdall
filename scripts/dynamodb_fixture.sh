@@ -9,7 +9,7 @@ import time
 import urllib.error
 import urllib.request
 
-port = int(os.environ['SENTRY_TEST_DYNAMODB_PORT'])
+port = int(os.environ['HEIMDALL_TEST_DYNAMODB_PORT'])
 endpoint = f'http://127.0.0.1:{port}/'
 
 def call(action, payload):

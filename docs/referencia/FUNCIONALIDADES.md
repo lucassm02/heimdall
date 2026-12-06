@@ -1,4 +1,4 @@
-# Sentry · Funcionalidades previstas
+# Heimdall · Funcionalidades previstas
 
 O catálogo reúne as 21 capacidades planejadas para o gateway. A sequência de entrega está no [planejamento](PLANEJAMENTO.md).
 

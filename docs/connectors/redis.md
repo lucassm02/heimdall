@@ -1,11 +1,11 @@
 # Redis connector sheet
 
-Version tested: Sentry workspace `0.1.0`, Redis `7.4-alpine` on 2026-12-03. The [shared protocol matrix](redis-memcached.md) describes conformance commands.
+Version tested: Heimdall workspace `0.1.0`, Redis `7.4-alpine` on 2026-12-03. The [shared protocol matrix](redis-memcached.md) describes conformance commands.
 
 | Capability | Redis subset |
 | --- | --- |
 | Destination | One explicit IP and port |
-| Authentication | Password encrypted by Sentry; `AUTH` before lookup |
+| Authentication | Password encrypted by Heimdall; `AUTH` before lookup |
 | Commands | `GET` on one key, or `MGET` on at most 16 keys; no SCAN, scripts, writes or arbitrary commands |
 | Key scope | Approved literal prefix and validated suffix; complete key at most 250 bytes |
 | Result | UTF-8 text or null per key, inspected `key`/`value` rows and encrypted pages |

@@ -1,6 +1,6 @@
 # Memcached connector sheet
 
-Version tested: Sentry workspace `0.1.0`, Memcached `1.6-alpine` on 2026-12-03. The [shared protocol matrix](redis-memcached.md) describes conformance commands.
+Version tested: Heimdall workspace `0.1.0`, Memcached `1.6-alpine` on 2026-12-03. The [shared protocol matrix](redis-memcached.md) describes conformance commands.
 
 | Capability | Memcached subset |
 | --- | --- |

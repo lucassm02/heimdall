@@ -1,6 +1,6 @@
 /**
  * Connection kinds the gateway accepts (`POST /v1/connections`, see `create_connection`
- * in crates/sentry-service/src/api.rs) and the endpoint fields each one needs.
+ * in crates/heimdall-service/src/api.rs) and the endpoint fields each one needs.
  * `secret` is sent as `password` and goes straight to the vault.
  */
 export type FieldSpec = { key: string; label: string; type?: 'text' | 'number' | 'select' | 'checkbox'; value: string | number | boolean; options?: string[]; labels?: string[]; optional?: boolean; hint?: string; advanced?: boolean }

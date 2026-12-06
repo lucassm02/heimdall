@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-fixture_dir=${1:-"$PWD/.sentry-toolchain/sftp-fixture"}
+fixture_dir=${1:-"$PWD/.heimdall-toolchain/sftp-fixture"}
 fixture_dir=$(mkdir -p "$fixture_dir" && cd "$fixture_dir" && pwd -P)
-port=${SENTRY_TEST_SFTP_PORT:-19022}
+port=${HEIMDALL_TEST_SFTP_PORT:-19022}
 username=$(id -un)
 mkdir -p "$fixture_dir/data/reports"
 chmod 700 "$fixture_dir" "$fixture_dir/data" "$fixture_dir/data/reports"
@@ -48,11 +48,11 @@ print(hashlib.sha256(base64.b64decode(public_key)).hexdigest())
 PY
 )
 cat >"$fixture_dir/metadata.env" <<EOF
-SENTRY_TEST_SFTP_PORT=$port
-SENTRY_TEST_SFTP_USERNAME=$username
-SENTRY_TEST_SFTP_ROOT=$fixture_dir/data
-SENTRY_TEST_SFTP_HOST_KEY_SHA256=$host_hash
-SENTRY_TEST_SFTP_PRIVATE_KEY_FILE=$fixture_dir/client_key
+HEIMDALL_TEST_SFTP_PORT=$port
+HEIMDALL_TEST_SFTP_USERNAME=$username
+HEIMDALL_TEST_SFTP_ROOT=$fixture_dir/data
+HEIMDALL_TEST_SFTP_HOST_KEY_SHA256=$host_hash
+HEIMDALL_TEST_SFTP_PRIVATE_KEY_FILE=$fixture_dir/client_key
 EOF
 sshd -t -f "$fixture_dir/sshd_config"
 echo "SFTP fixture ready: $fixture_dir"

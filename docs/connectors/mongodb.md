@@ -1,6 +1,6 @@
 # MongoDB connector sheet
 
-Version tested: Sentry workspace `0.1.0`, official Rust driver `mongodb` 3.10.2 and MongoDB `8.0` container on 2026-12-03.
+Version tested: Heimdall workspace `0.1.0`, official Rust driver `mongodb` 3.10.2 and MongoDB `8.0` container on 2026-12-03.
 
 | Capability | Available subset |
 | --- | --- |
@@ -17,4 +17,4 @@ The template cannot contain arbitrary MQL or a free-form aggregation stage. Coll
 
 ## Local conformance
 
-Start the MongoDB fixture with `docker compose --profile test-mongo up -d --wait mongo-test`, set `SENTRY_TEST_MONGO_CONTAINER` to the container ID, then run `bash scripts/mongo_fixture.sh`. Set `SENTRY_TEST_MONGO_PORT=27018` and the PostgreSQL test environment before `bash scripts/verify.sh`. The real-service test checks filtered projection, generated aggregation, native values, authentication failure, closed port and oversized text. The API smoke flow checks policy-authorized result paging, private credential handling and refusal of an invalid system collection before dispatch. Unit tests cover the plan limits and unexpected fields.
+Start the MongoDB fixture with `docker compose --profile test-mongo up -d --wait mongo-test`, set `HEIMDALL_TEST_MONGO_CONTAINER` to the container ID, then run `bash scripts/mongo_fixture.sh`. Set `HEIMDALL_TEST_MONGO_PORT=27018` and the PostgreSQL test environment before `bash scripts/verify.sh`. The real-service test checks filtered projection, generated aggregation, native values, authentication failure, closed port and oversized text. The API smoke flow checks policy-authorized result paging, private credential handling and refusal of an invalid system collection before dispatch. Unit tests cover the plan limits and unexpected fields.

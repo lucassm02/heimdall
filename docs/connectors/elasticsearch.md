@@ -1,6 +1,6 @@
 # Elasticsearch connector sheet
 
-Version tested: Sentry workspace `0.1.0`, Elasticsearch `8.17.0` container, REST `_search` API on 2026-12-03.
+Version tested: Heimdall workspace `0.1.0`, Elasticsearch `8.17.0` container, REST `_search` API on 2026-12-03.
 
 | Capability | Available subset |
 | --- | --- |
@@ -17,4 +17,4 @@ The worker uses a fixed `_search` path, sends no environment proxy traffic and f
 
 ## Local conformance
 
-Start `docker compose --profile test-search up -d --wait elasticsearch-test`, set `SENTRY_TEST_ELASTICSEARCH_PORT=9201` and run `bash scripts/elasticsearch_fixture.sh`. The fixture creates an index with a keyword status field and four synthetic orders, including an oversized value. The real-service test checks filtered projection, bounded pagination, terms aggregation, oversized value rejection and closed port. The API smoke flow verifies authorization, inspected paging, terms coverage and rejection of a wildcard index before dispatch. Unit tests cover cost bounds, failed shards and unexpected fields. Connection probing and segregated simulation are unsupported for this connector.
+Start `docker compose --profile test-search up -d --wait elasticsearch-test`, set `HEIMDALL_TEST_ELASTICSEARCH_PORT=9201` and run `bash scripts/elasticsearch_fixture.sh`. The fixture creates an index with a keyword status field and four synthetic orders, including an oversized value. The real-service test checks filtered projection, bounded pagination, terms aggregation, oversized value rejection and closed port. The API smoke flow verifies authorization, inspected paging, terms coverage and rejection of a wildcard index before dispatch. Unit tests cover cost bounds, failed shards and unexpected fields. Connection probing and segregated simulation are unsupported for this connector.

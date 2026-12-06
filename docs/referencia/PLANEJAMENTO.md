@@ -1,4 +1,4 @@
-# Sentry · Planejamento do produto
+# Heimdall · Planejamento do produto
 
 **AI Execution Gateway**
 *Trust the agent. Control the execution.*

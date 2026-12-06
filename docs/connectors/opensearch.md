@@ -1,6 +1,6 @@
 # OpenSearch connector sheet
 
-Version tested: Sentry workspace `0.1.0` on 2026-12-03, OpenSearch `3.10.1` container (`sha256:02358b2be62b268a404a54581184d027ac0dfa8f875be15fe4c4fa3f8884f464`) over its REST `_search` API. The OpenSearch connection kind uses the same bounded transport and inspector as the separately tested Elasticsearch connector.
+Version tested: Heimdall workspace `0.1.0` on 2026-12-03, OpenSearch `3.10.1` container (`sha256:02358b2be62b268a404a54581184d027ac0dfa8f875be15fe4c4fa3f8884f464`) over its REST `_search` API. The OpenSearch connection kind uses the same bounded transport and inspector as the separately tested Elasticsearch connector.
 
 | Capability | Supported subset |
 | --- | --- |
@@ -17,6 +17,6 @@ The worker sends a fixed [OpenSearch search request](https://docs.opensearch.org
 
 ## Local conformance
 
-Run the pinned image with `discovery.type=single-node`, `DISABLE_SECURITY_PLUGIN=true`, `DISABLE_INSTALL_DEMO_CONFIG=true` and a 512 MiB Java heap on loopback port `19200`. Set `SENTRY_TEST_OPENSEARCH_PORT=19200` and run `bash scripts/opensearch_fixture.sh`. The fixture creates an index with a keyword status field and four synthetic orders, including an oversized value. The direct real-service test checks filtered projection, bounded pagination, terms aggregation, oversized-value refusal and a closed port. The API smoke covers authorization, inspected paging, terms coverage, wildcard-index rejection and revocation. Connection probing and segregated simulation are unsupported for this connector.
+Run the pinned image with `discovery.type=single-node`, `DISABLE_SECURITY_PLUGIN=true`, `DISABLE_INSTALL_DEMO_CONFIG=true` and a 512 MiB Java heap on loopback port `19200`. Set `HEIMDALL_TEST_OPENSEARCH_PORT=19200` and run `bash scripts/opensearch_fixture.sh`. The fixture creates an index with a keyword status field and four synthetic orders, including an oversized value. The direct real-service test checks filtered projection, bounded pagination, terms aggregation, oversized-value refusal and a closed port. The API smoke covers authorization, inspected paging, terms coverage, wildcard-index rejection and revocation. Connection probing and segregated simulation are unsupported for this connector.
 
 The local test does not certify remote transport, TLS trust, OpenSearch Security plugin credentials, multiple shards or production-scale planner behavior. These scenarios remain pending.

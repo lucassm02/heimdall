@@ -100,7 +100,7 @@ export function Requests({ token, rows, pending, connections, updatedAt, offline
       </li>
     })}</ol> : <Empty title="Nada esperando por você">
       <p>Quando um agente pedir algo que precisa de aprovação, o pedido aparece aqui e na bandeja do sistema.</p>
-      {!connections.length && <button className="button primary" onClick={setup}>Configurar o Sentry</button>}
+      {!connections.length && <button className="button primary" onClick={setup}>Configurar o Heimdall</button>}
     </Empty>) : (current.length ? <ul className="rows">{current.map(row => <li key={row.id} className={tab === 'running' && canDecide ? 'row-with-action' : undefined}><button className="row" onClick={() => open(row.id)}>
       <Badge state={row.state} />
       <span className="row-what"><strong className={row.command ? 'mono' : undefined}>{title(row)}</strong><span className="muted">{row.agent_name} em {row.connection_name}</span></span>

@@ -1,12 +1,12 @@
-# Sentry · Plano de desenvolvimento até 1.0
+# Heimdall · Plano de desenvolvimento até 1.0
 
 **AI Execution Gateway** · *Confie no agente. Controle a execução.*
 
-O Sentry recebe uma intenção do agente, verifica identidade e política, obtém aprovação quando exigida, executa com credenciais do cofre e entrega somente o resultado permitido. O operador consegue reconstruir por que cada pedido avançou, parou ou falhou. Este documento é o índice de implementação. As caixas das especificações representam trabalho planejado.
+O Heimdall recebe uma intenção do agente, verifica identidade e política, obtém aprovação quando exigida, executa com credenciais do cofre e entrega somente o resultado permitido. O operador consegue reconstruir por que cada pedido avançou, parou ou falhou. Este documento é o índice de implementação. As caixas das especificações representam trabalho planejado.
 
 ## Origem e decisões
 
-O escopo vem de README.md, PLANEJAMENTO.md, FUNCIONALIDADES.md e identidade/BRAND.md do Sentry-completo.zip e das decisões desta conversa. O planejamento original menciona um anexo técnico de 16 seções que não acompanha o pacote. Preservamos os 21 módulos, as seis fases originais e todas as tecnologias de conexão listadas. Como proposta de escopo, a homologação de todos os conectores entra na 1.0 e pode dominar o cronograma. Os marcos abaixo indicam ordem, sem estimativas de calendário.
+O escopo vem de README.md, PLANEJAMENTO.md, FUNCIONALIDADES.md e identidade/BRAND.md do Sentry-completo.zip (nome anterior do projeto) e das decisões desta conversa. O planejamento original menciona um anexo técnico de 16 seções que não acompanha o pacote. Preservamos os 21 módulos, as seis fases originais e todas as tecnologias de conexão listadas. Como proposta de escopo, a homologação de todos os conectores entra na 1.0 e pode dominar o cronograma. Os marcos abaixo indicam ordem, sem estimativas de calendário.
 
 Rust e Tower são a decisão de backend do usuário. Tauri é o console desktop discutido anteriormente. A proposta mantém React/Vite para a interface web compartilhada, Tokio para execução assíncrona, Axum para HTTP, SQLite embarcado para metadados, auditoria e fila durável, SSE para progresso, Docker Compose como opção de distribuição e OpenTelemetry para observabilidade. Essas escolhas complementares podem ser revistas mediante evidência. O binário de serviço pode rodar localmente ou em servidor sem janela. Começar com monólito modular e workers em processos isolados. [Tower](https://docs.rs/tower/latest/tower/) · [Axum](https://docs.rs/axum/latest/axum/) · [Tauri](https://v2.tauri.app/concept/process-model/)
 

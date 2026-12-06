@@ -32,7 +32,7 @@ jobs:
         run: |
           choco install nasm -y --no-progress
           echo "C:\Program Files\NASM" >> $env:GITHUB_PATH
-      - run: cargo test -p sentry-service --locked
+      - run: cargo test -p heimdall-service --locked
 
   bundle:
     strategy:
@@ -91,13 +91,13 @@ jobs:
       - name: Build gateway and worker
         env:
           OPENSSL_SRC_PERL: ${{ matrix.perl }}
-        run: cargo build --release --locked -p sentry-service -p sentry-worker
+        run: cargo build --release --locked -p heimdall-service -p heimdall-worker
       - name: Stage bundled binaries
         run: |
           mkdir -p console/src-tauri/binaries
           suffix=''
           [[ '${{ matrix.platform }}' == windows ]] && suffix='.exe'
-          for name in sentry-service sentry-worker; do
+          for name in heimdall-service heimdall-worker; do
             cp "target/release/$name$suffix" "console/src-tauri/binaries/$name-${{ matrix.target }}$suffix"
           done
       - run: cargo install tauri-cli --version '^2.0.0' --locked

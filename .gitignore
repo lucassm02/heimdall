@@ -1,6 +1,6 @@
 /target/
-/.sentry-target/
-/.sentry-toolchain/
+/.heimdall-target/
+/.heimdall-toolchain/
 /data/
 /.env
 /.secrets/

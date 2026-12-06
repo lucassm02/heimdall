@@ -7,7 +7,7 @@ import os
 import time
 from urllib.request import Request, urlopen
 
-port = int(os.environ["SENTRY_TEST_ELASTICSEARCH_PORT"])
+port = int(os.environ["HEIMDALL_TEST_ELASTICSEARCH_PORT"])
 root = f"http://127.0.0.1:{port}"
 def call(method, path, body=None):
     data = None if body is None else body.encode()

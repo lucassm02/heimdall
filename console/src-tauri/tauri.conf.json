@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Sentry",
+  "productName": "Heimdall",
   "version": "0.5.0",
-  "identifier": "dev.sentry.gateway.console",
+  "identifier": "dev.heimdall.gateway.console",
   "build": {
     "frontendDist": "http://127.0.0.1:47821/console/"
   },
@@ -15,7 +15,7 @@
     "publisher": "Santo Código",
     "copyright": "© 2026 Santo Código",
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.ico"],
-    "externalBin": ["binaries/sentry-service", "binaries/sentry-worker"],
+    "externalBin": ["binaries/heimdall-service", "binaries/heimdall-worker"],
     "resources": {"../dist/": "console/"},
     "windows": {"wix": {"language": ["pt-BR", "en-US"]}},
     "linux": {"deb": {"depends": ["libayatana-appindicator3-1"]}}

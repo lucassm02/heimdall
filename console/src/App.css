@@ -1,4 +1,4 @@
-/* Sentry console: dark, quiet, dense. Colour is reserved for state (waiting, done, failed);
+/* Heimdall console: dark, quiet, dense. Colour is reserved for state (waiting, done, failed);
    everything else is grey on a blue-tinted near-black, like a code editor. */
 :root {
   color-scheme: dark;

@@ -1,5 +1,5 @@
 [package]
-name = "sentry-connector-echo"
+name = "heimdall-connector-echo"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
@@ -7,7 +7,7 @@ authors.workspace = true
 
 [dependencies]
 axum = "0.8"
-sentry-connector-sdk = { path = "../../crates/sentry-connector-sdk" }
+heimdall-connector-sdk = { path = "../../crates/heimdall-connector-sdk" }
 serde_json.workspace = true
 tokio.workspace = true
 uuid.workspace = true

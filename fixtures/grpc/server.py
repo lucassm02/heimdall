@@ -9,7 +9,7 @@ from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 
 file = descriptor_pb2.FileDescriptorProto()
 file.name = 'orders.proto'
-file.package = 'sentry.orders.v1'
+file.package = 'heimdall.orders.v1'
 file.syntax = 'proto3'
 
 
@@ -35,15 +35,15 @@ boolean = descriptor_pb2.FieldDescriptorProto.TYPE_BOOL
 nested = descriptor_pb2.FieldDescriptorProto.TYPE_MESSAGE
 message('ListRequest', [(1, 'customer_id', integer, optional, None), (2, 'limit', unsigned, optional, None)])
 message('Order', [(1, 'status', string, optional, None), (2, 'paid', boolean, optional, None)])
-message('ListReply', [(1, 'orders', nested, repeated, '.sentry.orders.v1.Order')])
+message('ListReply', [(1, 'orders', nested, repeated, '.heimdall.orders.v1.Order')])
 pool = descriptor_pool.DescriptorPool()
 pool.Add(file)
-ListRequest = message_factory.GetMessageClass(pool.FindMessageTypeByName('sentry.orders.v1.ListRequest'))
-ListReply = message_factory.GetMessageClass(pool.FindMessageTypeByName('sentry.orders.v1.ListReply'))
+ListRequest = message_factory.GetMessageClass(pool.FindMessageTypeByName('heimdall.orders.v1.ListRequest'))
+ListReply = message_factory.GetMessageClass(pool.FindMessageTypeByName('heimdall.orders.v1.ListReply'))
 
 
 def list_orders(request, context):
-    if dict(context.invocation_metadata()).get('authorization') != 'Bearer sentry-grpc-token':
+    if dict(context.invocation_metadata()).get('authorization') != 'Bearer heimdall-grpc-token':
         context.abort(grpc.StatusCode.PERMISSION_DENIED, 'unauthorized')
     if not 1 <= request.limit <= 1000:
         context.abort(grpc.StatusCode.INVALID_ARGUMENT, 'invalid limit')
@@ -63,7 +63,7 @@ def list_orders(request, context):
 
 
 server = grpc.server(futures.ThreadPoolExecutor(max_workers=4), options=[('grpc.max_receive_message_length', 1048576), ('grpc.max_send_message_length', 1048576)])
-handler = grpc.method_handlers_generic_handler('sentry.orders.v1.OrderService', {
+handler = grpc.method_handlers_generic_handler('heimdall.orders.v1.OrderService', {
     'ListOrders': grpc.unary_unary_rpc_method_handler(
         list_orders,
         request_deserializer=ListRequest.FromString,
@@ -71,7 +71,7 @@ handler = grpc.method_handlers_generic_handler('sentry.orders.v1.OrderService', 
     ),
 })
 server.add_generic_rpc_handlers((handler,))
-port = int(os.environ.get('SENTRY_TEST_GRPC_PORT', '18086'))
+port = int(os.environ.get('HEIMDALL_TEST_GRPC_PORT', '18086'))
 if server.add_insecure_port(f'127.0.0.1:{port}') == 0:
     raise SystemExit('failed to bind gRPC fixture')
 server.start()

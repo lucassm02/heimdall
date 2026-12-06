@@ -1,5 +1,5 @@
 [package]
-name = "sentry-console"
+name = "heimdall-console"
 version = "0.5.0"
 authors = ["Santo Código"]
 edition = "2021"

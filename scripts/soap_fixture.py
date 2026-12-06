@@ -8,8 +8,8 @@ from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape
 
 SOAP_NS = 'http://schemas.xmlsoap.org/soap/envelope/'
-ORDERS_NS = 'urn:sentry:orders'
-AUTH = 'Basic ' + base64.b64encode(b'sentry:soap-test-secret').decode()
+ORDERS_NS = 'urn:heimdall:orders'
+AUTH = 'Basic ' + base64.b64encode(b'heimdall:soap-test-secret').decode()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -25,7 +25,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
-        if self.path != '/soap' or self.headers.get('Authorization') != AUTH or self.headers.get('SOAPAction') != '"urn:sentry:orders:List"':
+        if self.path != '/soap' or self.headers.get('Authorization') != AUTH or self.headers.get('SOAPAction') != '"urn:heimdall:orders:List"':
             self.send_error(403)
             return
         size = int(self.headers.get('Content-Length', '0'))
@@ -65,4 +65,4 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
 
-ThreadingHTTPServer(('127.0.0.1', int(os.environ.get('SENTRY_TEST_SOAP_PORT', '18085'))), Handler).serve_forever()
+ThreadingHTTPServer(('127.0.0.1', int(os.environ.get('HEIMDALL_TEST_SOAP_PORT', '18085'))), Handler).serve_forever()

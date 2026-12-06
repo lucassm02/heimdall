@@ -1,6 +1,6 @@
 # SQS connector sheet
 
-Version under test: Sentry workspace `0.1.0`, `aws-sdk-sqs` `1.100.0`, and ElasticMQ Native `1.6.16` for local SQS protocol conformance. AWS-hosted SQS certification remains pending because no AWS test account or scoped credentials are available.
+Version under test: Heimdall workspace `0.1.0`, `aws-sdk-sqs` `1.100.0`, and ElasticMQ Native `1.6.16` for local SQS protocol conformance. AWS-hosted SQS certification remains pending because no AWS test account or scoped credentials are available.
 
 | Capability | Supported subset |
 | --- | --- |

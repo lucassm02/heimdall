@@ -14,10 +14,10 @@ const storage = {
   set: (key: string, value: string) => { try { localStorage.setItem(key, value) } catch { /* storage unavailable */ } },
 }
 // Signed-in console session (from the password). The desktop app separately injects
-// `sentry_operator_token`, used only to create the first password.
-const SESSION = 'sentry_session'
+// `heimdall_operator_token`, used only to create the first password.
+const SESSION = 'heimdall_session'
 const POLL_MS = 2000
-const RAIL = 'sentry_rail'
+const RAIL = 'heimdall_rail'
 const SHORTCUT = /Mac|iPhone|iPad/.test(navigator.userAgent) ? '⌘B' : 'Ctrl B'
 
 function App() {
@@ -95,7 +95,7 @@ function App() {
       .then(([person, links]) => {
         if (!live) return
         setProfile(person); setConnections(links)
-        if (!storage.get('sentry_onboarded') && person.roles.includes('administer')) setGuide(true)
+        if (!storage.get('heimdall_onboarded') && person.roles.includes('administer')) setGuide(true)
       })
       .catch(() => { if (live) { sessionStorage.removeItem(SESSION); setToken('') } })
     return () => { live = false }
@@ -111,7 +111,7 @@ function App() {
   }, [profile])
 
   const closeRequest = useCallback(() => { setSelected(null); if (window.location.hash) history.replaceState(null, '', window.location.pathname) }, [])
-  const finishGuide = () => { storage.set('sentry_onboarded', '1'); setGuide(false) }
+  const finishGuide = () => { storage.set('heimdall_onboarded', '1'); setGuide(false) }
 
   if (passwordSet === null || (token && !profile)) return <div className="login" aria-busy="true" />
   if (!token) return passwordSet ? <Login signIn={signIn} wiped={() => setPasswordSet(false)} /> : <CreatePassword signIn={value => { setPasswordSet(true); signIn(value) }} />
@@ -123,7 +123,7 @@ function App() {
   ]
   return <div className={`shell ${collapsed ? 'collapsed' : ''}`}>
     <aside className="rail">
-      <div className="brand"><img src="/console/favicon.svg" alt="" width="22" height="22" /><span className="nav-label">Sentry</span></div>
+      <div className="brand"><img src="/console/logo.png" alt="" width="22" height="22" /><span className="nav-label">Heimdall</span></div>
       <nav aria-label="Navegação principal">{nav.map(item => <button key={item.id} className={`nav ${view === item.id ? 'active' : ''}`} data-tip={item.count ? `${item.title} · ${item.count} aguardando` : item.title} aria-current={view === item.id ? 'page' : undefined} onClick={() => setView(item.id)}>
         <Icon name={item.icon} /><span className="nav-label">{item.title}</span>{item.count ? <span className="nav-count" aria-label={`${item.count} aguardando`}>{item.count}</span> : null}
       </button>)}</nav>
@@ -164,7 +164,7 @@ function Login({ signIn, wiped }: { signIn: (token: string) => void; wiped: () =
     const left = state.wipe_after === null ? null : state.wipe_after - state.failed_attempts
     const parts = [
       state.retry_after ? `Muitas tentativas. Tente de novo em ${minutes(state.retry_after)} min.` : wrong ? 'Senha incorreta.' : '',
-      left !== null && state.failed_attempts > 0 && left <= 3 ? `Mais ${left} ${left === 1 ? 'tentativa errada apaga' : 'tentativas erradas apagam'} todos os dados do Sentry.` : '',
+      left !== null && state.failed_attempts > 0 && left <= 3 ? `Mais ${left} ${left === 1 ? 'tentativa errada apaga' : 'tentativas erradas apagam'} todos os dados do Heimdall.` : '',
     ]
     setError(parts.filter(Boolean).join(' '))
   }, [wiped])
@@ -177,18 +177,18 @@ function Login({ signIn, wiped }: { signIn: (token: string) => void; wiped: () =
   }
   return <div className="login">
     <form className="login-card" onSubmit={submit}>
-      <div className="brand"><img src="/console/favicon.svg" alt="" width="28" height="28" /><span>Sentry</span></div>
+      <div className="brand"><img src="/console/logo.png" alt="" width="28" height="28" /><span>Heimdall</span></div>
       <label className="field"><span>Senha</span><input type="password" autoComplete="current-password" value={password} onChange={event => setPassword(event.target.value)} required autoFocus /></label>
       <button className="button primary" type="submit" disabled={busy}>{busy ? 'Entrando…' : 'Entrar'}</button>
       {error && <p role="alert" className="form-error">{error}</p>}
       {hint && (showHint ? <p className="hint">Dica: {hint}</p> : <button type="button" className="link hint" onClick={() => setShowHint(true)}>Mostrar dica</button>)}
-      <details className="help"><summary>Esqueci a senha</summary><p>Feche o app Sentry e rode <code>sentry-service reset-password</code> com a mesma pasta de dados. Ao abrir o app de novo, ele pede uma senha nova. Suas conexões e variáveis continuam salvas.</p></details>
+      <details className="help"><summary>Esqueci a senha</summary><p>Feche o app Heimdall e rode <code>heimdall-service reset-password</code> com a mesma pasta de dados. Ao abrir o app de novo, ele pede uma senha nova. Suas conexões e variáveis continuam salvas.</p></details>
     </form>
   </div>
 }
 
 function CreatePassword({ signIn }: { signIn: (token: string) => void }) {
-  const bootstrap = sessionStorage.getItem('sentry_operator_token') ?? ''
+  const bootstrap = sessionStorage.getItem('heimdall_operator_token') ?? ''
   const [password, setPassword] = useState('')
   const [confirm, setConfirm] = useState('')
   const [hint, setHint] = useState('')
@@ -204,7 +204,7 @@ function CreatePassword({ signIn }: { signIn: (token: string) => void }) {
   }
   return <div className="login">
     <form className="login-card" onSubmit={submit}>
-      <div className="brand"><img src="/console/favicon.svg" alt="" width="28" height="28" /><span>Sentry</span></div>
+      <div className="brand"><img src="/console/logo.png" alt="" width="28" height="28" /><span>Heimdall</span></div>
       {bootstrap ? <>
         <p className="muted">Crie a senha que protege o console e o cofre deste computador.</p>
         <label className="field"><span>Senha</span><input type="password" autoComplete="new-password" minLength={8} value={password} onChange={event => setPassword(event.target.value)} required autoFocus /></label>
@@ -212,7 +212,7 @@ function CreatePassword({ signIn }: { signIn: (token: string) => void }) {
         <label className="field"><span>Dica da senha <span className="muted">(opcional)</span></span><input maxLength={100} autoComplete="off" value={hint} onChange={event => setHint(event.target.value)} /><small className="hint">Aparece na tela de login para qualquer pessoa. Não escreva a senha nem parte dela.</small></label>
         <button className="button primary" type="submit" disabled={busy}>{busy ? 'Salvando…' : 'Criar senha'}</button>
         {error && <p role="alert" className="form-error">{error}</p>}
-      </> : <p className="muted">Abra o console pelo app Sentry deste computador para criar a senha.</p>}
+      </> : <p className="muted">Abra o console pelo app Heimdall deste computador para criar a senha.</p>}
     </form>
   </div>
 }

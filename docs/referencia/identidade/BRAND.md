@@ -1,4 +1,4 @@
-# Sentry
+# Heimdall
 
 **AI Execution Gateway**
 
@@ -6,53 +6,45 @@
 
 ## O que o nome comunica
 
-Sentry é um gateway de execução supervisionada para agentes de IA. O agente solicita uma operação. As políticas do operador definem quando ela pode seguir, quando precisa de aprovação humana e quando deve ser bloqueada. O histórico permite reconstruir o que foi executado e quem autorizou.
+Heimdall é um gateway de execução supervisionada para agentes de IA. O agente solicita uma operação. As políticas do operador definem quando ela pode seguir, quando precisa de aprovação humana e quando deve ser bloqueada. O histórico permite reconstruir o que foi executado e quem autorizou.
 
-Em inglês, *sentry* significa sentinela. O nome remete à supervisão de cada operação solicitada pelo agente. Escreva **Sentry**, com inicial maiúscula. Na primeira apresentação do produto, use o descritor **AI Execution Gateway** abaixo do nome. Em materiais em português, a tradução do slogan é *Confie no agente. Controle a execução.*
+Na mitologia nórdica, Heimdall guarda a ponte entre os mundos e decide quem passa. O nome remete ao papel do produto: nada chega aos sistemas sem passar pelo guardião. Escreva **Heimdall**, com inicial maiúscula. Até a versão 0.5 o projeto se chamava Sentry. Na primeira apresentação do produto, use o descritor **AI Execution Gateway** abaixo do nome. Em materiais em português, a tradução do slogan é *Confie no agente. Controle a execução.*
 
 ## Símbolo e cor
 
-A torre de vigia reúne duas ideias do produto. No alto, a janela contínua representa o posto de onde a sentinela observa as operações. Na base, um portal recortado na silhueta marca a passagem das ações autorizadas. A cobertura e o corpo compartilham a mesma perspectiva, com a face direita em sombra. Ao redimensionar, preserve a faixa escura da janela e a abertura do portal.
+O símbolo é o guardião visto de frente: um elmo facetado sobre ombros largos, com a viseira escura e uma gema no centro. Na base, um portal recortado marca a passagem das ações autorizadas. As faces da esquerda são claras e as da direita ficam em sombra. Ao redimensionar, preserve a viseira, a gema e a abertura do portal.
 
 | Cor | Hex | Aplicação |
 | --- | --- | --- |
-| Azul profundo | `#142338` | Janela de observação e nome sobre fundo claro |
-| Ciano | `#38BDF8` | Face direita da cobertura e montantes da janela |
-| Ciano claro | `#83E4FF` | Faces iluminadas da torre |
-| Azul petróleo | `#1596C7` | Face em sombra na base |
-| Azul de fundo | `#0B1626` | Fundo da assinatura principal |
-| Branco azulado | `#F5F8FC` | Nome sobre fundo escuro e fundo da versão clara |
-| Azul acinzentado | `#AEC1D5` | Descritor sobre fundo escuro |
-| Grafite azulado | `#475569` | Descritor sobre fundo claro |
+| Ciano claro | `#8FE9FF` | Faces iluminadas do elmo |
+| Ciano | `#38BDF8` | Faces médias e destaques da interface |
+| Azul petróleo | `#1596C7` | Faces em sombra |
+| Azul profundo | `#0A5A8C` | Sombra mais escura dos ombros |
+| Azul de fundo | `#0B1626` | Fundo da assinatura principal e viseira |
+| Branco azulado | `#F5F8FC` | Nome sobre fundo escuro |
 
 ## Escolha da assinatura
 
-| Situação | Arquivo no pacote | Tamanho sugerido em tela |
+| Situação | Arquivo | Tamanho sugerido em tela |
 | --- | --- | --- |
-| Cabeçalho, documentação ou abertura de apresentação | `sentry-horizontal-dark` (principal) ou `sentry-horizontal-light` | A partir de 288 px de largura |
-| Capa ou área central de um painel | `sentry-vertical-dark` ou `sentry-vertical-light` | A partir de 216 px de largura |
-| Avatar, menu recolhido ou botão que já identifica o produto | `sentry-icon-transparent` | A partir de 24 px de largura |
-| Aba do navegador | `favicon.svg` ou `favicon.ico` | 16, 32 ou 48 px |
+| Cabeçalho, documentação ou abertura de apresentação | `heimdall-horizontal-dark` (principal) | A partir de 288 px de largura |
+| A mesma situação sobre fundo escuro próprio | `heimdall-horizontal-light` (fundo transparente, letras claras) | A partir de 288 px de largura |
+| Quando o descritor ficaria ilegível | `heimdall-wordmark-dark` ou `heimdall-wordmark-light` | A partir de 160 px de largura |
+| Avatar, menu recolhido ou botão que já identifica o produto | `heimdall-icon-transparent` ou `heimdall-icon-dark` | A partir de 24 px de largura |
+| Aba do navegador | `favicon.ico` ou `favicon-32.png` | 16, 32 ou 48 px |
 
-As assinaturas incluem um fundo sólido e margem interna. Em uma página com a mesma cor, a margem se integra ao layout. O ícone isolado tem fundo externo transparente. Reserve ao redor dele pelo menos um quarto da largura da torre como área livre, exceto no favicon. Quando o descritor ficar pequeno demais para leitura, use o símbolo isolado.
+As versões `-dark` têm fundo azul sólido. As versões `-light` e o ícone transparente têm letras claras e fundo transparente, para uso sobre fundos escuros. Reserve ao redor do símbolo pelo menos um quarto da largura dele como área livre, exceto no favicon.
 
 ## Tipografia e composição
 
-O nome usa **Segoe UI Bold** e o descritor usa **Segoe UI Regular**. Os SVGs das assinaturas trazem as letras em curvas para manter a composição em computadores com outras fontes. Em páginas e interfaces, use a família `"Segoe UI", system-ui, sans-serif`.
+O nome usa uma sans geométrica em negrito e o descritor a mesma família em peso regular. Em páginas e interfaces, use `"Segoe UI", system-ui, sans-serif`.
 
-Em capas, use o slogan como uma frase independente abaixo da assinatura, fora da margem do logo. Mantenha as duas frases e a pontuação original. Em ícones de navegação e avatares, use apenas a torre.
+Em capas, use o slogan como uma frase independente abaixo da assinatura, fora da margem do logo. Em ícones de navegação e avatares, use apenas o símbolo.
 
-## Arquivos e publicação
+## Arquivos
 
-- **svg/** contém as quatro assinaturas e a torre isolada. Prefira os vetores na web e para ampliação.
-- **png/** contém as mesmas composições. As horizontais medem 1080 × 432 px, as verticais 1080 × 864 px e o ícone 512 × 512 px.
-- **favicon/** contém o SVG, um ICO com três resoluções e os PNGs individuais de 16, 32 e 48 px.
+- **png/** contém as assinaturas horizontais (2000 × 718 px e 1536 × 512 px) e o símbolo em 2000 × 2000 px.
+- **favicon/** contém um ICO com 16, 32 e 48 px e os PNGs individuais.
+- Os ícones do aplicativo ficam em `console/src-tauri/icons/`, e os do console web em `console/public/`.
 
-Para instalar o favicon, copie a pasta `favicon/` para a raiz pública do site e inclua no `<head>`:
-
-```html
-<link rel="icon" href="/favicon/favicon.ico" sizes="16x16 32x32 48x48">
-<link rel="icon" href="/favicon/favicon.svg" type="image/svg+xml" sizes="any">
-```
-
-Quando a assinatura identificar o produto sozinha, use o texto alternativo `Sentry — AI Execution Gateway`. Se o mesmo nome já estiver escrito ao lado do ícone, use `alt=""` na imagem para evitar leitura duplicada.
+Quando a assinatura identificar o produto sozinha, use o texto alternativo `Heimdall — AI Execution Gateway`. Se o mesmo nome já estiver escrito ao lado do ícone, use `alt=""` na imagem para evitar leitura duplicada.

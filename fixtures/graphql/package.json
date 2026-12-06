@@ -1,5 +1,5 @@
 {
-  "name": "sentry-graphql-fixture",
+  "name": "heimdall-graphql-fixture",
   "private": true,
   "version": "1.0.0",
   "type": "module",

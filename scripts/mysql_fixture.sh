@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-mysql_container=${SENTRY_TEST_MYSQL_CONTAINER:-sentry-mysql-test}
-mariadb_container=${SENTRY_TEST_MARIADB_CONTAINER:-sentry-mariadb-test}
+mysql_container=${HEIMDALL_TEST_MYSQL_CONTAINER:-heimdall-mysql-test}
+mariadb_container=${HEIMDALL_TEST_MARIADB_CONTAINER:-heimdall-mariadb-test}
 
 for target in "$mysql_container" "$mariadb_container"; do
   if [[ "$target" == "$mysql_container" ]]; then
@@ -10,7 +10,7 @@ for target in "$mysql_container" "$mariadb_container"; do
   else
     client=mariadb
   fi
-  docker exec -i "$target" "$client" -uroot -psentry_root_test sentry_test <<'SQL'
+  docker exec -i "$target" "$client" -uroot -pheimdall_root_test heimdall_test <<'SQL'
 CREATE TABLE IF NOT EXISTS orders (
   id BIGINT PRIMARY KEY,
   customer_id BIGINT NOT NULL,
@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS wide_orders (payload LONGTEXT NOT NULL) ENGINE=InnoDB
 DELETE FROM wide_orders;
 INSERT INTO wide_orders(payload) VALUES (REPEAT('x', 70000));
 CREATE OR REPLACE VIEW slow_orders AS SELECT SLEEP(2) AS id;
-CREATE USER IF NOT EXISTS 'sentry_reader'@'%' IDENTIFIED BY 'SentryReader2026!';
-GRANT SELECT ON sentry_test.* TO 'sentry_reader'@'%';
+CREATE USER IF NOT EXISTS 'heimdall_reader'@'%' IDENTIFIED BY 'HeimdallReader2026!';
+GRANT SELECT ON heimdall_test.* TO 'heimdall_reader'@'%';
 SQL
 done

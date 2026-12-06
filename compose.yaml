@@ -1,21 +1,21 @@
 services:
-  sentry:
+  heimdall:
     build: .
     environment:
-      SENTRY_MASTER_KEY_B64: ${SENTRY_MASTER_KEY_B64:-}
+      HEIMDALL_MASTER_KEY_B64: ${HEIMDALL_MASTER_KEY_B64:-}
     ports:
       - "127.0.0.1:47821:47821"
     volumes:
-      - sentry-data:/var/lib/sentry
+      - heimdall-data:/var/lib/heimdall
     restart: unless-stopped
 
   postgres-test:
     image: postgres:16-alpine
     profiles: ["test"]
     environment:
-      POSTGRES_USER: sentry_test
-      POSTGRES_PASSWORD: sentry_test
-      POSTGRES_DB: sentry_test
+      POSTGRES_USER: heimdall_test
+      POSTGRES_PASSWORD: heimdall_test
+      POSTGRES_DB: heimdall_test
     ports:
       - "127.0.0.1:5433:5432"
     volumes:
@@ -27,11 +27,11 @@ services:
     environment:
       ACCEPT_EULA: Y
       MSSQL_PID: Developer
-      MSSQL_SA_PASSWORD: SentryTest!2026
+      MSSQL_SA_PASSWORD: HeimdallTest!2026
     ports:
       - "127.0.0.1:14333:1433"
     healthcheck:
-      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P 'SentryTest!2026' -C -Q 'SELECT 1' >/dev/null || exit 1"]
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P 'HeimdallTest!2026' -C -Q 'SELECT 1' >/dev/null || exit 1"]
       interval: 5s
       timeout: 5s
       retries: 20
@@ -40,14 +40,14 @@ services:
     image: mysql:8.4
     profiles: ["test-mysql"]
     environment:
-      MYSQL_ROOT_PASSWORD: sentry_root_test
-      MYSQL_DATABASE: sentry_test
-      MYSQL_USER: sentry_test
-      MYSQL_PASSWORD: sentry_test
+      MYSQL_ROOT_PASSWORD: heimdall_root_test
+      MYSQL_DATABASE: heimdall_test
+      MYSQL_USER: heimdall_test
+      MYSQL_PASSWORD: heimdall_test
     ports:
       - "127.0.0.1:13306:3306"
     healthcheck:
-      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -usentry_test -psentry_test >/dev/null"]
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uheimdall_test -pheimdall_test >/dev/null"]
       interval: 5s
       timeout: 5s
       retries: 20
@@ -56,14 +56,14 @@ services:
     image: mariadb:11.8
     profiles: ["test-mysql"]
     environment:
-      MARIADB_ROOT_PASSWORD: sentry_root_test
-      MARIADB_DATABASE: sentry_test
-      MARIADB_USER: sentry_test
-      MARIADB_PASSWORD: sentry_test
+      MARIADB_ROOT_PASSWORD: heimdall_root_test
+      MARIADB_DATABASE: heimdall_test
+      MARIADB_USER: heimdall_test
+      MARIADB_PASSWORD: heimdall_test
     ports:
       - "127.0.0.1:13307:3306"
     healthcheck:
-      test: ["CMD-SHELL", "mariadb-admin ping -h 127.0.0.1 -usentry_test -psentry_test >/dev/null"]
+      test: ["CMD-SHELL", "mariadb-admin ping -h 127.0.0.1 -uheimdall_test -pheimdall_test >/dev/null"]
       interval: 5s
       timeout: 5s
       retries: 20
@@ -73,11 +73,11 @@ services:
     profiles: ["test-mongo"]
     environment:
       MONGO_INITDB_ROOT_USERNAME: root
-      MONGO_INITDB_ROOT_PASSWORD: SentryMongoRoot2026
+      MONGO_INITDB_ROOT_PASSWORD: HeimdallMongoRoot2026
     ports:
       - "127.0.0.1:27018:27017"
     healthcheck:
-      test: ["CMD-SHELL", "mongosh --quiet --username root --password SentryMongoRoot2026 --authenticationDatabase admin --eval 'db.adminCommand({ping:1})' >/dev/null || exit 1"]
+      test: ["CMD-SHELL", "mongosh --quiet --username root --password HeimdallMongoRoot2026 --authenticationDatabase admin --eval 'db.adminCommand({ping:1})' >/dev/null || exit 1"]
       interval: 5s
       timeout: 5s
       retries: 20
@@ -85,11 +85,11 @@ services:
   redis-test:
     image: redis:7.4-alpine
     profiles: ["test-kv"]
-    command: ["redis-server", "--requirepass", "SentryRedis2026", "--save", ""]
+    command: ["redis-server", "--requirepass", "HeimdallRedis2026", "--save", ""]
     ports:
       - "127.0.0.1:6380:6379"
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli -a SentryRedis2026 ping | grep -q PONG"]
+      test: ["CMD-SHELL", "redis-cli -a HeimdallRedis2026 ping | grep -q PONG"]
       interval: 3s
       timeout: 3s
       retries: 20
@@ -116,5 +116,5 @@ services:
       retries: 30
 
 volumes:
-  sentry-data:
+  heimdall-data:
   postgres-test-data:

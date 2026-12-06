@@ -1,5 +1,5 @@
 syntax = "proto3";
-package sentry.orders.v1;
+package heimdall.orders.v1;
 
 service OrderService {
   rpc ListOrders (ListRequest) returns (ListReply);

@@ -12,17 +12,17 @@ COPY crates ./crates
 RUN cargo build --release --workspace --locked
 
 FROM debian:bookworm-slim
-ARG SENTRY_VERSION=0.5.0
-LABEL org.opencontainers.image.title="Sentry" \
-      org.opencontainers.image.source="https://github.com/lucassm02/sentry" \
-      org.opencontainers.image.version="$SENTRY_VERSION"
-RUN useradd --system --uid 10001 --home-dir /var/lib/sentry --create-home sentry \
-    && chmod 0700 /var/lib/sentry
-COPY --from=builder /src/target/release/sentry-service /usr/local/bin/sentry-service
-COPY --from=builder /src/target/release/sentry-worker /usr/local/bin/sentry-worker
-COPY --from=console-builder /ui/dist /opt/sentry/console
-USER sentry
-ENV SENTRY_DATA_DIR=/var/lib/sentry SENTRY_BIND=0.0.0.0:47821 SENTRY_CONSOLE_DIR=/opt/sentry/console
-VOLUME /var/lib/sentry
+ARG HEIMDALL_VERSION=0.5.0
+LABEL org.opencontainers.image.title="Heimdall" \
+      org.opencontainers.image.source="https://github.com/lucassm02/heimdall" \
+      org.opencontainers.image.version="$HEIMDALL_VERSION"
+RUN useradd --system --uid 10001 --home-dir /var/lib/heimdall --create-home heimdall \
+    && chmod 0700 /var/lib/heimdall
+COPY --from=builder /src/target/release/heimdall-service /usr/local/bin/heimdall-service
+COPY --from=builder /src/target/release/heimdall-worker /usr/local/bin/heimdall-worker
+COPY --from=console-builder /ui/dist /opt/heimdall/console
+USER heimdall
+ENV HEIMDALL_DATA_DIR=/var/lib/heimdall HEIMDALL_BIND=0.0.0.0:47821 HEIMDALL_CONSOLE_DIR=/opt/heimdall/console
+VOLUME /var/lib/heimdall
 EXPOSE 47821
-CMD ["sentry-service"]
+CMD ["heimdall-service"]

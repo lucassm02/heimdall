@@ -5,8 +5,8 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use sentry_connector_echo::EchoConnector;
-use sentry_connector_sdk::{run_conformance, Connector, ExecutionRequest, Outcome};
+use heimdall_connector_echo::EchoConnector;
+use heimdall_connector_sdk::{run_conformance, Connector, ExecutionRequest, Outcome};
 use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::{net::TcpListener, sync::watch};
@@ -15,11 +15,11 @@ use zeroize::Zeroizing;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let token = std::env::var("SENTRY_ECHO_TOKEN")?;
+    let token = std::env::var("HEIMDALL_ECHO_TOKEN")?;
     if token.is_empty() || token.len() > 4096 {
-        return Err("SENTRY_ECHO_TOKEN must be set".into());
+        return Err("HEIMDALL_ECHO_TOKEN must be set".into());
     }
-    let bind = std::env::var("SENTRY_ECHO_BIND").unwrap_or_else(|_| "127.0.0.1:18083".into());
+    let bind = std::env::var("HEIMDALL_ECHO_BIND").unwrap_or_else(|_| "127.0.0.1:18083".into());
     let address: std::net::SocketAddr = bind.parse()?;
     if !address.ip().is_loopback() {
         return Err("echo adapter must bind to loopback".into());
@@ -32,7 +32,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
 }
 
-async fn manifest() -> Json<sentry_connector_sdk::ConnectorManifest> {
+async fn manifest() -> Json<heimdall_connector_sdk::ConnectorManifest> {
     Json(EchoConnector.manifest())
 }
 

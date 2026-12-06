@@ -1,6 +1,6 @@
 # Redis and Memcached connector sheet
 
-Version tested: Sentry workspace `0.1.0`, Redis `7.4-alpine` and Memcached `1.6-alpine` containers on 2026-12-03. The connector implements a small read-only subset of RESP and the Memcached text protocol.
+Version tested: Heimdall workspace `0.1.0`, Redis `7.4-alpine` and Memcached `1.6-alpine` containers on 2026-12-03. The connector implements a small read-only subset of RESP and the Memcached text protocol.
 
 | Capability | Redis | Memcached |
 | --- | --- | --- |
@@ -17,4 +17,4 @@ The worker checks each response length before allocating the value buffer. Unexp
 
 ## Local conformance
 
-Start the test services with `docker compose --profile test-kv up -d redis-test memcached-test`; set `SENTRY_TEST_REDIS_PORT=6380` and `SENTRY_TEST_MEMCACHED_PORT=11212`, then run `bash scripts/key_value_fixture.sh`. The fixture writes two small synthetic values and an oversized value. The real-service test checks both reads, oversized response rejection, local cancellation, closed port and wrong Redis password. The API smoke flow checks policy-authorized result paging and refuses `FLUSHALL` before dispatch. Unit tests cover command, key and volume limits. Simulation and connection probing are unsupported for these connectors.
+Start the test services with `docker compose --profile test-kv up -d redis-test memcached-test`; set `HEIMDALL_TEST_REDIS_PORT=6380` and `HEIMDALL_TEST_MEMCACHED_PORT=11212`, then run `bash scripts/key_value_fixture.sh`. The fixture writes two small synthetic values and an oversized value. The real-service test checks both reads, oversized response rejection, local cancellation, closed port and wrong Redis password. The API smoke flow checks policy-authorized result paging and refuses `FLUSHALL` before dispatch. Unit tests cover command, key and volume limits. Simulation and connection probing are unsupported for these connectors.

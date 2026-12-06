@@ -11,11 +11,11 @@ const translations: Record<string, string> = {
   dispatch_suspended: 'Execuções pausadas', dispatch_resumed: 'Execuções retomadas',
   low: 'baixo', medium: 'médio', high: 'alto', unclassified: 'não classificado',
   once: 'Uso único', temporary: 'Temporária', conditional: 'Condicional',
-  // Risk reasons (crates/sentry-service/src/risk.rs); the rest fall back to plain words.
+  // Risk reasons (crates/heimdall-service/src/risk.rs); the rest fall back to plain words.
   no_parameter_filter: 'sem filtro por parâmetro: pode ler a tabela inteira até o limite',
   large_row_limit: 'limite de linhas alto', long_runtime_window: 'pode rodar por bastante tempo',
   database_aggregation: 'agregação feita no banco', bounded_aggregation: 'agregação com limite',
-  bounded_generated_query: 'consulta gerada pelo Sentry, com limite', read_only_transaction: 'transação somente leitura',
+  bounded_generated_query: 'consulta gerada pelo Heimdall, com limite', read_only_transaction: 'transação somente leitura',
   parameterized_table_read: 'leitura de tabela com parâmetros tipados', parameterized_collection_read: 'leitura de coleção com parâmetros tipados',
   external_write: 'escreve em sistema externo', remote_write: 'escreve no destino', remote_delete: 'apaga no destino',
   remote_side_effect: 'tem efeito no destino', local_file_read: 'lê arquivo local', fixed_key_prefix: 'prefixo de chave fixo',
@@ -61,7 +61,7 @@ const constraint = (p: Param) => [
 
 /**
  * What the worker will run, rebuilt from the operation template. Postgres mirrors
- * `sentry-connectors/src/postgres.rs` exactly; other dialects show the equivalent query.
+ * `heimdall-connectors/src/postgres.rs` exactly; other dialects show the equivalent query.
  * Parameter values stay protected: only names, types and limits are shown.
  */
 export function command(kind: string | undefined, template: Template | undefined): Command | null {

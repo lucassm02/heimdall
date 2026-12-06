@@ -1,4 +1,4 @@
-# Sentry 1.0
+# Heimdall 1.0
 
 Self-hosted gateway with scoped operation templates, deterministic authorization, isolated workers, inspected results, durable audit history, an operator console and a versioned connector SDK.
 

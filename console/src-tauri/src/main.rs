@@ -75,14 +75,14 @@ fn main() {
             let minimized = std::env::args().any(|arg| arg == "--minimized");
             thread::spawn(move || {
                 if let Err(error) = run(&handle, minimized) {
-                    notify(&handle, "Sentry não iniciou", &error);
-                    set_status(&handle, &format!("Sentry · erro: {error}"));
+                    notify(&handle, "Heimdall não iniciou", &error);
+                    set_status(&handle, &format!("Heimdall · erro: {error}"));
                 }
             });
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("failed to build Sentry desktop")
+        .expect("failed to build Heimdall desktop")
         .run(|app, event| match event {
             // Closing the window keeps the gateway and tray running.
             RunEvent::ExitRequested {
@@ -133,7 +133,7 @@ fn revive(app: &AppHandle, paths: &Paths) {
         .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))));
     if exited && !ready() {
         if let Err(error) = start(app, paths) {
-            set_status(app, &format!("Sentry · erro: {error}"));
+            set_status(app, &format!("Heimdall · erro: {error}"));
         }
     }
 }
@@ -143,6 +143,17 @@ fn paths(app: &AppHandle) -> Result<Paths, String> {
         .path()
         .app_local_data_dir()
         .map_err(|e| format!("diretório de dados indisponível: {e}"))?;
+    // Before the rename to Heimdall the app id was dev.sentry.gateway.console.
+    if !root.exists() {
+        if let Some(legacy) = root
+            .parent()
+            .map(|parent| parent.join("dev.sentry.gateway.console"))
+        {
+            if legacy.is_dir() {
+                fs::rename(&legacy, &root).map_err(|e| format!("migrar dados do Sentry: {e}"))?;
+            }
+        }
+    }
     let bin = std::env::current_exe()
         .map_err(|e| e.to_string())?
         .parent()
@@ -158,8 +169,8 @@ fn paths(app: &AppHandle) -> Result<Paths, String> {
         key: root.join("master.key"),
         token: root.join("operator.token"),
         operator: root.join("operator.id"),
-        service: exe("sentry-service"),
-        worker: exe("sentry-worker"),
+        service: exe("heimdall-service"),
+        worker: exe("heimdall-worker"),
         console,
         root,
     })
@@ -201,13 +212,13 @@ fn command(paths: &Paths, args: &[&str]) -> Command {
     command
         .args(args)
         .current_dir(&paths.root)
-        .env("SENTRY_CONFIG_VERSION", "1")
-        .env("SENTRY_DATA_DIR", paths.root.join("data"))
-        .env("SENTRY_MASTER_KEY_FILE", &paths.key)
-        .env("SENTRY_BIND", BIND)
-        .env("SENTRY_WORKER_BIN", &paths.worker)
-        .env("SENTRY_CONSOLE_DIR", &paths.console)
-        .env("SENTRY_SUPERVISED", "1")
+        .env("HEIMDALL_CONFIG_VERSION", "1")
+        .env("HEIMDALL_DATA_DIR", paths.root.join("data"))
+        .env("HEIMDALL_MASTER_KEY_FILE", &paths.key)
+        .env("HEIMDALL_BIND", BIND)
+        .env("HEIMDALL_WORKER_BIN", &paths.worker)
+        .env("HEIMDALL_CONSOLE_DIR", &paths.console)
+        .env("HEIMDALL_SUPERVISED", "1")
         .stdin(Stdio::null());
     #[cfg(windows)]
     {
@@ -350,7 +361,7 @@ fn watch(app: &AppHandle, paths: &Paths, token: &str) {
             (Err(error), _) | (_, Err(error)) => {
                 set_status(
                     app,
-                    &format!("Sentry · sem conexão com o gateway ({error})"),
+                    &format!("Heimdall · sem conexão com o gateway ({error})"),
                 );
                 shown = None;
             }
@@ -385,9 +396,9 @@ fn notify(app: &AppHandle, title: &str, body: &str) {
 }
 
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
-    TrayIconBuilder::with_id("sentry")
+    TrayIconBuilder::with_id("heimdall")
         .icon(app.default_window_icon().cloned().expect("bundle icon"))
-        .tooltip("Sentry · iniciando")
+        .tooltip("Heimdall · iniciando")
         .menu(&tray_menu(app, &[])?)
         .show_menu_on_left_click(true)
         .on_menu_event(|app, event| match event.id().as_ref() {
@@ -464,18 +475,18 @@ fn tray_menu(app: &AppHandle, pending: &[RequestView]) -> tauri::Result<Menu<Wry
 
 fn update_tray(app: &AppHandle, pending: &[RequestView]) -> tauri::Result<()> {
     let menu = tray_menu(app, pending)?;
-    if let Some(tray) = app.tray_by_id("sentry") {
+    if let Some(tray) = app.tray_by_id("heimdall") {
         tray.set_menu(Some(menu))?;
         tray.set_tooltip(Some(match pending.len() {
-            0 => "Sentry · nenhuma aprovação pendente".to_owned(),
-            n => format!("Sentry · {n} aprovação(ões) pendente(s)"),
+            0 => "Heimdall · nenhuma aprovação pendente".to_owned(),
+            n => format!("Heimdall · {n} aprovação(ões) pendente(s)"),
         }))?;
     }
     Ok(())
 }
 
 fn set_status(app: &AppHandle, text: &str) {
-    if let Some(tray) = app.tray_by_id("sentry") {
+    if let Some(tray) = app.tray_by_id("heimdall") {
         let _ = tray.set_tooltip(Some(text));
     }
 }
@@ -505,8 +516,8 @@ fn show_console(app: &AppHandle, request: Option<&str>) {
         .unwrap_or_default();
     // Sign the console in with the desktop operator token, on the gateway origin only.
     let script = format!(
-        "if (location.origin === {origin} && !sessionStorage.getItem('sentry_operator_token')) \
-         sessionStorage.setItem('sentry_operator_token', {token});",
+        "if (location.origin === {origin} && !sessionStorage.getItem('heimdall_operator_token')) \
+         sessionStorage.setItem('heimdall_operator_token', {token});",
         origin = serde_json::to_string(ORIGIN).unwrap(),
         token = serde_json::to_string(token.trim()).unwrap(),
     );
@@ -517,7 +528,7 @@ fn show_console(app: &AppHandle, request: Option<&str>) {
     // Window creation must not block the tray thread.
     let _ = app.clone().run_on_main_thread(move || {
         if let Ok(window) = WebviewWindowBuilder::new(&app, "main", WebviewUrl::External(url))
-            .title("Sentry")
+            .title("Heimdall")
             .inner_size(1380.0, 900.0)
             .min_inner_size(900.0, 650.0)
             // Dark frame and no white flash before the console paints (console --bg).

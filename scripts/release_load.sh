@@ -3,15 +3,15 @@ set -euo pipefail
 
 # Sanitized, reproducible load samples for the release gate. The raw SQL URL is
 # accepted through the environment and is never written to the result bundle.
-[[ -n "${SENTRY_TEST_PG_URL:-}" ]] || { echo 'SENTRY_TEST_PG_URL is required' >&2; exit 2; }
+[[ -n "${HEIMDALL_TEST_PG_URL:-}" ]] || { echo 'HEIMDALL_TEST_PG_URL is required' >&2; exit 2; }
 [[ $# -eq 1 ]] || { echo 'usage: scripts/release_load.sh <private-output-directory>' >&2; exit 2; }
 umask 077
 output_dir=$1
 mkdir -p "$output_dir"
 output_dir=$(realpath "$output_dir")
-repetitions=${SENTRY_LOAD_REPETITIONS:-3}
-[[ "$repetitions" =~ ^[0-9]+$ && "$repetitions" -ge 1 ]] || { echo 'invalid SENTRY_LOAD_REPETITIONS' >&2; exit 2; }
-profile=${SENTRY_BUILD_PROFILE:-debug}
+repetitions=${HEIMDALL_LOAD_REPETITIONS:-3}
+[[ "$repetitions" =~ ^[0-9]+$ && "$repetitions" -ge 1 ]] || { echo 'invalid HEIMDALL_LOAD_REPETITIONS' >&2; exit 2; }
+profile=${HEIMDALL_BUILD_PROFILE:-debug}
 build_dir="${CARGO_TARGET_DIR:-$PWD/target}/$profile"
 cargo build --workspace --locked $([[ "$profile" == release ]] && echo --release)
 scratch=$(mktemp -d)
@@ -41,7 +41,7 @@ data = {
     'gateway_dispatch_slots': 2,
     'gateway_max_result_bytes': 16777216,
     'output_rows_per_request': 100000,
-    'repetitions_per_mode_and_scale': int(os.environ.get('SENTRY_LOAD_REPETITIONS', '3')),
+    'repetitions_per_mode_and_scale': int(os.environ.get('HEIMDALL_LOAD_REPETITIONS', '3')),
     'modes': ['minimal_projection', 'masked_status'],
 }
 with open(sys.argv[1], 'w') as file:
@@ -56,19 +56,19 @@ for dataset_rows in 100000 1000000 10000000; do
     if [[ "$mode" == masked_status ]]; then status_action=mask; fi
     for ((run=1; run<=repetitions; run++)); do
       echo "load: dataset=$dataset_rows mode=$mode run=$run/$repetitions" >&2
-      if ! SENTRY_TEST_BULK_ROWS="$dataset_rows" \
-          SENTRY_TEST_BULK_OUTPUT_ROWS=100000 \
-          SENTRY_SKIP_PG_SEED="$seeded" \
-          SENTRY_BENCH_STATUS_ACTION="$status_action" \
-          SENTRY_TEST_WAIT_LOOPS=300 \
+      if ! HEIMDALL_TEST_BULK_ROWS="$dataset_rows" \
+          HEIMDALL_TEST_BULK_OUTPUT_ROWS=100000 \
+          HEIMDALL_SKIP_PG_SEED="$seeded" \
+          HEIMDALL_BENCH_STATUS_ACTION="$status_action" \
+          HEIMDALL_TEST_WAIT_LOOPS=300 \
           bash scripts/smoke.sh >"$scratch/smoke.log" 2>&1; then
         echo "smoke failed for dataset=$dataset_rows mode=$mode run=$run; local log: $scratch/smoke.log" >&2
         trap - EXIT
         exit 1
       fi
       seeded=1
-      "$build_dir/sentry-pg-fixture" profile "$SENTRY_TEST_PG_URL" >"$scratch/profile.json"
-      "$build_dir/sentry-pg-fixture" bench "$SENTRY_TEST_PG_URL" 100000 >"$scratch/direct.json"
+      "$build_dir/heimdall-pg-fixture" profile "$HEIMDALL_TEST_PG_URL" >"$scratch/profile.json"
+      "$build_dir/heimdall-pg-fixture" bench "$HEIMDALL_TEST_PG_URL" 100000 >"$scratch/direct.json"
       python3 - "$output_dir/raw.jsonl" "$dataset_rows" "$mode" "$run" "$scratch/smoke.log" "$scratch/profile.json" "$scratch/direct.json" <<'PY'
 import json, re, sys
 output, dataset, mode, run, log_path, profile_path, direct_path = sys.argv[1:]

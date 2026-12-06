@@ -1,0 +1,16 @@
+[package]
+name = "heimdall-worker"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+authors.workspace = true
+
+[dependencies]
+heimdall-domain = { path = "../heimdall-domain" }
+heimdall-connectors = { path = "../heimdall-connectors" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-postgres = "0.7"
+uuid.workspace = true
+zeroize = "1"
