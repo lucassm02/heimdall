@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { api, post, type Connection, type RequestView, type RevisionView } from './api'
 import { connectorName } from './connectors'
-import { command, destination, label, relative } from './format'
-import { Badge, CommandView, Empty, Parameters, RiskLevel } from './ui'
+import { command, destination, label, relative, riskName, riskTone } from './format'
+import { confirmAction } from './confirm'
+import { Badge, CommandView, Empty, Parameters } from './ui'
 import { commandSummary, commandText } from './commands'
 import { t } from './i18n'
 
@@ -58,6 +59,22 @@ export function Requests({ token, rows, pending, connections, updatedAt, offline
     } catch { notify(t('This request was already decided or expired. The list was refreshed.')) }
     finally { refresh(); window.setTimeout(() => setDeciding(state => { const next = { ...state }; delete next[row.id]; return next }), 400) }
   }
+  /** Decides every request shown (current filters), one after another. */
+  const decideAll = async (approve: boolean) => {
+    const targets = current
+    const confirmed = await confirmAction(approve
+      ? { tone: 'caution', title: t('Approve all {count} requests shown?', { count: targets.length }), body: t('Each command runs as soon as it is approved.'), action: t('Approve all') }
+      : { tone: 'caution', title: t('Deny all {count} requests shown?', { count: targets.length }), body: t('Each agent is told no, and none of the commands run.'), action: t('Deny all') })
+    if (!confirmed) return
+    setDeciding(state => ({ ...state, ...Object.fromEntries(targets.map(row => [row.id, approve ? 'approve' : 'deny'] as const)) }))
+    let done = 0
+    for (const row of targets) {
+      try { await post(token, `/v1/requests/${row.id}/${approve ? 'approve' : 'deny'}`); done++ } catch { /* already decided or expired */ }
+    }
+    notify(approve ? t('Approved {done} of {count}.', { done, count: targets.length }) : t('Denied {done} of {count}.', { done, count: targets.length }))
+    refresh()
+    window.setTimeout(() => setDeciding(state => { const next = { ...state }; targets.forEach(row => delete next[row.id]); return next }), 400)
+  }
   const cancel = async (row: RequestView) => {
     setDeciding(state => ({ ...state, [row.id]: 'cancel' }))
     // On success the row keeps "Cancelling…" until it leaves Running; only a refused cancel brings the button back.
@@ -79,25 +96,32 @@ export function Requests({ token, rows, pending, connections, updatedAt, offline
       </div>
     </div>
 
+    {tab === 'pending' && canDecide && current.length > 1 && <div className="bulk-bar">
+      <span>{t('{count} requests waiting', { count: current.length })}{(connection || agent) && <span className="muted"> · {t('filtered')}</span>}</span>
+      <div className="actions"><button className="button approve small" disabled={Object.keys(deciding).length > 0} onClick={() => void decideAll(true)}>{t('Approve all')}</button><button className="button deny small" disabled={Object.keys(deciding).length > 0} onClick={() => void decideAll(false)}>{t('Deny all')}</button></div>
+    </div>}
     {tab === 'pending' ? (current.length ? <ol className="tickets">{current.map(row => {
       const revision = revisions.get(`${row.operation_id}:${row.revision}`)
       const linked = connections.find(item => item.id === row.connection_id)
       const now = Date.now() / 1000
       const created = new Date(`${row.created_at.replace(' ', 'T')}Z`).getTime() / 1000
       const expiring = (row.deadline_epoch - now) < 0.2 * Math.max(1, row.deadline_epoch - created)
-      return <li key={row.id} className={`ticket ${deciding[row.id] ? 'leaving' : ''}`}>
+      const level = row.command ? row.agent_risk : revision?.risk.level
+      const why = row.command ? row.agent_risk_reason : revision?.risk.reasons.map(label).join('; ')
+      return <li key={row.id} className={`ticket ${level ? `tone-${riskTone(level)}` : ''} ${deciding[row.id] ? 'leaving' : ''}`}>
+        {level && <span className="risk-tab">{riskName(level)}</span>}
         <div className="ticket-head">
           <button className="link ticket-title" onClick={() => open(row.id)}>{row.command ? t('Command on {connection}', { connection: row.connection_name }) : row.operation_name}</button>
           <span className="meta">{row.agent_name} · {relative(row.created_at)} · <span className={expiring ? 'expiring' : ''}>{row.deadline_epoch < now ? t('expired {time}', { time: relative(row.deadline_epoch) }) : t('expires {time}', { time: relative(row.deadline_epoch) })}</span></span>
         </div>
-        {row.purpose && <p className="ticket-purpose">{row.purpose}</p>}
-        {row.command && row.agent_risk && <p className="ticket-risk"><RiskLevel level={row.agent_risk} />{row.agent_risk_reason && <span className="muted"> {row.agent_risk_reason}</span>}</p>}
+        {row.purpose && <p className="objective"><small>{t('Objective')}</small>{row.purpose}</p>}
+        {level && why && <p className="risk-why"><b>{t('Why {risk}:', { risk: riskName(level).toLocaleLowerCase() })}</b> {why}</p>}
         {row.command ? <CommandView value={commandText(row.parameters)} /> : <>
           <CommandView value={command(kind(row.connection_id), revision?.template)} loading={!revision && !!kind(row.connection_id)} />
           <Parameters values={row.parameters} />
         </>}
         <div className="ticket-foot">
-          <span className="meta">{row.connection_name}{linked && ` · ${connectorName(linked.kind)} · ${destination(linked.endpoint)}`}{revision && revision.risk.level !== 'low' && ` · ${t('risk {level}', { level: label(revision.risk.level) })}`}</span>
+          <span className="meta">{row.connection_name}{linked && ` · ${connectorName(linked.kind)} · ${destination(linked.endpoint)}`}</span>
           {canDecide && <div className="actions"><button className="button approve" disabled={!!deciding[row.id]} onClick={() => void decide(row, true)}>{t('Approve')}</button>{row.command && <button className="button" disabled={!!deciding[row.id]} title={t('Approves now and stops asking about this exact command')} onClick={() => void decide(row, true, true)}>{t('Always allow')}</button>}<button className="button deny" disabled={!!deciding[row.id]} onClick={() => void decide(row, false)}>{t('Deny')}</button></div>}
         </div>
       </li>

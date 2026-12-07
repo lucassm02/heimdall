@@ -1,16 +1,10 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
+import { attachConfirm, type PendingConfirmation } from './confirm'
 import { label, sqlTokens, type Command } from './format'
 import { t } from './i18n'
 
 export function Badge({ state }: { state: string }) {
   return <span className={`state state-${state}`}>{label(state)}</span>
-}
-
-/** Low, moderate or high, from the agent's own assessment or Heimdall's template review. */
-export function RiskLevel({ level }: { level: string }) {
-  const tone = level === 'low' ? 'low' : level === 'high' ? 'high' : 'moderate'
-  const name = level === 'low' ? t('Low risk') : level === 'high' ? t('High risk') : level === 'moderate' || level === 'medium' ? t('Moderate risk') : label(level)
-  return <span className={`risk risk-${tone}`}>{name}</span>
 }
 
 export function CommandView({ value, loading }: { value: Command | null; loading?: boolean }) {
@@ -30,22 +24,67 @@ export function Snippet({ title, text, note }: { title: string; text: string; no
   return <div className="snippet"><div className="snippet-head"><span>{title}</span><Copy text={text} /></div><pre>{text}</pre>{note && <p className="hint">{note}</p>}</div>
 }
 
-export function Modal({ title, onClose, children, wide }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
-  const box = useRef<HTMLDivElement>(null)
+/** Escape closes, and the first field (or the first button) takes focus. */
+function useDialog(box: RefObject<HTMLDivElement | null>, onClose: () => void) {
   const close = useRef(onClose)
   useEffect(() => { close.current = onClose })
   // Runs once on open: callers pass a new onClose every render, and re-running would pull focus back to the first field.
   useEffect(() => {
     // Only the top-most dialog reacts, so Escape never closes the onboarding behind a modal.
-    const key = (event: KeyboardEvent) => { if (event.key === 'Escape' && box.current === [...document.querySelectorAll('[role=dialog]')].pop()) close.current() }
+    const key = (event: KeyboardEvent) => { if (event.key === 'Escape' && box.current === [...document.querySelectorAll('[role=dialog], [role=alertdialog]')].pop()) close.current() }
     window.addEventListener('keydown', key)
     box.current?.querySelector<HTMLElement>('input, select, textarea, button:not(.close)')?.focus()
     return () => window.removeEventListener('keydown', key)
-  }, [])
+  }, [box])
+}
+
+export function Modal({ title, onClose, children, wide }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
+  const box = useRef<HTMLDivElement>(null)
+  useDialog(box, onClose)
   return <div className="scrim" onMouseDown={onClose}>
     <div ref={box} className={`modal ${wide ? 'modal-wide' : ''}`} role="dialog" aria-modal="true" aria-label={title} onMouseDown={event => event.stopPropagation()}>
       <header className="modal-head"><h2>{title}</h2><button className="close" onClick={onClose} aria-label={t('Close')}>×</button></header>
       {children}
+    </div>
+  </div>
+}
+
+/** Mounted once in the app; shows what `confirmAction` asks. */
+export function ConfirmHost() {
+  const [ask, setAsk] = useState<PendingConfirmation | null>(null)
+  useEffect(() => {
+    attachConfirm(next => setAsk(current => { current?.resolve(false); return next }))
+    return () => attachConfirm(null)
+  }, [])
+  return ask && <ConfirmDialog key={ask.title + ask.action} ask={ask} done={ok => { ask.resolve(ok); setAsk(null) }} />
+}
+
+function ConfirmDialog({ ask, done }: { ask: PendingConfirmation; done: (ok: boolean) => void }) {
+  const box = useRef<HTMLDivElement>(null)
+  const [typed, setTyped] = useState('')
+  useDialog(box, () => done(false))
+  const tone = ask.tone ?? 'danger'
+  const ready = !ask.typed || typed.trim() === ask.typed.trim()
+  const [before, after = ''] = t('Type {name} to confirm').split('{name}')
+  const details = ask.target || ask.effects?.length || ask.typed
+  return <div className="scrim" onMouseDown={() => done(false)}>
+    <div ref={box} className={`confirm confirm-${tone}`} role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby={ask.body ? 'confirm-body' : undefined} onMouseDown={event => event.stopPropagation()}>
+      <form onSubmit={event => { event.preventDefault(); if (ready) done(true) }}>
+        <header className="confirm-head">
+          <span className="confirm-icon"><Icon name={tone === 'danger' ? 'trash' : 'alert'} /></span>
+          <div><h2 id="confirm-title">{ask.title}</h2>{ask.body && <p id="confirm-body">{ask.body}</p>}</div>
+          <button type="button" className="close" onClick={() => done(false)} aria-label={t('Close')}>×</button>
+        </header>
+        {details && <div className="confirm-body">
+          {ask.target && <div className="confirm-target"><strong>{ask.target.name}</strong><span className="muted">{ask.target.detail}</span>{!!ask.target.tags?.length && <span className="tags">{ask.target.tags.map(tag => <span key={tag} className="tag">{tag}</span>)}</span>}</div>}
+          {!!ask.effects?.length && <ul className="confirm-effects">{ask.effects.map(effect => <li key={effect.text} className={effect.kept ? 'kept' : 'lost'}><span aria-hidden="true">{effect.kept ? '✓' : '✕'}</span>{effect.text}</li>)}</ul>}
+          {ask.typed && <label className="field"><span>{before}<b>{ask.typed}</b>{after}</span><input value={typed} placeholder={ask.typed} autoComplete="off" spellCheck={false} onChange={event => setTyped(event.target.value)} /></label>}
+        </div>}
+        <footer className="confirm-foot">
+          <button type="button" className="button ghost" onClick={() => done(false)}>{t('Cancel')}</button>
+          <button className={`button ${tone === 'danger' ? 'danger-solid' : 'primary'}`} disabled={!ready}>{ask.action}</button>
+        </footer>
+      </form>
     </div>
   </div>
 }
@@ -75,6 +114,8 @@ const iconPaths = {
   settings: ['M10.325 4.317c.426 -1.756 2.924 -1.756 3.35 0a1.724 1.724 0 0 0 2.573 1.066c1.543 -.94 3.31 .826 2.37 2.37a1.724 1.724 0 0 0 1.065 2.572c1.756 .426 1.756 2.924 0 3.35a1.724 1.724 0 0 0 -1.066 2.573c.94 1.543 -.826 3.31 -2.37 2.37a1.724 1.724 0 0 0 -2.572 1.065c-.426 1.756 -2.924 1.756 -3.35 0a1.724 1.724 0 0 0 -2.573 -1.066c-1.543 .94 -3.31 -.826 -2.37 -2.37a1.724 1.724 0 0 0 -1.065 -2.572c-1.756 -.426 -1.756 -2.924 0 -3.35a1.724 1.724 0 0 0 1.066 -2.573c-.94 -1.543 .826 -3.31 2.37 -2.37c1 .608 2.296 .07 2.572 -1.065z', 'M9 12a3 3 0 1 0 6 0a3 3 0 0 0 -6 0'],
   logout: ['M14 8v-2a2 2 0 0 0 -2 -2h-7a2 2 0 0 0 -2 2v12a2 2 0 0 0 2 2h7a2 2 0 0 0 2 -2v-2', 'M9 12h12l-3 -3', 'M18 15l3 -3'],
   collapse: ['M4 6a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2z', 'M9 4v16', 'M15 10l-2 2l2 2'],
+  trash: ['M4 7l16 0', 'M10 11l0 6', 'M14 11l0 6', 'M5 7l1 12a2 2 0 0 0 2 2h8a2 2 0 0 0 2 -2l1 -12', 'M9 7v-3a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v3'],
+  alert: ['M12 9v4', 'M10.363 3.591l-8.106 13.534a1.914 1.914 0 0 0 1.636 2.871h16.214a1.914 1.914 0 0 0 1.636 -2.87l-8.106 -13.536a1.914 1.914 0 0 0 -3.274 0z', 'M12 16h.01'],
   expand: ['M4 6a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2z', 'M9 4v16', 'M14 10l2 2l-2 2'],
 }
 

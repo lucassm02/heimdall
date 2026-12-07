@@ -9,10 +9,7 @@ use tokio::{
     sync::{mpsc, watch},
     time::{timeout, Duration},
 };
-use tokio_postgres::{
-    types::{ToSql, Type},
-    NoTls,
-};
+use tokio_postgres::types::{ToSql, Type};
 use zeroize::Zeroizing;
 
 #[derive(Deserialize)]
@@ -223,7 +220,7 @@ pub async fn execute(
         result = &mut preflight => result.map_err(|_| ReadOutcome::Failed)?,
         changed = cancel.changed() => {
             if changed.is_err() || !*cancel.borrow() { return Err(ReadOutcome::Failed); }
-            token.cancel_query(NoTls).await.map_err(|_| ReadOutcome::Failed)?;
+            crate::pg_cancel(&token, job.ssl_mode.as_deref()).await.map_err(|_| ReadOutcome::Failed)?;
             match timeout(Duration::from_secs(5), &mut preflight).await {
                 Ok(Err(error)) if error.code() == Some(&tokio_postgres::error::SqlState::QUERY_CANCELED) => {
                     client.batch_execute("ROLLBACK").await.map_err(|_| ReadOutcome::Failed)?;
@@ -234,7 +231,7 @@ pub async fn execute(
             }
         }
         _ = tokio::time::sleep_until(cutoff) => {
-            let _ = token.cancel_query(NoTls).await;
+            let _ = crate::pg_cancel(&token, job.ssl_mode.as_deref()).await;
             return Err(ReadOutcome::Failed);
         }
     };
@@ -249,7 +246,7 @@ pub async fn execute(
         result = &mut query => result.map_err(|_| ReadOutcome::Failed)?,
         changed = cancel.changed() => {
             if changed.is_err() || !*cancel.borrow() { return Err(ReadOutcome::Failed); }
-            token.cancel_query(NoTls).await.map_err(|_| ReadOutcome::Failed)?;
+            crate::pg_cancel(&token, job.ssl_mode.as_deref()).await.map_err(|_| ReadOutcome::Failed)?;
             cancel_sent = true;
             match timeout(Duration::from_secs(5), &mut query).await {
                 Ok(Err(error)) if error.code() == Some(&tokio_postgres::error::SqlState::QUERY_CANCELED) => {
@@ -262,7 +259,7 @@ pub async fn execute(
             }
         }
         _ = tokio::time::sleep_until(cutoff) => {
-            let _ = token.cancel_query(NoTls).await;
+            let _ = crate::pg_cancel(&token, job.ssl_mode.as_deref()).await;
             let _ = timeout(Duration::from_secs(5), &mut query).await;
             return Err(ReadOutcome::Failed);
         }
@@ -276,7 +273,7 @@ pub async fn execute(
         tokio::select! {
             _ = cancel.changed(), if !cancel_sent => {
                 if *cancel.borrow() {
-                    token.cancel_query(NoTls).await.map_err(|_| ReadOutcome::Failed)?;
+                    crate::pg_cancel(&token, job.ssl_mode.as_deref()).await.map_err(|_| ReadOutcome::Failed)?;
                     cancel_sent = true;
                 }
             }
@@ -303,11 +300,11 @@ pub async fn execute(
                         tokio::select! {
                             sent = batches.send(std::mem::take(&mut rows)) => sent.map_err(|_| ReadOutcome::Failed)?,
                             changed = cancel.changed() => {
-                                if changed.is_ok() && *cancel.borrow() { let _ = token.cancel_query(NoTls).await; }
+                                if changed.is_ok() && *cancel.borrow() { let _ = crate::pg_cancel(&token, job.ssl_mode.as_deref()).await; }
                                 return Err(ReadOutcome::Failed);
                             }
                             _ = tokio::time::sleep_until(cutoff) => {
-                                let _ = token.cancel_query(NoTls).await;
+                                let _ = crate::pg_cancel(&token, job.ssl_mode.as_deref()).await;
                                 return Err(ReadOutcome::Failed);
                             }
                         }
@@ -328,7 +325,7 @@ pub async fn execute(
                 None => break,
             },
             _ = tokio::time::sleep_until(cutoff) => {
-                let _ = token.cancel_query(NoTls).await;
+                let _ = crate::pg_cancel(&token, job.ssl_mode.as_deref()).await;
                 return Err(ReadOutcome::Failed);
             }
         }

@@ -1142,6 +1142,104 @@ impl Store {
         Ok(())
     }
 
+    /// Changes a connection's name and address in place. An empty `secret` keeps the one in
+    /// the vault, unless the new address starts needing a credential the old one did not.
+    pub fn edit_connection(
+        &self,
+        actor: &Principal,
+        id: &str,
+        name: String,
+        endpoint: serde_json::Value,
+        secret: String,
+    ) -> Result<ConnectionRecord, StoreError> {
+        if !actor.has(Role::Administer) {
+            return Err(StoreError::Forbidden);
+        }
+        if name.trim().is_empty() || name.len() > 100 || secret.len() > 4096 {
+            return Err(StoreError::Invalid);
+        }
+        let secret = Zeroizing::new(secret);
+        let db = self.db.connect().map_err(internal)?;
+        let current: Option<(String, String)> = db
+            .query_row(
+                "SELECT kind, endpoint FROM connections WHERE id = ?1 AND revoked_at IS NULL",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(internal)?;
+        let Some((kind, old)) = current else {
+            return Err(StoreError::NotFound);
+        };
+        let old: serde_json::Value = serde_json::from_str(&old).map_err(internal)?;
+        let endpoint = self.checked_endpoint(&kind, endpoint)?;
+        let (before, after) = (credentialed(&kind, &old), credentialed(&kind, &endpoint));
+        let rotate = match (after, secret.is_empty()) {
+            (true, false) => Some(secret.to_string()),
+            (true, true) if !before => return Err(StoreError::Invalid),
+            (false, _) if before => Some(format!("{kind}-local")),
+            _ => None,
+        };
+        let endpoint_json = serde_json::to_string(&endpoint).map_err(internal)?;
+        db.execute(
+            "UPDATE connections SET name = ?1, endpoint = ?2 WHERE id = ?3 AND revoked_at IS NULL",
+            params![name.trim(), endpoint_json, id],
+        )
+        .map_err(internal)?;
+        record_connection_event(&db, &actor.id, id, "connection_edited")?;
+        if let Some(secret) = rotate {
+            self.rotate_connection(actor, id, secret)?;
+        }
+        self.connection(actor, id)
+    }
+
+    /// The endpoint as its kind's type accepts it, with the same checks as on creation.
+    fn checked_endpoint(
+        &self,
+        kind: &str,
+        endpoint: serde_json::Value,
+    ) -> Result<serde_json::Value, StoreError> {
+        fn typed<T: serde::de::DeserializeOwned + Serialize>(
+            value: serde_json::Value,
+            valid: impl Fn(&T) -> bool,
+        ) -> Result<serde_json::Value, StoreError> {
+            let endpoint: T = serde_json::from_value(value).map_err(|_| StoreError::Invalid)?;
+            if !valid(&endpoint) {
+                return Err(StoreError::Invalid);
+            }
+            serde_json::to_value(endpoint).map_err(internal)
+        }
+        match kind {
+            "postgres" => typed(endpoint, PgEndpoint::valid),
+            "http" => typed(endpoint, HttpEndpoint::valid),
+            "sql_server" => typed(endpoint, SqlServerEndpoint::valid),
+            "mysql" | "mariadb" => typed(endpoint, MySqlEndpoint::valid),
+            "oracle" => typed(endpoint, OracleEndpoint::valid),
+            "cassandra" => typed(endpoint, CassandraEndpoint::valid),
+            "dynamodb" => typed(endpoint, DynamoEndpoint::valid),
+            "graphql" => typed(endpoint, GraphQlEndpoint::valid),
+            "soap" => typed(endpoint, SoapEndpoint::valid),
+            "grpc" => typed(endpoint, GrpcEndpoint::valid),
+            "s3" | "minio" => typed(endpoint, S3Endpoint::valid),
+            "sftp" => typed(endpoint, SftpEndpoint::valid),
+            "sqs" => typed(endpoint, SqsEndpoint::valid),
+            "rabbitmq" => typed(endpoint, RabbitEndpoint::valid),
+            "kafka" => typed(endpoint, KafkaEndpoint::valid),
+            "mongo" => typed(endpoint, MongoEndpoint::valid),
+            "redis" | "memcached" => typed(endpoint, KeyValueEndpoint::valid),
+            "elasticsearch" | "opensearch" => typed(endpoint, ElasticsearchEndpoint::valid),
+            "sqlite" => {
+                let root = std::env::var("HEIMDALL_SQLITE_ALLOWED_ROOT")
+                    .map_err(|_| StoreError::Unavailable)?;
+                typed(endpoint, |endpoint: &SqliteEndpoint| {
+                    validate_sqlite_path(endpoint, std::path::Path::new(&root), self.db.path())
+                        .is_ok()
+                })
+            }
+            _ => Err(StoreError::Invalid),
+        }
+    }
+
     pub fn rotate_connection(
         &self,
         actor: &Principal,
@@ -1453,6 +1551,24 @@ fn record_connection_event(
         params![Uuid::new_v4().to_string(), Uuid::new_v4().to_string(), actor_id, kind, connection_id],
     ).map_err(internal)?;
     Ok(())
+}
+
+/// Whether a connection of this kind at this address signs in with the vault's secret. The
+/// others keep a placeholder there, since every connection has one.
+fn credentialed(kind: &str, endpoint: &serde_json::Value) -> bool {
+    let named = |field: &str| {
+        endpoint[field]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+    };
+    match kind {
+        "cassandra" | "soap" | "elasticsearch" | "opensearch" => named("username"),
+        "graphql" | "grpc" => endpoint["bearer"] == true,
+        "kafka" => serde_json::from_value::<KafkaEndpoint>(endpoint.clone())
+            .is_ok_and(|endpoint| endpoint.authenticated()),
+        "sqlite" | "memcached" => false,
+        _ => true,
+    }
 }
 
 #[cfg(test)]

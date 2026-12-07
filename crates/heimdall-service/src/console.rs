@@ -149,6 +149,8 @@ pub struct RequestDetail {
     risk_hint: &'static str,
     risk: RiskReport,
     decision_valid_until_epoch: i64,
+    /// The agent's declaration when it approved its own request with the user's consent.
+    agent_approval: Option<serde_json::Value>,
 }
 
 fn operator(actor: &Principal) -> Result<(), StoreError> {
@@ -576,6 +578,14 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .map_err(|_| StoreError::Internal)?;
+        let agent_approval: Option<String> = db
+            .query_row(
+                "SELECT a.details_json FROM audit_events a JOIN requests r ON r.correlation_id=a.correlation_id WHERE r.id=?1 AND a.kind='agent_approved' ORDER BY a.rowid DESC LIMIT 1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| StoreError::Internal)?;
         let template: serde_json::Value =
             serde_json::from_str(&definition).map_err(|_| StoreError::Internal)?;
         let (protected_parameters, risk) = review_template(&kind, &template)?;
@@ -637,6 +647,7 @@ impl Store {
             risk_hint,
             risk,
             decision_valid_until_epoch: valid_until,
+            agent_approval: agent_approval.and_then(|json| serde_json::from_str(&json).ok()),
         })
     }
 }

@@ -8,7 +8,7 @@ const translations: Record<string, string> = {
   outcome_unknown: 'Outcome unknown', unknown: 'Unknown rule',
   mandatory_approval: 'Approval required', preapproved: 'Pre-approved',
   review_required: 'Review required', blocked: 'Blocked', authorized: 'Authorized',
-  cancellation_requested: 'Cancellation requested', operator_decided: 'Operator decided',
+  cancellation_requested: 'Cancellation requested', operator_decided: 'Operator decided', agent_approved: 'Approved by the agent (user consented)', connection_edited: 'Connection edited',
   request_evaluated: 'Evaluated by policy', result_incomplete: 'Result incomplete',
   job_queued: 'Queued', job_reserved: 'Reserved by a worker', job_dispatched: 'Running on the worker',
   dispatch_suspended: 'Runs paused', dispatch_resumed: 'Runs resumed',
@@ -27,6 +27,8 @@ const translations: Record<string, string> = {
   free_command: "command written by the agent: may read or change whatever the connection's account reaches",
   command_rule_saved: 'Command rule saved', command_rule_deleted: 'Command rule removed',
 }
+export const riskTone = (level: string) => level === 'low' ? 'low' : level === 'high' ? 'high' : 'moderate'
+export const riskName = (level: string) => level === 'low' ? t('Low risk') : level === 'high' ? t('High risk') : level === 'moderate' || level === 'medium' ? t('Moderate risk') : label(level)
 export const label = (value: string) => value in translations ? t(translations[value]) : value.replaceAll('_', ' ')
 export const short = (value: string) => value.length > 16 ? `${value.slice(0, 8)}…${value.slice(-4)}` : value
 export const date = (value: string | number) => new Date(typeof value === 'number' ? value * 1000 : `${value.replace(' ', 'T')}Z`).toLocaleString(locale, { dateStyle: 'short', timeStyle: 'short' })

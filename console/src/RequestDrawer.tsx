@@ -1,16 +1,20 @@
 import { useEffect, useState } from 'react'
 import { api, followProgress, post, type Connection, type ProgressEvent, type RequestDetail, type ResultPage, type RevisionView } from './api'
 import { connectorName } from './connectors'
-import { command, date, destination, label, relative, short } from './format'
-import { Badge, CommandView, Parameters, RiskLevel } from './ui'
+import { command, date, destination, label, relative, riskName, riskTone, short } from './format'
+import { Badge, CommandView, Parameters } from './ui'
 import { commandSummary, commandText } from './commands'
 import { t } from './i18n'
 
-// Only these targets confirm a stop; free-form SQL Server commands are abandoned, not stopped.
-const cancellation = (kind: string | undefined, command: boolean) => kind === 'postgres' || (kind === 'sql_server' && !command)
-  ? t('The database confirms the stop.')
-  : kind === 'sqlite' ? t('The SQLite engine stops the local query before confirming.')
-    : t('Local delivery stops; the remote run may continue.')
+// Free-form commands on these targets are stopped on the server itself (cancel request,
+// Attention, KILL QUERY, interrupt, killOp), which confirms the stop.
+const stopsOnServer = ['postgres', 'sql_server', 'mysql', 'mariadb', 'sqlite', 'mongo']
+const cancellation = (kind: string | undefined, command: boolean) => kind === 'oracle' && command
+  ? t('Oracle stops the statement when the connection user may run ALTER SYSTEM; otherwise it may continue there.')
+  : kind && (command ? stopsOnServer.includes(kind) : kind === 'postgres' || kind === 'sql_server')
+    ? t('The database stops the command and confirms it.')
+    : kind === 'sqlite' ? t('The SQLite engine stops the local query before confirming.')
+      : t('Local delivery stops; the remote run may continue.')
 
 type Props = { token: string; id: string; connections: Connection[]; canDecide: boolean; close: () => void; changed: () => void; notify: (message: string) => void }
 
@@ -70,25 +74,30 @@ export function RequestDrawer({ token, id, connections, canDecide, close, change
     finally { setBusy(false); setDetail(await api<RequestDetail>(token, `/v1/console/requests/${id}`).catch(() => null)); changed() }
   }
 
+  // The agent's assessment for a free-form command, Heimdall's for an operation.
+  const level = detail ? detail.command ? detail.agent_risk : detail.risk.level : null
   return <div className="scrim" onMouseDown={close}>
-    <aside className="drawer" role="dialog" aria-modal="true" aria-label={t('Request details')} onMouseDown={event => event.stopPropagation()}>
+    <aside className={`drawer ${level ? `has-risk tone-${riskTone(level)}` : ''}`} role="dialog" aria-modal="true" aria-label={t('Request details')} onMouseDown={event => event.stopPropagation()}>
       <header className="drawer-head">
-        <div>{detail && <Badge state={detail.state} />}<h2>{detail ? (detail.command ? t('Command on {connection}', { connection: detail.connection_name }) : detail.operation_name) : t('Loading…')}</h2>{detail && <p className="muted">{detail.agent_name} · {relative(detail.created_at)}</p>}</div>
+        <div>{level && <span className="risk-tab">{riskName(level)}</span>}{detail && <Badge state={detail.state} />}<h2>{detail ? (detail.command ? t('Command on {connection}', { connection: detail.connection_name }) : detail.operation_name) : t('Loading…')}</h2>{detail && <p className="muted">{detail.agent_name} · {relative(detail.created_at)}</p>}</div>
         <button className="close" onClick={close} aria-label={t('Close details')}>×</button>
       </header>
       {detail && <div className="drawer-body">
-        {detail.purpose && <section className="detail-section"><h3>{t('Objective')}</h3><p className="purpose">{detail.purpose}</p></section>}
+        {detail.agent_approval && <div className="agent-approval" role="note">
+          <strong>{t('Approved by the agent with the user\'s consent')}</strong>
+          <p>{t('The agent declared it asked the user about this exact command, showed its risk, and the user agreed.')}</p>
+          {typeof detail.agent_approval.user_reply === 'string' && <blockquote>“{detail.agent_approval.user_reply}”</blockquote>}
+        </div>}
+        {/* Objective and the reason for the risk, before the command, as on the request card. */}
+        {detail.purpose && <p className="objective"><small>{t('Objective')}</small>{detail.purpose}</p>}
+        {level ? <div className="risk-why">
+          <p><b>{t('Why {risk}:', { risk: riskName(level).toLocaleLowerCase() })}</b> {detail.command && detail.agent_risk_reason} <small>{detail.command ? t('as assessed by the agent') : t('as assessed by Heimdall from the operation')}</small></p>
+          {!detail.command && detail.risk.reasons.length > 0 && <ul className="reasons">{detail.risk.reasons.map(reason => <li key={reason}>{label(reason)}</li>)}</ul>}
+        </div> : <p className="risk-why">{t('The agent did not assess the risk of this command.')}</p>}
         {detail.command ? <CommandView value={commandText(detail.parameters)} /> : <>
           <CommandView value={command(kind, revision?.template)} loading={revision === undefined} />
           <Parameters values={detail.parameters} />
         </>}
-        <section className="detail-section"><h3>{t('Risk')}</h3>
-          {detail.command
-            ? detail.agent_risk
-              ? <><p><RiskLevel level={detail.agent_risk} /> <small className="muted">{t('as assessed by the agent')}</small></p>{detail.agent_risk_reason && <p className="risk-reason">{detail.agent_risk_reason}</p>}</>
-              : <p className="muted">{t('The agent did not assess the risk of this command.')}</p>
-            : <><p><RiskLevel level={detail.risk.level} /> <small className="muted">{t('as assessed by Heimdall from the operation')}</small></p>{detail.risk.reasons.length > 0 && <ul className="reasons">{detail.risk.reasons.map(reason => <li key={reason}>{label(reason)}</li>)}</ul>}</>}
-        </section>
         {detail.state === 'awaiting_approval' && canDecide && <div className="decision-bar">
           <p>{t('Decision valid until {date}.', { date: date(detail.decision_valid_until_epoch) })}</p>
           <div className="actions"><button className="button approve" disabled={busy} onClick={() => void act('approve', t('Approved: {title}', { title }))}>{t('Approve')}</button>{detail.command && <button className="button" disabled={busy} title={t('Approves now and stops asking about this exact command')} onClick={() => void act('approve?always=true', t('Always allowed. This command will not ask for approval again.'))}>{t('Always allow')}</button>}<button className="button deny" disabled={busy} onClick={() => void act('deny', t('Denied: {title}', { title }))}>{t('Deny')}</button>{detail.command && <button className="button ghost" disabled={busy} title={t('Denies and blocks this exact command from now on')} onClick={() => void act('deny?always=true', t('Always blocked.'))}>{t('Always block')}</button>}</div>

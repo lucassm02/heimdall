@@ -94,8 +94,6 @@ async fn main() -> io::Result<()> {
                     tokio::spawn(async move {
                         let _ = tx.send(WorkerEvent::ReadStarted { contract_version: CONTRACT_VERSION, correlation_id, attempt_id }).await;
                         let secret = Zeroizing::new(password);
-                        // SQLite runs inside this process, which the gateway ends on cancel.
-                        let cancelled = if kind == "sqlite" { ReadOutcome::CancelledConfirmed } else { ReadOutcome::CancelledLocal };
                         let job = heimdall_connectors::command::CommandJob {
                             kind, endpoint, secret: secret.clone(), command, deadline_epoch,
                             sqlite_root: sqlite_root.map(|(root, db)| (root.into(), db.into())),
@@ -103,7 +101,7 @@ async fn main() -> io::Result<()> {
                         // A failed command still completes: the agent reads the error as its result.
                         let (rows, outcome) = match heimdall_connectors::command::run(job, cancel_rx).await {
                             Ok(rows) => (rows, ReadOutcome::Completed),
-                            Err(heimdall_connectors::command::CommandError::Cancelled) => (Vec::new(), cancelled),
+                            Err(heimdall_connectors::command::CommandError::Cancelled) => (Vec::new(), ReadOutcome::CancelledLocal),
                             Err(heimdall_connectors::command::CommandError::CancelledConfirmed) => (Vec::new(), ReadOutcome::CancelledConfirmed),
                             Err(heimdall_connectors::command::CommandError::Failed(error)) => (vec![serde_json::json!({ "error": redact(error, &secret) })], ReadOutcome::Completed),
                         };

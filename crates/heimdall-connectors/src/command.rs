@@ -221,28 +221,43 @@ pub async fn run(job: CommandJob, mut cancel: watch::Receiver<bool>) -> Rows {
         return fail("O prazo do pedido já passou.");
     }
     let deadline = Instant::now() + Duration::from_secs((job.deadline_epoch - now) as u64);
-    // PostgreSQL gets the cancel itself and confirms it, instead of being abandoned.
-    if job.kind == "postgres" {
-        let statement = field(&job.command, "statement").unwrap_or("").to_owned();
-        return timeout_at(
-            deadline,
-            postgres(&job.endpoint, &job.secret, &statement, cancel),
-        )
-        .await
-        .unwrap_or_else(|_| fail("Tempo esgotado."));
+    // These targets get the cancel themselves and stop the command on the server; the rest
+    // are abandoned locally and may still finish on the target.
+    if matches!(
+        job.kind.as_str(),
+        "postgres" | "sql_server" | "mysql" | "mariadb" | "oracle" | "sqlite" | "mongo"
+    ) {
+        return timeout_at(deadline, stoppable(job, cancel, deadline))
+            .await
+            .unwrap_or_else(|_| fail("Tempo esgotado."));
     }
     tokio::select! {
         result = timeout_at(deadline, dispatch(job, deadline)) => result.unwrap_or_else(|_| fail("Tempo esgotado.")),
-        _ = async {
-            loop {
-                if *cancel.borrow_and_update() {
-                    break;
-                }
-                if cancel.changed().await.is_err() {
-                    std::future::pending::<()>().await
-                }
-            }
-        } => Err(CommandError::Cancelled),
+        _ = wait_cancel(&mut cancel) => Err(CommandError::Cancelled),
+    }
+}
+
+/// Targets with a server-side cancel: each one stops the running command on the server and
+/// reports `CancelledConfirmed` only when the server says it stopped.
+async fn stoppable(job: CommandJob, cancel: watch::Receiver<bool>, deadline: Instant) -> Rows {
+    let statement = field(&job.command, "statement").unwrap_or("").to_owned();
+    let secret = job.secret.clone();
+    match job.kind.as_str() {
+        "postgres" => postgres(&job.endpoint, &secret, &statement, cancel).await,
+        "sql_server" => sql_server(endpoint(&job.endpoint)?, &secret, &statement, cancel).await,
+        "mysql" | "mariadb" => mysql(endpoint(&job.endpoint)?, &secret, &statement, cancel).await,
+        "oracle" => {
+            let timeout = deadline.saturating_duration_since(Instant::now());
+            oracle(endpoint(&job.endpoint)?, secret, statement, timeout, cancel).await
+        }
+        "sqlite" => {
+            let Some((root, protected)) = job.sqlite_root.clone() else {
+                return fail("SQLite sem pasta liberada.");
+            };
+            sqlite(endpoint(&job.endpoint)?, root, protected, statement, cancel).await
+        }
+        "mongo" => mongo(endpoint(&job.endpoint)?, &secret, &job.command, cancel).await,
+        _ => fail("Este tipo de conexão não aceita comandos."),
     }
 }
 
@@ -250,38 +265,6 @@ async fn dispatch(job: CommandJob, deadline: Instant) -> Rows {
     let command = &job.command;
     let secret = job.secret.clone();
     match job.kind.as_str() {
-        "sql_server" => {
-            sql_server(
-                endpoint(&job.endpoint)?,
-                &secret,
-                field(command, "statement").unwrap_or(""),
-            )
-            .await
-        }
-        "mysql" | "mariadb" => {
-            mysql(
-                endpoint(&job.endpoint)?,
-                &secret,
-                field(command, "statement").unwrap_or(""),
-            )
-            .await
-        }
-        "oracle" => {
-            let endpoint: OracleEndpoint = endpoint(&job.endpoint)?;
-            let statement = field(command, "statement").unwrap_or("").to_owned();
-            let timeout = deadline.saturating_duration_since(Instant::now());
-            tokio::task::spawn_blocking(move || oracle(endpoint, &secret, &statement, timeout))
-                .await?
-        }
-        "sqlite" => {
-            let endpoint: SqliteEndpoint = endpoint(&job.endpoint)?;
-            let Some((root, protected)) = job.sqlite_root.clone() else {
-                return fail("SQLite sem pasta liberada.");
-            };
-            let statement = field(command, "statement").unwrap_or("").to_owned();
-            tokio::task::spawn_blocking(move || sqlite(endpoint, root, protected, &statement))
-                .await?
-        }
         "cassandra" => {
             cassandra(
                 endpoint(&job.endpoint)?,
@@ -366,7 +349,6 @@ async fn dispatch(job: CommandJob, deadline: Instant) -> Rows {
             web(&url, &json!({"method":"POST","path":endpoint.path,"body":command["envelope"],"headers":headers}), auth, None).await
         }
         "grpc" => grpc(endpoint(&job.endpoint)?, &secret, command, deadline).await,
-        "mongo" => mongo(endpoint(&job.endpoint)?, &secret, command).await,
         "redis" => redis(endpoint(&job.endpoint)?, &secret, command).await,
         "memcached" => memcached(endpoint(&job.endpoint)?, command).await,
         "dynamodb" | "sqs" => {
@@ -502,7 +484,10 @@ async fn postgres(
     let messages = tokio::select! {
         result = &mut query => result.map_err(pg_error)?,
         _ = wait_cancel(&mut cancel) => {
-            token.cancel_query(tokio_postgres::NoTls).await.map_err(pg_error)?;
+            // Not reaching the server leaves the command running there: report a local cancel.
+            if crate::pg_cancel(&token, target.ssl_mode.as_deref()).await.is_err() {
+                return Err(CommandError::Cancelled);
+            }
             return match tokio::time::timeout(Duration::from_secs(5), &mut query).await {
                 Ok(Err(error)) if error.code() == Some(&tokio_postgres::error::SqlState::QUERY_CANCELED) => {
                     Err(CommandError::CancelledConfirmed)
@@ -593,14 +578,38 @@ fn push(rows: &mut Vec<Value>, row: Value) -> Result<(), CommandError> {
     Ok(())
 }
 
-async fn sql_server(endpoint: SqlServerEndpoint, password: &str, statement: &str) -> Rows {
+async fn sql_server(
+    endpoint: SqlServerEndpoint,
+    password: &str,
+    statement: &str,
+    mut cancel: watch::Receiver<bool>,
+) -> Rows {
     use mssql::ColumnData;
     let mut client = crate::sql_server::connect_detailed(&endpoint, password)
         .await
         .map_err(CommandError::Failed)?;
+    if *cancel.borrow_and_update() {
+        return Err(CommandError::CancelledConfirmed);
+    }
     // The trailing count reports what an UPDATE or DELETE changed.
     let batch = format!("{statement}\n;SELECT @@ROWCOUNT AS [rows_affected]");
-    let sets = client.simple_query(batch).await?.into_results().await?;
+    let finished = tokio::select! {
+        result = async { client.simple_query(batch).await?.into_results().await } => Some(result),
+        _ = wait_cancel(&mut cancel) => None,
+    };
+    let Some(sets) = finished else {
+        // The next call on this session sends Attention, SQL Server's own cancel, and waits
+        // until the server acknowledges that the batch stopped.
+        return Err(
+            match crate::sql_server::cancel_and_confirm(&mut client).await {
+                heimdall_domain::ReadOutcome::CancelledConfirmed => {
+                    CommandError::CancelledConfirmed
+                }
+                _ => CommandError::Cancelled,
+            },
+        );
+    };
+    let sets = sets?;
     let mut rows = Vec::new();
     for row in sets.iter().flatten() {
         let mut object = Map::new();
@@ -625,15 +634,64 @@ async fn sql_server(endpoint: SqlServerEndpoint, password: &str, statement: &str
     Ok(rows)
 }
 
-async fn mysql(endpoint: MySqlEndpoint, password: &str, statement: &str) -> Rows {
-    use mysql_async::prelude::Queryable;
+async fn mysql(
+    endpoint: MySqlEndpoint,
+    password: &str,
+    statement: &str,
+    mut cancel: watch::Receiver<bool>,
+) -> Rows {
     let mut conn = crate::mysql::connect_detailed(&endpoint, password)
         .await
         .map_err(CommandError::Failed)?;
-    let mut result = conn.query_iter(statement).await?;
+    if *cancel.borrow_and_update() {
+        return Err(CommandError::CancelledConfirmed);
+    }
+    let thread = conn.id();
+    let rows = {
+        let work = mysql_rows(&mut conn, statement);
+        tokio::pin!(work);
+        tokio::select! {
+            rows = &mut work => rows,
+            _ = wait_cancel(&mut cancel) => {
+                // KILL QUERY from a second session stops the statement on the server; a user may
+                // always kill its own threads. The running call then fails with 1317.
+                let killed = async {
+                    use mysql_async::prelude::Queryable;
+                    let mut side = crate::mysql::connect_detailed(&endpoint, password).await?;
+                    side.query_drop(format!("KILL QUERY {thread}")).await.map_err(|e| e.to_string())?;
+                    let _ = side.disconnect().await;
+                    Ok::<_, String>(())
+                }.await;
+                if killed.is_err() {
+                    return Err(CommandError::Cancelled);
+                }
+                return match tokio::time::timeout(Duration::from_secs(5), &mut work).await {
+                    Ok(Err(CommandError::CancelledConfirmed)) => Err(CommandError::CancelledConfirmed),
+                    _ => Err(CommandError::Cancelled),
+                };
+            }
+        }
+    };
+    let _ = conn.disconnect().await;
+    rows
+}
+
+/// MySQL error 1317: the statement was interrupted by KILL QUERY.
+fn my_error(error: mysql_async::Error) -> CommandError {
+    match &error {
+        mysql_async::Error::Server(server) if server.code == 1317 => {
+            CommandError::CancelledConfirmed
+        }
+        _ => CommandError::Failed(error.to_string()),
+    }
+}
+
+async fn mysql_rows(conn: &mut mysql_async::Conn, statement: &str) -> Rows {
+    use mysql_async::prelude::Queryable;
+    let mut result = conn.query_iter(statement).await.map_err(my_error)?;
     let mut rows = Vec::new();
     while !result.is_empty() {
-        let set: Vec<mysql_async::Row> = result.collect().await?;
+        let set: Vec<mysql_async::Row> = result.collect().await.map_err(my_error)?;
         if set.is_empty() {
             rows.push(json!({ "rows_affected": result.affected_rows() }));
         }
@@ -654,22 +712,76 @@ async fn mysql(endpoint: MySqlEndpoint, password: &str, statement: &str) -> Rows
             push(&mut rows, Value::Object(object))?;
         }
     }
-    drop(result);
-    let _ = conn.disconnect().await;
     Ok(rows)
 }
 
-fn oracle(endpoint: OracleEndpoint, password: &str, statement: &str, timeout: Duration) -> Rows {
+/// Oracle has no in-band cancel in this driver: the session's SID and serial number go to a
+/// second session that runs ALTER SYSTEM CANCEL SQL (needs the ALTER SYSTEM privilege). The
+/// running call then fails with ORA-01013 and the uncommitted work rolls back.
+async fn oracle(
+    endpoint: OracleEndpoint,
+    password: Zeroizing<String>,
+    statement: String,
+    timeout: Duration,
+    mut cancel: watch::Receiver<bool>,
+) -> Rows {
+    let session = std::sync::Arc::new(std::sync::OnceLock::new());
+    let work = tokio::task::spawn_blocking({
+        let (endpoint, password, session) = (endpoint.clone(), password.clone(), session.clone());
+        move || oracle_rows(endpoint, &password, &statement, timeout, &session)
+    });
+    tokio::pin!(work);
+    tokio::select! {
+        result = &mut work => result?,
+        _ = wait_cancel(&mut cancel) => {
+            let Some((sid, serial)) = session.get().copied() else {
+                return Err(CommandError::Cancelled);
+            };
+            let sent = tokio::task::spawn_blocking(move || {
+                let side = crate::oracle::connect_detailed(&endpoint, &password)?;
+                side.execute(&format!("ALTER SYSTEM CANCEL SQL '{sid}, {serial}'"), &[])
+                    .map_err(|error| error.to_string())
+            })
+            .await;
+            if !matches!(sent, Ok(Ok(_))) {
+                return Err(CommandError::Cancelled);
+            }
+            match tokio::time::timeout(Duration::from_secs(5), &mut work).await {
+                Ok(Ok(Err(CommandError::CancelledConfirmed))) => Err(CommandError::CancelledConfirmed),
+                _ => Err(CommandError::Cancelled),
+            }
+        }
+    }
+}
+
+/// ORA-01013: the call was cancelled. ponytail: matched on the message, the driver has no code accessor we use.
+fn ora_error(error: oracledb::Error) -> CommandError {
+    let message = error.to_string();
+    if message.contains("ORA-01013") {
+        CommandError::CancelledConfirmed
+    } else {
+        CommandError::Failed(message)
+    }
+}
+
+fn oracle_rows(
+    endpoint: OracleEndpoint,
+    password: &str,
+    statement: &str,
+    timeout: Duration,
+    session: &std::sync::OnceLock<(usize, usize)>,
+) -> Rows {
     let connection =
         crate::oracle::connect_detailed(&endpoint, password).map_err(CommandError::Failed)?;
     connection.set_call_timeout(Some(timeout))?;
+    let _ = session.set((connection.session_id()?, connection.serial_num()?));
     let head = statement.trim_start().to_ascii_uppercase();
     if !(head.starts_with("SELECT") || head.starts_with("WITH")) {
-        let result = connection.execute(statement, &[])?;
-        connection.commit()?;
+        let result = connection.execute(statement, &[]).map_err(ora_error)?;
+        connection.commit().map_err(ora_error)?;
         return Ok(vec![json!({ "rows_affected": result.rows_affected() })]);
     }
-    let cursor = connection.query(statement, &[])?;
+    let cursor = connection.query(statement, &[]).map_err(ora_error)?;
     let names: Vec<String> = cursor
         .columns()
         .iter()
@@ -677,7 +789,7 @@ fn oracle(endpoint: OracleEndpoint, password: &str, statement: &str, timeout: Du
         .collect();
     let mut rows = Vec::new();
     for row in cursor {
-        let row = row?;
+        let row = row.map_err(ora_error)?;
         let mut object = Map::new();
         for (index, name) in names.iter().enumerate() {
             let value = row.get::<Option<String>>(index)?.map_or(Value::Null, text);
@@ -688,15 +800,59 @@ fn oracle(endpoint: OracleEndpoint, password: &str, statement: &str, timeout: Du
     Ok(rows)
 }
 
-fn sqlite(endpoint: SqliteEndpoint, root: PathBuf, protected: PathBuf, statement: &str) -> Rows {
+/// SQLite runs in this process: on cancel the engine is interrupted, the statement stops
+/// with SQLITE_INTERRUPT and its uncommitted changes roll back.
+async fn sqlite(
+    endpoint: SqliteEndpoint,
+    root: PathBuf,
+    protected: PathBuf,
+    statement: String,
+    mut cancel: watch::Receiver<bool>,
+) -> Rows {
+    let handle = std::sync::Arc::new(std::sync::OnceLock::new());
+    let work = tokio::task::spawn_blocking({
+        let handle = handle.clone();
+        move || sqlite_rows(endpoint, root, protected, &statement, &handle)
+    });
+    tokio::pin!(work);
+    tokio::select! {
+        result = &mut work => result?,
+        _ = wait_cancel(&mut cancel) => {
+            let Some(handle) = handle.get() else {
+                return Err(CommandError::Cancelled);
+            };
+            handle.interrupt();
+            match tokio::time::timeout(Duration::from_secs(5), &mut work).await {
+                Ok(Ok(Err(CommandError::CancelledConfirmed))) => Err(CommandError::CancelledConfirmed),
+                _ => Err(CommandError::Cancelled),
+            }
+        }
+    }
+}
+
+fn sqlite_error(error: rusqlite::Error) -> CommandError {
+    match error.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::OperationInterrupted) => CommandError::CancelledConfirmed,
+        _ => CommandError::Failed(error.to_string()),
+    }
+}
+
+fn sqlite_rows(
+    endpoint: SqliteEndpoint,
+    root: PathBuf,
+    protected: PathBuf,
+    statement: &str,
+    handle: &std::sync::OnceLock<rusqlite::InterruptHandle>,
+) -> Rows {
     use rusqlite::types::ValueRef;
     let path = crate::sqlite::validate_path(&endpoint, &root, &protected)
         .map_err(|_| CommandError::Failed("Arquivo fora da pasta liberada.".into()))?;
     let db = rusqlite::Connection::open(path)?;
+    let _ = handle.set(db.get_interrupt_handle());
     db.busy_timeout(Duration::from_secs(5))?;
-    let mut prepared = db.prepare(statement)?;
+    let mut prepared = db.prepare(statement).map_err(sqlite_error)?;
     if prepared.column_count() == 0 {
-        let changed = prepared.execute([])?;
+        let changed = prepared.execute([]).map_err(sqlite_error)?;
         return Ok(vec![json!({ "rows_affected": changed })]);
     }
     let names: Vec<String> = prepared
@@ -704,9 +860,9 @@ fn sqlite(endpoint: SqliteEndpoint, root: PathBuf, protected: PathBuf, statement
         .iter()
         .map(|s| s.to_string())
         .collect();
-    let mut cursor = prepared.query([])?;
+    let mut cursor = prepared.query([]).map_err(sqlite_error)?;
     let mut rows = Vec::new();
-    while let Some(row) = cursor.next()? {
+    while let Some(row) = cursor.next().map_err(sqlite_error)? {
         let mut object = Map::new();
         for (index, name) in names.iter().enumerate() {
             let value = match row.get_ref(index)? {
@@ -992,22 +1148,69 @@ async fn grpc(endpoint: GrpcEndpoint, bearer: &str, command: &Value, deadline: I
 
 // --- Document and key-value stores ------------------------------------------------------------
 
-async fn mongo(endpoint: MongoEndpoint, password: &str, command: &Value) -> Rows {
-    use mongodb::{bson::Bson, Client};
+/// The run gets its own appName, so a cancel finds its operations with currentOp ($ownOps)
+/// and stops them with killOp; the running command then fails with Interrupted (11601).
+async fn mongo(
+    endpoint: MongoEndpoint,
+    password: &str,
+    command: &Value,
+    mut cancel: watch::Receiver<bool>,
+) -> Rows {
+    use mongodb::{
+        bson::{doc, Bson},
+        Client,
+    };
     if !endpoint.valid() {
         return fail("Conexão inválida.");
     }
+    let tag = format!(
+        "heimdall-{}",
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
     let mut options = endpoint.client_options(password).await?;
     options.server_selection_timeout = Some(Duration::from_secs(5));
+    options.app_name = Some(tag.clone());
     let client = Client::with_options(options)?;
     let Bson::Document(document) = Bson::try_from(command["command"].clone())? else {
         return fail("O comando precisa ser um documento.");
     };
-    let reply = client
-        .database(&endpoint.database)
-        .run_command(document)
-        .await?;
+    let database = client.database(&endpoint.database);
+    let work = std::future::IntoFuture::into_future(database.run_command(document));
+    tokio::pin!(work);
+    let reply = tokio::select! {
+        reply = &mut work => reply.map_err(mongo_error)?,
+        _ = wait_cancel(&mut cancel) => {
+            let admin = client.database("admin");
+            let Ok(current) = admin.run_command(doc! {"currentOp": 1, "$ownOps": true, "appName": &tag}).await else {
+                return Err(CommandError::Cancelled);
+            };
+            for op in current.get_array("inprog").map(|ops| ops.as_slice()).unwrap_or_default() {
+                if let Some(opid) = op.as_document().and_then(|op| op.get("opid")) {
+                    let _ = admin.run_command(doc! {"killOp": 1, "op": opid.clone()}).await;
+                }
+            }
+            return match tokio::time::timeout(Duration::from_secs(5), &mut work).await {
+                Ok(Err(error)) if matches!(mongo_error(error.clone()), CommandError::CancelledConfirmed) => {
+                    Err(CommandError::CancelledConfirmed)
+                }
+                _ => Err(CommandError::Cancelled),
+            };
+        }
+    };
     Ok(vec![trim(Bson::Document(reply).into_relaxed_extjson())])
+}
+
+/// MongoDB 11601 (Interrupted): killOp stopped the operation.
+fn mongo_error(error: mongodb::error::Error) -> CommandError {
+    match error.kind.as_ref() {
+        mongodb::error::ErrorKind::Command(command) if command.code == 11601 => {
+            CommandError::CancelledConfirmed
+        }
+        _ => CommandError::Failed(error.to_string()),
+    }
 }
 
 async fn redis(endpoint: KeyValueEndpoint, password: &str, command: &Value) -> Rows {
@@ -1327,6 +1530,113 @@ async fn kafka(
 
 #[cfg(test)]
 mod tests {
+    /// A long command, cancelled after a second, must end as confirmed by the server.
+    /// `target` is `host:port:database:user:password`; the test is skipped when it is unset.
+    async fn cancel_is_confirmed(
+        kind: &str,
+        variable: &str,
+        statement: &str,
+        command: fn(&str) -> Value,
+    ) {
+        let Ok(target) = std::env::var(variable) else {
+            eprintln!("skipped: set {variable}");
+            return;
+        };
+        let parts: Vec<&str> = target.splitn(5, ':').collect();
+        let mut endpoint = serde_json::json!({"host": parts[0], "port": parts[1].parse::<u16>().unwrap(), "database": parts[2], "username": parts[3]});
+        if kind == "mongo" {
+            endpoint["auth_source"] = json!("admin");
+        }
+        if kind == "sql_server" {
+            endpoint["trust_server_certificate"] = json!(true);
+        }
+        let job = CommandJob {
+            kind: kind.into(),
+            endpoint,
+            secret: Zeroizing::new(parts[4].to_owned()),
+            command: command(statement),
+            deadline_epoch: 4_000_000_000,
+            sqlite_root: None,
+        };
+        let (cancel, receiver) = watch::channel(false);
+        let started = std::time::Instant::now();
+        let running = tokio::spawn(run(job, receiver));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        cancel.send(true).unwrap();
+        assert!(matches!(
+            running.await.unwrap(),
+            Err(CommandError::CancelledConfirmed)
+        ));
+        assert!(started.elapsed() < Duration::from_secs(15));
+    }
+
+    #[tokio::test]
+    #[ignore = "set HEIMDALL_TEST_MYSQL_CANCEL"]
+    async fn mysql_cancel_kills_the_query() {
+        cancel_is_confirmed(
+            "mysql",
+            "HEIMDALL_TEST_MYSQL_CANCEL",
+            "SELECT SLEEP(30)",
+            |s| json!({ "statement": s }),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "set HEIMDALL_TEST_MSSQL_CANCEL"]
+    async fn sql_server_cancel_sends_attention() {
+        cancel_is_confirmed(
+            "sql_server",
+            "HEIMDALL_TEST_MSSQL_CANCEL",
+            "WAITFOR DELAY '00:00:30'",
+            |s| json!({ "statement": s }),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "set HEIMDALL_TEST_MONGO_CANCEL"]
+    async fn mongo_cancel_kills_the_operation() {
+        cancel_is_confirmed("mongo", "HEIMDALL_TEST_MONGO_CANCEL", "", |_| {
+            // Server-side JavaScript sleeps for 30 s inside one aggregation (MongoDB 5.1+).
+            json!({ "command": {"aggregate": 1, "cursor": {}, "pipeline": [
+                {"$documents": [{}]},
+                {"$match": {"$expr": {"$function": {"body": "function() { sleep(30000); return true }", "args": [], "lang": "js"}}}}
+            ]} })
+        })
+        .await;
+    }
+
+    /// The interrupt reaches SQLite's engine: a statement that would run for minutes stops
+    /// within a second and reports a confirmed cancel.
+    #[tokio::test]
+    async fn sqlite_cancel_interrupts_the_engine() {
+        let root = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let file = root.path().join("data.db");
+        rusqlite::Connection::open(&file).unwrap();
+        let protected = state.path().join("heimdall.db");
+        std::fs::write(&protected, b"").unwrap();
+        let job = CommandJob {
+            kind: "sqlite".into(),
+            endpoint: serde_json::json!({ "path": file.to_string_lossy() }),
+            secret: Zeroizing::new(String::new()),
+            command: serde_json::json!({ "statement": "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT count(*) FROM n" }),
+            deadline_epoch: 4_000_000_000,
+            sqlite_root: Some((root.path().into(), protected)),
+        };
+        let (cancel, receiver) = watch::channel(false);
+        let started = std::time::Instant::now();
+        let running = tokio::spawn(run(job, receiver));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        cancel.send(true).unwrap();
+        assert!(matches!(
+            running.await.unwrap(),
+            Err(CommandError::CancelledConfirmed)
+        ));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
     /// `HEIMDALL_TEST_PG_PLAIN`: host:port:database:user:password of a reachable PostgreSQL.
     #[tokio::test]
     #[ignore = "requires HEIMDALL_TEST_PG_PLAIN"]

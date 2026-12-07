@@ -927,6 +927,7 @@ impl Store {
                 duration_ms: started.elapsed().as_millis() as i64,
                 outcome: evaluated.reason,
                 correlation_id: &correlation_id,
+                details: None,
             },
         )?;
         if evaluated.decision == Decision::Authorized {
@@ -993,6 +994,31 @@ impl Store {
         {
             return Err(StoreError::Forbidden);
         }
+        self.decide(actor, id, approve, remember, None)
+    }
+
+    /// The agent approves its own request after asking the user, when the operator turned
+    /// on agent approval. `statement` is the agent's declaration, kept in the audit trail.
+    pub fn approve_as_agent(
+        &self,
+        actor: &Principal,
+        id: &str,
+        statement: &Value,
+    ) -> Result<RequestRecord, StoreError> {
+        if actor.kind != IdentityKind::Agent || !actor.has(Role::Execute) {
+            return Err(StoreError::Forbidden);
+        }
+        self.decide(actor, id, true, false, Some(statement))
+    }
+
+    fn decide(
+        &self,
+        actor: &Principal,
+        id: &str,
+        approve: bool,
+        remember: bool,
+        agent_statement: Option<&Value>,
+    ) -> Result<RequestRecord, StoreError> {
         let mut db = self.db.connect().map_err(internal)?;
         let write_wait = Instant::now();
         let tx = db
@@ -1006,7 +1032,22 @@ impl Store {
         if record.state != "awaiting_approval" {
             return Err(StoreError::Conflict);
         }
-        require_scope(&tx, actor, &record.connection_id, Role::Approve)?;
+        if agent_statement.is_some() {
+            // Only the agent that asked, and only for its own request.
+            let owner: String = tx
+                .query_row(
+                    "SELECT s.agent_id FROM requests r JOIN sessions s ON s.id=r.session_id WHERE r.id=?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .map_err(internal)?;
+            if owner != actor.id {
+                return Err(StoreError::Forbidden);
+            }
+            require_scope(&tx, actor, &record.connection_id, Role::Execute)?;
+        } else {
+            require_scope(&tx, actor, &record.connection_id, Role::Approve)?;
+        }
         if !snapshot_valid(&tx, &self.vault, id)? {
             return Err(StoreError::Conflict);
         }
@@ -1057,12 +1098,17 @@ impl Store {
             &tx,
             &record.connection_id,
             &actor.id,
-            "operator_decided",
+            if agent_statement.is_some() {
+                "agent_approved"
+            } else {
+                "operator_decided"
+            },
             AuditMeta {
                 version: Some(record.policy_version),
                 decision: Some(decision),
                 outcome: decision,
                 correlation_id: &record.correlation_id,
+                details: agent_statement,
                 ..AuditMeta::new(decision)
             },
         )?;
@@ -1085,7 +1131,11 @@ impl Store {
         Ok(RequestRecord {
             state: state.into(),
             decision: decision.into(),
-            reason: "operator_decision".into(),
+            reason: if agent_statement.is_some() {
+                "agent_approval".into()
+            } else {
+                "operator_decision".into()
+            },
             ..record
         })
     }
@@ -1415,7 +1465,7 @@ fn connection_fingerprint(db: &rusqlite::Connection, id: &str) -> Result<String,
     Ok(digest(format!("{endpoint}:{secret}").as_bytes()))
 }
 fn load_record(db: &rusqlite::Connection, id: &str) -> Result<RequestRecord, StoreError> {
-    db.query_row("SELECT r.id,r.correlation_id,r.connection_id,r.state,d.decision,COALESCE((SELECT outcome FROM audit_events a WHERE a.correlation_id=r.correlation_id AND a.kind IN ('request_evaluated','operator_decided') ORDER BY a.rowid DESC LIMIT 1),''),d.policy_version FROM requests r JOIN decisions d ON d.request_id=r.id WHERE r.id=?1",[id],|row|Ok(RequestRecord{id:row.get(0)?,correlation_id:row.get(1)?,connection_id:row.get(2)?,state:row.get(3)?,decision:row.get(4)?,reason:row.get(5)?,policy_version:row.get(6)?})).optional().map_err(internal)?.ok_or(StoreError::NotFound)
+    db.query_row("SELECT r.id,r.correlation_id,r.connection_id,r.state,d.decision,COALESCE((SELECT outcome FROM audit_events a WHERE a.correlation_id=r.correlation_id AND a.kind IN ('request_evaluated','operator_decided','agent_approved') ORDER BY a.rowid DESC LIMIT 1),''),d.policy_version FROM requests r JOIN decisions d ON d.request_id=r.id WHERE r.id=?1",[id],|row|Ok(RequestRecord{id:row.get(0)?,correlation_id:row.get(1)?,connection_id:row.get(2)?,state:row.get(3)?,decision:row.get(4)?,reason:row.get(5)?,policy_version:row.get(6)?})).optional().map_err(internal)?.ok_or(StoreError::NotFound)
 }
 struct AuditMeta<'a> {
     version: Option<i64>,
@@ -1423,6 +1473,7 @@ struct AuditMeta<'a> {
     duration_ms: i64,
     outcome: &'a str,
     correlation_id: &'a str,
+    details: Option<&'a Value>,
 }
 impl<'a> AuditMeta<'a> {
     fn new(outcome: &'a str) -> Self {
@@ -1432,6 +1483,7 @@ impl<'a> AuditMeta<'a> {
             duration_ms: 0,
             outcome,
             correlation_id: "",
+            details: None,
         }
     }
 }
@@ -1448,7 +1500,10 @@ fn audit(
     } else {
         meta.correlation_id.to_owned()
     };
-    db.execute("INSERT INTO audit_events(id,correlation_id,actor_id,kind,details_json,connection_id,policy_version,decision,duration_ms,volume_bytes,outcome) VALUES (?1,?2,?3,?4,'{}',?5,?6,?7,?8,0,?9)",params![Uuid::new_v4().to_string(),correlation_id,actor_id,kind,connection_id,meta.version,meta.decision,meta.duration_ms,meta.outcome]).map_err(internal)?;
+    let details = meta
+        .details
+        .map_or_else(|| "{}".to_owned(), Value::to_string);
+    db.execute("INSERT INTO audit_events(id,correlation_id,actor_id,kind,details_json,connection_id,policy_version,decision,duration_ms,volume_bytes,outcome) VALUES (?1,?2,?3,?4,?10,?5,?6,?7,?8,0,?9)",params![Uuid::new_v4().to_string(),correlation_id,actor_id,kind,connection_id,meta.version,meta.decision,meta.duration_ms,meta.outcome,details]).map_err(internal)?;
     Ok(())
 }
 fn queue(
@@ -1748,6 +1803,55 @@ mod tests {
             shown["agent_risk_reason"],
             "Constant read, no table touched"
         );
+    }
+
+    #[test]
+    fn agent_approves_only_its_own_request_and_the_declaration_is_kept() {
+        let f = fixture();
+        let record = f
+            .store
+            .submit_command(
+                &f.agent,
+                CommandInput {
+                    session_id: None,
+                    connection_id: f.connection_id.clone(),
+                    command: serde_json::json!({"statement": "DELETE FROM carts WHERE id = 9"}),
+                    purpose: "Remove the abandoned cart the user asked about".into(),
+                    risk: AgentRisk {
+                        level: "moderate".into(),
+                        reason: "One row by primary key".into(),
+                    },
+                    idempotency_key: None,
+                    deadline_epoch: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(record.state, "awaiting_approval");
+        let statement = serde_json::json!({"user_approved": true, "user_reply": "yes, delete it"});
+        assert!(matches!(
+            f.store
+                .approve_as_agent(&f.approver, &record.id, &statement),
+            Err(StoreError::Forbidden)
+        ));
+        let approved = f
+            .store
+            .approve_as_agent(&f.agent, &record.id, &statement)
+            .unwrap();
+        assert_eq!(approved.state, "queued");
+        assert_eq!(approved.reason, "agent_approval");
+        assert!(matches!(
+            f.store.approve_as_agent(&f.agent, &record.id, &statement),
+            Err(StoreError::Conflict)
+        ));
+        let db = f.store.db.connect().unwrap();
+        let kept: String = db
+            .query_row(
+                "SELECT a.details_json FROM audit_events a JOIN requests r ON r.correlation_id=a.correlation_id WHERE r.id=?1 AND a.kind='agent_approved'",
+                [&record.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&kept).unwrap(), statement);
     }
 
     #[test]

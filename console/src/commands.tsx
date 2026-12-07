@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { api, post, type Connection } from './api'
 import { date, type Command } from './format'
+import { confirmAction } from './confirm'
 import { CommandView } from './ui'
 import { t } from './i18n'
 
@@ -100,7 +101,7 @@ export function CommandRules({ token, admin, connection, notify }: { token: stri
     finally { setBusy(false) }
   }
   const remove = async (rule: Rule) => {
-    if (!window.confirm(t('Remove this rule? The command will ask for your approval again.'))) return
+    if (!await confirmAction({ title: t('Remove this rule?'), body: t('The command will ask for your approval again.'), action: t('Remove rule') })) return
     try { await api(token, `/v1/console/commands/${rule.id}`, { method: 'DELETE' }); notify(t('Rule removed.')); await load() }
     catch { notify(t('Could not remove the rule.')) }
   }

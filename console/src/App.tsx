@@ -6,7 +6,7 @@ import { RequestDrawer } from './RequestDrawer'
 import { Requests } from './Requests'
 import { Settings } from './Settings'
 import { t } from './i18n'
-import { Icon } from './ui'
+import { ConfirmHost, Icon } from './ui'
 import './App.css'
 
 type View = 'requests' | 'connections' | 'settings'
@@ -138,6 +138,7 @@ function App() {
     </main>
     {selected && <RequestDrawer key={selected} token={token} id={selected} connections={connections} canDecide={canDecide} close={closeRequest} changed={poke} notify={notify} />}
     {guide && <Onboarding token={token} connections={connections} added={record => setConnections(current => [...current, record])} finish={finishGuide} />}
+    <ConfirmHost />
     <div className="toast-region" role="status" aria-live="polite">{toast && <div className="toast">{toast}<button onClick={() => setToast('')} aria-label={t('Close notice')}>×</button></div>}</div>
   </div>
 }

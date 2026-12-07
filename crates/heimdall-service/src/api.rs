@@ -76,6 +76,7 @@ pub fn routes() -> Router<AppState> {
             delete(delete_variable),
         )
         .route("/v1/connections/{id}/rotate", post(rotate_connection))
+        .route("/v1/connections/{id}/edit", post(edit_connection))
         .route("/v1/connections/{id}/revoke", post(revoke_connection))
         .route("/v1/connections/test", post(test_draft))
         .route("/v1/connections/{id}/test", post(test_connection))
@@ -111,6 +112,7 @@ pub fn control_routes() -> Router<AppState> {
         .route("/v1/control/network", get(network_status).post(set_network))
         .route("/v1/control/network/allowlist", post(set_allowlist))
         .merge(crate::wsl::routes())
+        .merge(crate::mcp::routes())
         .route("/v1/control/restart", post(restart))
 }
 
@@ -940,6 +942,31 @@ async fn rotate_connection(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditConnection {
+    name: String,
+    endpoint: Value,
+    /// Empty keeps the credential in the vault.
+    #[serde(default)]
+    password: String,
+}
+
+async fn edit_connection(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<EditConnection>, JsonRejection>,
+) -> Result<Json<ConnectionRecord>, ApiError> {
+    let actor = administrator(&state, &headers).await?;
+    let body = parse_body(body)?;
+    let record = run(state.store, move |store| {
+        store.edit_connection(&actor, &id, body.name, body.endpoint, body.password)
+    })
+    .await?;
+    Ok(Json(record))
+}
+
 async fn revoke_connection(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -981,6 +1008,9 @@ struct DraftTest {
     endpoint: Value,
     #[serde(default)]
     password: String,
+    /// While editing: an empty password tests with this connection's stored secret.
+    #[serde(default)]
+    connection_id: Option<String>,
 }
 
 /// Tests a connection before it is saved; the secret only passes through to the worker.
@@ -989,15 +1019,20 @@ async fn test_draft(
     headers: HeaderMap,
     body: Result<Json<DraftTest>, JsonRejection>,
 ) -> Result<Json<TestResponse>, ApiError> {
-    administrator(&state, &headers).await?;
+    let actor = administrator(&state, &headers).await?;
     let body = parse_body(body)?;
-    probe(
-        &state,
-        &body.kind,
-        body.endpoint,
-        Zeroizing::new(body.password),
-    )
-    .await
+    let secret = match (body.password.is_empty(), body.connection_id) {
+        (true, Some(id)) => {
+            run(state.store.clone(), move |store| {
+                store.connection(&actor, &id)?;
+                store.probe_material(&id)
+            })
+            .await?
+            .2
+        }
+        _ => Zeroizing::new(body.password),
+    };
+    probe(&state, &body.kind, body.endpoint, secret).await
 }
 
 async fn probe(

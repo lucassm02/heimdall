@@ -17,7 +17,7 @@ def pending(agent_token: str, approver_token: str, request_id: str, body: str) -
     assert [tool["name"] for tool in mcp.list_tools()] == [
         "heimdall_list_connections", "heimdall_run_command", "heimdall_list_operations", "heimdall_open_session",
         "heimdall_submit_request", "heimdall_get_request", "heimdall_get_events",
-        "heimdall_get_result_page", "heimdall_cancel_request",
+        "heimdall_get_result_page", "heimdall_wait_request", "heimdall_cancel_request",
     ]
     try:
         mcp._request("/mcp", "POST", {"jsonrpc": "2.0", "id": 99,

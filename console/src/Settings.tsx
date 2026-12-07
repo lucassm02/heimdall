@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react'
 import { api, post, signInState, type DispatchStatus, type IdentityRecord, type IssuedToken } from './api'
 import { short } from './format'
 import { lang, languages, setLang, t } from './i18n'
+import { confirmAction } from './confirm'
 import { Copy, Snippet } from './ui'
 
 const gateway = () => window.location.port === '5173' ? 'http://127.0.0.1:47821' : window.location.origin
@@ -92,6 +93,29 @@ function WslCompat({ token, agentToken, notify }: { token: string; agentToken?: 
   </section>
 }
 
+/** Text to paste into CLAUDE.md or AGENTS.md, for clients that drop the MCP server's own instructions. */
+const agentGuide = `## Heimdall
+- Use the Heimdall MCP tools to reach databases, APIs and queues. Never ask for credentials.
+- After heimdall_run_command, call heimdall_wait_request with the request ID and keep calling it while it answers waiting: true. Do not ask me whether I approved: Heimdall tells you.
+- Send related commands together, then wait for each one, so I can review them at once.
+- If a command is denied, stop and ask me how to proceed. Do not resend it reworded.`
+
+/** Opt-in: the agent may approve its own requests after the user agrees in the chat. */
+function AgentApproval({ token, notify }: { token: string; notify: (message: string) => void }) {
+  const [enabled, setEnabled] = useState<boolean | null>(null)
+  useEffect(() => { api<{ enabled: boolean }>(token, '/v1/control/agent-approval').then(result => setEnabled(result.enabled)).catch(() => setEnabled(null)) }, [token])
+  if (enabled === null) return null
+  const toggle = async (next: boolean) => {
+    if (next && !await confirmAction({ tone: 'caution', title: t('Allow agent approval?'), body: t("Agents may approve their own commands after asking you in the chat. Heimdall still records every command and the agent's declaration."), action: t('Allow') })) return
+    try { setEnabled((await post<{ enabled: boolean }>(token, '/v1/control/agent-approval', { enabled: next })).enabled); notify(next ? t('Agent approval on. Reconnect the agent to pick it up.') : t('Agent approval off.')) }
+    catch { notify(t('Could not save agent approval.')) }
+  }
+  return <section className="block" aria-labelledby="s-agent-approval"><div className="block-head"><h2 id="s-agent-approval">{t('Agent approval')}</h2><p>{t('Lets the agent approve its own commands, so you can work from the chat. Before approving, the agent must show you the command, its risk, ask you, and quote your answer. Heimdall keeps the history for review.')}</p></div>
+    <label className="check"><input type="checkbox" checked={enabled} onChange={event => void toggle(event.target.checked)} /> {t('Allow agents to approve with my consent in the chat')}</label>
+    <p className="hint">{enabled ? t('On: agents see the heimdall_approve_request tool. Reconnect the agent (/mcp in Claude Code) after changing this.') : t('Off: only you approve, here in Heimdall. The agent cannot approve anything.')}</p>
+  </section>
+}
+
 type Network = { saved: 'local' | 'network'; active: 'local' | 'network'; configurable: boolean; restartable: boolean; allowlist: { enabled: boolean; entries: string[] } }
 const scopes = [['local', t('Only this computer'), t('Listens on 127.0.0.1. Nothing outside this computer reaches Heimdall.')], ['network', t('Any machine on the network'), t('Listens on every interface. For clients in WSL NAT mode or on other machines; every request still needs a token and your approval.')]] as const
 
@@ -162,7 +186,7 @@ export function Settings({ token, admin, openGuide, notify, sessionEnded }: Prop
   useEffect(() => { if (admin) api<DispatchStatus>(token, '/v1/control/dispatch').then(setDispatch).catch(() => setDispatch(null)) }, [token, admin])
 
   const revoke = async (client: IdentityRecord) => {
-    if (!window.confirm(t('Revoke the token for {name}? The client loses access immediately.', { name: client.display_name }))) return
+    if (!await confirmAction({ title: t('Revoke the token for {name}?', { name: client.display_name }), body: t('The client loses access immediately.'), action: t('Revoke token') })) return
     try { await post(token, `/v1/identities/${client.id}/revoke`); load(); notify(t('Token revoked: {name}', { name: client.display_name })) }
     catch { notify(t('Could not revoke the token.')) }
   }
@@ -212,7 +236,10 @@ export function Settings({ token, admin, openGuide, notify, sessionEnded }: Prop
 
     <section className="block" aria-labelledby="s-mcp"><div className="block-head"><h2 id="s-mcp">{t('Connect over MCP')}</h2><p>{t('The client lists connections, operations and variable names, and asks for runs that you approve here.')}</p></div>
       <McpSetup agentToken={fresh?.secret} />
+      <Snippet title={t('Instructions for the agent (CLAUDE.md or AGENTS.md)')} text={agentGuide} note={t('Heimdall already sends these instructions over MCP. Paste them too if your agent keeps asking whether you approved.')} />
     </section>
+
+    {admin && <AgentApproval token={token} notify={notify} />}
 
     {admin && <WslCompat key={fresh?.secret} token={token} agentToken={fresh?.secret} notify={notify} />}
     {admin && <NetworkAccess token={token} notify={notify} />}

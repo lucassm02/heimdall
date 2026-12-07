@@ -179,7 +179,7 @@ pub struct SqlServerJob {
 
 type SqlClient = Client<Compat<TcpStream>>;
 
-async fn cancel_and_confirm(client: &mut SqlClient) -> ReadOutcome {
+pub(crate) async fn cancel_and_confirm(client: &mut SqlClient) -> ReadOutcome {
     // The driver sends Attention while flushing an abandoned response before
     // the next command; a successful probe confirms the server is quiescent.
     let reusable = timeout(Duration::from_secs(5), async {

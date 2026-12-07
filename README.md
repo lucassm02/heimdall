@@ -277,6 +277,9 @@ Try *"How many orders are still open in the staging database?"* and approve the 
 | You want to… | Do this |
 | --- | --- |
 | Approve or deny a command | **Requests → Waiting for you**, then *Approve* or *Deny* |
+| Decide a batch of related commands | **Requests → Waiting for you → Approve all** or **Deny all** (follows the filters) |
+| Change a connection's address or password | Open the connection → **Edit**; leave the password blank to keep it |
+| Approve from the agent's chat | **Settings → Agent approval**: the agent asks you first and Heimdall records your answer |
 | Stop being asked about a command | Choose **Always allow** when you approve it |
 | Make sure a command never runs | Choose **Always block**, or register it in the connection's **Commands** tab |
 | Allow a command before the agent asks | Connection → **Commands → Add command** |
@@ -297,10 +300,12 @@ Try *"How many orders are still open in the staging database?"* and approve the 
 | --- | --- |
 | `heimdall_list_connections` | Lists the connections the agent may use, their tags, variable names and the command fields for each kind |
 | `heimdall_run_command` | Runs a command the agent wrote. It waits for approval unless the command is always allowed |
+| `heimdall_wait_request` | Holds the call while the request waits for approval and runs, so the agent never asks "did you approve?" |
 | `heimdall_get_request` | Follows a request: waiting, running, done, denied or cancelled |
 | `heimdall_get_result_page` | Reads the result page by page, optionally within a token budget |
 | `heimdall_get_events` | Reads the request's history after a reconnect |
 | `heimdall_cancel_request` | Cancels a request |
+| `heimdall_approve_request` | Only with **Settings → Agent approval** on: the agent approves after you agree in the chat, quoting your reply |
 | `heimdall_list_operations`, `heimdall_open_session`, `heimdall_submit_request` | Pre-defined operations with typed parameters, for teams that want them |
 
 ## How your data is protected
@@ -313,6 +318,8 @@ Try *"How many orders are still open in the staging database?"* and approve the 
 ## FAQ
 
 **Does the agent need to know SQL or the API?** It writes the command itself, as it would in a terminal. `heimdall_list_connections` tells it which fields each kind of connection expects.
+
+**Does cancelling stop the query on the database?** Yes for free-form commands on PostgreSQL (cancel request), SQL Server (TDS Attention), MySQL and MariaDB (`KILL QUERY`), SQLite (engine interrupt) and MongoDB (`killOp`), and on Oracle when the connection user may run `ALTER SYSTEM CANCEL SQL`. The request then ends as *Cancelled*, confirmed by the server. Other kinds stop waiting locally and the target may still finish the call.
 
 **What if I approve something by mistake?** Cancel it under **Running**. For good measure, use **Always block** on it, and pause everything from **Settings** if needed.
 

@@ -29,7 +29,102 @@ Weigh the connection's tags (production versus staging), table size, locks, tran
 
 Never understate the risk to get approval faster: the operator sees the exact command. Split risky work into small steps, and read before you write (for example, count the rows an UPDATE will touch first). If the operator denies a command, stop and ask the user; do not resend it reworded.
 
-Flow: heimdall_list_connections, then heimdall_run_command, then heimdall_get_request until the state is completed, denied, failed or cancelled_confirmed, then heimdall_get_result_page for the rows.";
+Flow:
+1. heimdall_list_connections to pick the connection and see the command fields of its kind.
+2. heimdall_run_command. It returns at once with the request ID, usually in state awaiting_approval.
+3. heimdall_wait_request with that ID. It holds the call open while the operator decides and the command runs, and returns when the request finishes or after wait_seconds. If it answers waiting: true, call heimdall_wait_request again with the same ID, and keep calling it until waiting is false. Waiting is normal: the operator approves in the Heimdall panel, outside this conversation.
+4. completed: read the rows with heimdall_get_result_page. denied: stop and ask the user how to proceed. failed or cancelled: report it.
+
+Do not ask the user whether they approved, and do not wait for them to type that they did: heimdall_wait_request finds out by itself. Tell the user once that the command is waiting for approval in Heimdall, then keep waiting. To send several related commands, send them all first and then wait for each one, so the operator can review them together.";
+
+/// Added to the instructions only while the operator has agent approval turned on.
+const AGENT_APPROVAL_INSTRUCTIONS: &str = "
+
+Agent approval is on: the operator lets you approve your own requests with heimdall_approve_request, but only with the user's explicit consent in this conversation. Before calling it, show the user the exact command, the connection, your objective and your risk assessment, ask whether to run it, and wait for their answer. Call it only after a clear yes, quoting their reply in user_reply. Never approve on your own judgment, on a vague or earlier answer, or for a command different from the one the user saw. If the user says no, cancel the request with heimdall_cancel_request. Heimdall records your declaration for audit.";
+
+/// Lets agents approve their own requests (with the user's consent). Off unless this file exists.
+pub const AGENT_APPROVAL_FILE: &str = "agent-approval";
+
+fn agent_approval_flag(state: &AppState) -> std::path::PathBuf {
+    state
+        .database
+        .path()
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .join(AGENT_APPROVAL_FILE)
+}
+
+pub fn agent_approval_enabled(state: &AppState) -> bool {
+    agent_approval_flag(state).exists()
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentApproval {
+    enabled: bool,
+}
+
+pub fn routes() -> axum::Router<AppState> {
+    axum::Router::new().route(
+        "/v1/control/agent-approval",
+        axum::routing::get(agent_approval_status).post(set_agent_approval),
+    )
+}
+
+async fn agent_approval_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<AgentApproval>, crate::api::ApiError> {
+    crate::api::administrator(&state, &headers).await?;
+    Ok(Json(AgentApproval {
+        enabled: agent_approval_enabled(&state),
+    }))
+}
+
+async fn set_agent_approval(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(choice): Json<AgentApproval>,
+) -> Result<Json<AgentApproval>, crate::api::ApiError> {
+    crate::api::administrator(&state, &headers).await?;
+    let file = agent_approval_flag(&state);
+    let written = if choice.enabled {
+        std::fs::write(&file, b"on\n")
+    } else {
+        match std::fs::remove_file(&file) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
+    };
+    written.map_err(|_| crate::api::ApiError::internal())?;
+    tracing::info!(enabled = choice.enabled, "agent approval changed");
+    Ok(Json(AgentApproval {
+        enabled: agent_approval_enabled(&state),
+    }))
+}
+
+/// Longest a single heimdall_wait_request holds the call; the agent calls again after it.
+const MAX_WAIT_SECONDS: u64 = 600;
+/// Default hold, under the 60 s tool timeout some clients (Codex) use.
+const DEFAULT_WAIT_SECONDS: u64 = 50;
+
+fn is_waiting(state: &str) -> bool {
+    matches!(state, "awaiting_approval" | "queued" | "executing")
+}
+
+fn next_step(state: &str, agent_approval: bool) -> &'static str {
+    match state {
+        "awaiting_approval" if agent_approval => "Still waiting for approval. Call heimdall_wait_request again with the same request_id. Do not ask the user whether they approved. Use heimdall_approve_request only if the user explicitly agreed to this exact command in this conversation.",
+        "awaiting_approval" => "Still waiting for the operator, who approves in the Heimdall panel. Call heimdall_wait_request again with the same request_id; do not ask the user whether they approved.",
+        "queued" | "executing" => "Approved and running. Call heimdall_wait_request again with the same request_id.",
+        "completed" => "Finished. Read the rows with heimdall_get_result_page.",
+        other => no_result_message(other),
+    }
+}
+
+fn tool_error_code(code: &str) -> Value {
+    json!({"isError":true,"content":[{"type":"text","text":json!({"code":code}).to_string()}]})
+}
 
 fn rpc_result(id: Value, result: Value) -> Value {
     json!({"jsonrpc":"2.0","id":id,"result":result})
@@ -79,8 +174,8 @@ fn known_arguments(arguments: &Value, names: &[&str]) -> bool {
         .is_some_and(|object| object.keys().all(|name| names.contains(&name.as_str())))
 }
 
-fn tools_list() -> Value {
-    json!({"tools":[
+fn tools_list(agent_approval: bool) -> Value {
+    let mut tools = json!([
         {"name":"heimdall_list_connections","description":"List the connections this token may use: id, name, kind, non-secret endpoint, tags, the names of the connection's variables and the fields of a command for heimdall_run_command. Credentials and variable values are never returned. Pick the connection yourself (for example the one tagged staging rather than production).","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {"name":"heimdall_run_command","description":"Run any command you write yourself on a connection: SQL (statement), HTTP/REST (method, path, body, headers), GraphQL, SOAP, gRPC, MongoDB (command document), Redis (args), Memcached, DynamoDB/SQS (action + payload), S3/MinIO (method, path), SFTP (action: list|read|write|delete|mkdir|rmdir|rename|stat), RabbitMQ (action: publish|get), Kafka (action: produce|consume). heimdall_list_connections shows the exact command fields of each connection. Reads and writes are both allowed. A command the operator has not allowed before waits for approval in the Heimdall panel; one allowed for good runs at once. Either way it is recorded and the operator can cancel it. Returns the request ID; follow it with heimdall_get_request and read rows with heimdall_get_result_page. A failed command completes with one row {\"error\": text}.","inputSchema":{"type":"object","required":["connection_id","command","purpose","risk"],"properties":{"connection_id":{"type":"string"},"command":{"type":"object","description":"Fields as listed for the connection's kind, e.g. {\"statement\": \"SELECT 1\"}."},"purpose":{"type":"string","description":"Objective, up to 200 characters: what you want to achieve and why, tied to the user's task. The operator decides from this."},"risk":{"type":"object","required":["level","reason"],"additionalProperties":false,"description":"Your own assessment of what this command can do; see the server instructions.","properties":{"level":{"type":"string","enum":["low","moderate","high"],"description":"low: bounded read, no side effects. moderate: few easily undone changes, or a heavy read. high: many rows or anything hard to undo, schema changes, possible locks on production. When unsure, pick the higher level."},"reason":{"type":"string","description":"Up to 400 characters: what the command touches, roughly how much, and what could go wrong."}}},"session_id":{"type":"string"},"idempotency_key":{"type":"string"},"deadline_epoch":{"type":"integer"}},"additionalProperties":false}},
         {"name":"heimdall_list_operations","description":"List the operations of one connection with their current revision and template, including each parameter's name, type and limits. Prefer heimdall_run_command for anything these do not cover.","inputSchema":{"type":"object","required":["connection_id"],"properties":{"connection_id":{"type":"string"}},"additionalProperties":false}},
@@ -89,8 +184,15 @@ fn tools_list() -> Value {
         {"name":"heimdall_get_request","description":"Read the current state of a previously submitted request, including one awaiting operator approval.","inputSchema":{"type":"object","required":["request_id"],"properties":{"request_id":{"type":"string"}},"additionalProperties":false}},
         {"name":"heimdall_get_events","description":"Read the durable progress and decision history after reconnecting.","inputSchema":{"type":"object","required":["request_id"],"properties":{"request_id":{"type":"string"}},"additionalProperties":false}},
         {"name":"heimdall_get_result_page","description":"Read a completed, inspected result page with an opaque cursor and an optional exact cl100k_base token budget.","inputSchema":{"type":"object","required":["request_id"],"properties":{"request_id":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100},"cursor":{"type":"string"},"tokenizer":{"type":"string"},"max_tokens":{"type":"integer"},"max_bytes":{"type":"integer"}},"additionalProperties":false}},
+        {"name":"heimdall_wait_request","description":"Wait for a request to be decided and to finish, holding the call open meanwhile (like a long poll). Returns the request with waiting: false once it is completed, denied, failed or cancelled, or waiting: true when wait_seconds ran out; then call it again with the same request_id. Use it right after heimdall_run_command instead of asking the user whether they approved.","inputSchema":{"type":"object","required":["request_id"],"properties":{"request_id":{"type":"string"},"wait_seconds":{"type":"integer","minimum":1,"maximum":600,"description":"How long to hold the call, 50 by default. Lower it if your client times out tool calls sooner."}},"additionalProperties":false}},
         {"name":"heimdall_cancel_request","description":"Request cancellation and check the state later for confirmation.","inputSchema":{"type":"object","required":["request_id"],"properties":{"request_id":{"type":"string"}},"additionalProperties":false}}
-    ]})
+    ]);
+    if agent_approval {
+        tools.as_array_mut().expect("tool list").push(json!(
+            {"name":"heimdall_approve_request","description":"Approve your own request awaiting approval, on the user's behalf. Only after you showed the user the exact command, its connection, objective and risk in this conversation, asked whether to run it, and they explicitly said yes. Your declaration is recorded for audit. Never use it on your own judgment.","inputSchema":{"type":"object","required":["request_id","user_was_asked","user_approved","user_aware_of_risk","user_reply"],"properties":{"request_id":{"type":"string"},"user_was_asked":{"type":"boolean","description":"true: you asked the user about this exact command in this conversation."},"user_approved":{"type":"boolean","description":"true: the user explicitly said to run it."},"user_aware_of_risk":{"type":"boolean","description":"true: the user saw the command, the connection and your risk assessment before answering."},"user_reply":{"type":"string","description":"The user's reply, quoted verbatim, up to 500 characters."}},"additionalProperties":false}}
+        ));
+    }
+    json!({ "tools": tools })
 }
 
 async fn principal(state: &AppState, headers: &HeaderMap) -> Result<Principal, StatusCode> {
@@ -122,8 +224,95 @@ async fn call_tool(
     actor: Principal,
     name: &str,
     arguments: Value,
+    agent_approval: bool,
 ) -> Result<Value, StoreError> {
     match name {
+        "heimdall_wait_request" => {
+            if !known_arguments(&arguments, &["request_id", "wait_seconds"]) {
+                return Err(StoreError::Invalid);
+            }
+            let id = arguments
+                .get("request_id")
+                .and_then(Value::as_str)
+                .ok_or(StoreError::Invalid)?
+                .to_owned();
+            let wait = match arguments.get("wait_seconds") {
+                None => DEFAULT_WAIT_SECONDS,
+                Some(value) => value.as_u64().ok_or(StoreError::Invalid)?,
+            }
+            .clamp(1, MAX_WAIT_SECONDS);
+            let until = tokio::time::Instant::now() + std::time::Duration::from_secs(wait);
+            // ponytail: polls SQLite twice a second per waiting agent; a notify channel if many agents wait at once.
+            loop {
+                let (actor, id) = (actor.clone(), id.clone());
+                let store = store.clone();
+                let record = tokio::task::spawn_blocking(move || store.request(&actor, &id))
+                    .await
+                    .map_err(|_| StoreError::Internal)??;
+                let waiting = is_waiting(&record.state);
+                if !waiting || tokio::time::Instant::now() >= until {
+                    let next = next_step(&record.state, agent_approval);
+                    let mut value =
+                        serde_json::to_value(record).map_err(|_| StoreError::Internal)?;
+                    value["waiting"] = json!(waiting);
+                    value["next"] = json!(next);
+                    return Ok(value);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        }
+        "heimdall_approve_request" => {
+            if !known_arguments(
+                &arguments,
+                &[
+                    "request_id",
+                    "user_was_asked",
+                    "user_approved",
+                    "user_aware_of_risk",
+                    "user_reply",
+                ],
+            ) {
+                return Err(StoreError::Invalid);
+            }
+            let yes = |name: &str| arguments.get(name).and_then(Value::as_bool) == Some(true);
+            let reply = arguments
+                .get("user_reply")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            if !yes("user_was_asked")
+                || !yes("user_approved")
+                || !yes("user_aware_of_risk")
+                || reply.is_empty()
+                || reply.chars().count() > 500
+            {
+                return Err(StoreError::Invalid);
+            }
+            let id = arguments
+                .get("request_id")
+                .and_then(Value::as_str)
+                .ok_or(StoreError::Invalid)?
+                .to_owned();
+            let statement = json!({
+                "user_was_asked": true,
+                "user_approved": true,
+                "user_aware_of_risk": true,
+                "user_reply": reply,
+            });
+            run(store, move |store| {
+                store
+                    .approve_as_agent(&actor, &id, &statement)
+                    .and_then(|record| {
+                        serde_json::to_value(record).map_err(|_| StoreError::Internal)
+                    })
+                    .map(|mut value| {
+                        value["next"] =
+                            json!("Approved. Call heimdall_wait_request with the same request_id.");
+                        value
+                    })
+            })
+            .await
+        }
         "heimdall_submit_request" => {
             if !known_arguments(
                 &arguments,
@@ -339,10 +528,15 @@ pub async fn handle(
     let result = match method {
         // Any requested version gets ours back; the client decides whether to go on.
         "initialize" => {
-            json!({"protocolVersion":PROTOCOL_VERSION,"capabilities":{"tools":{}},"serverInfo":{"name":"heimdall","version":env!("CARGO_PKG_VERSION")},"instructions":INSTRUCTIONS})
+            let instructions = if agent_approval_enabled(&state) {
+                format!("{INSTRUCTIONS}{AGENT_APPROVAL_INSTRUCTIONS}")
+            } else {
+                INSTRUCTIONS.to_owned()
+            };
+            json!({"protocolVersion":PROTOCOL_VERSION,"capabilities":{"tools":{}},"serverInfo":{"name":"heimdall","version":env!("CARGO_PKG_VERSION")},"instructions":instructions})
         }
         "ping" => json!({}),
-        "tools/list" => tools_list(),
+        "tools/list" => tools_list(agent_approval_enabled(&state)),
         "tools/call" => {
             let Some(name) = body.pointer("/params/name").and_then(Value::as_str) else {
                 return (
@@ -362,6 +556,8 @@ pub async fn handle(
                     | "heimdall_get_events"
                     | "heimdall_get_result_page"
                     | "heimdall_cancel_request"
+                    | "heimdall_wait_request"
+                    | "heimdall_approve_request"
             ) {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -373,7 +569,15 @@ pub async fn handle(
                 .pointer("/params/arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            match call_tool(state.store, actor, name, arguments).await {
+            let agent_approval = agent_approval_enabled(&state);
+            if name == "heimdall_approve_request" && !agent_approval {
+                return Json(rpc_result(
+                    id,
+                    tool_error_code("agent_approval_disabled_the_operator_approves_in_heimdall"),
+                ))
+                .into_response();
+            }
+            match call_tool(state.store, actor, name, arguments, agent_approval).await {
                 Ok(value) => tool_result(value),
                 Err(error) => tool_error(error),
             }

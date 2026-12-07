@@ -127,6 +127,22 @@ pub async fn pg_connect(
     Ok(client)
 }
 
+/// Sends PostgreSQL's cancel request over the same kind of link the session used.
+pub async fn pg_cancel(
+    token: &tokio_postgres::CancelToken,
+    ssl_mode: Option<&str>,
+) -> Result<(), tokio_postgres::Error> {
+    match ssl_mode {
+        Some("prefer" | "require" | "verify-full") => {
+            let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_config(
+                ssl_mode == Some("verify-full"),
+            ));
+            token.cancel_query(tls).await
+        }
+        _ => token.cancel_query(tokio_postgres::NoTls).await,
+    }
+}
+
 pub(crate) fn tls_config(verify: bool) -> rustls::ClientConfig {
     use std::sync::Arc;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
