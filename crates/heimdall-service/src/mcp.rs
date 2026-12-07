@@ -40,7 +40,7 @@ Do not ask the user whether they approved, and do not wait for them to type that
 /// Added to the instructions only while the operator has agent approval turned on.
 const AGENT_APPROVAL_INSTRUCTIONS: &str = "
 
-Agent approval is on: the operator lets you approve your own requests with heimdall_approve_request, but only with the user's explicit consent in this conversation. Before calling it, show the user the exact command, the connection, your objective and your risk assessment, ask whether to run it, and wait for their answer. Call it only after a clear yes, quoting their reply in user_reply. Never approve on your own judgment, on a vague or earlier answer, or for a command different from the one the user saw. If the user says no, cancel the request with heimdall_cancel_request. Heimdall records your declaration for audit.";
+Agent approval is on: the operator lets you approve your own requests with heimdall_approve_request, but only with the user's explicit consent in this conversation. Before calling it, show the user the exact command, the connection, your objective and your risk assessment, ask whether to run it, and wait for their answer. Ask with your client's question box when it has one (for example AskUserQuestion in Claude Code), with options such as \"Yes, run it\" and \"No\"; a plain question in the chat also works. Call it only after a clear yes: put the option the user picked in user_reply with answered_with \"choice\", or quote what they typed with answered_with \"text\". Never approve on your own judgment, on a vague or earlier answer, or for a command different from the one the user saw. If the user says no, cancel the request with heimdall_cancel_request. Heimdall records your declaration for audit.";
 
 /// Lets agents approve their own requests (with the user's consent). Off unless this file exists.
 pub const AGENT_APPROVAL_FILE: &str = "agent-approval";
@@ -189,7 +189,7 @@ fn tools_list(agent_approval: bool) -> Value {
     ]);
     if agent_approval {
         tools.as_array_mut().expect("tool list").push(json!(
-            {"name":"heimdall_approve_request","description":"Approve your own request awaiting approval, on the user's behalf. Only after you showed the user the exact command, its connection, objective and risk in this conversation, asked whether to run it, and they explicitly said yes. Your declaration is recorded for audit. Never use it on your own judgment.","inputSchema":{"type":"object","required":["request_id","user_was_asked","user_approved","user_aware_of_risk","user_reply"],"properties":{"request_id":{"type":"string"},"user_was_asked":{"type":"boolean","description":"true: you asked the user about this exact command in this conversation."},"user_approved":{"type":"boolean","description":"true: the user explicitly said to run it."},"user_aware_of_risk":{"type":"boolean","description":"true: the user saw the command, the connection and your risk assessment before answering."},"user_reply":{"type":"string","description":"The user's reply, quoted verbatim, up to 500 characters."}},"additionalProperties":false}}
+            {"name":"heimdall_approve_request","description":"Approve your own request awaiting approval, on the user's behalf. Only after you showed the user the exact command, its connection, objective and risk in this conversation, asked whether to run it, and they explicitly said yes. Your declaration is recorded for audit. Never use it on your own judgment.","inputSchema":{"type":"object","required":["request_id","user_was_asked","user_approved","user_aware_of_risk","user_reply"],"properties":{"request_id":{"type":"string"},"user_was_asked":{"type":"boolean","description":"true: you asked the user about this exact command in this conversation."},"user_approved":{"type":"boolean","description":"true: the user explicitly said to run it."},"user_aware_of_risk":{"type":"boolean","description":"true: the user saw the command, the connection and your risk assessment before answering."},"user_reply":{"type":"string","description":"The user's answer, up to 500 characters: the label of the option they picked, or their typed words verbatim."},"answered_with":{"type":"string","enum":["choice","text"],"description":"choice: the user picked an option in a question box. text: the user typed the answer. Default text."}},"additionalProperties":false}}
         ));
     }
     json!({ "tools": tools })
@@ -270,6 +270,7 @@ async fn call_tool(
                     "user_approved",
                     "user_aware_of_risk",
                     "user_reply",
+                    "answered_with",
                 ],
             ) {
                 return Err(StoreError::Invalid);
@@ -280,6 +281,13 @@ async fn call_tool(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or_default();
+            let answered_with = match arguments.get("answered_with") {
+                None => "text",
+                Some(value) => match value.as_str() {
+                    Some(kind @ ("choice" | "text")) => kind,
+                    _ => return Err(StoreError::Invalid),
+                },
+            };
             if !yes("user_was_asked")
                 || !yes("user_approved")
                 || !yes("user_aware_of_risk")
@@ -298,6 +306,7 @@ async fn call_tool(
                 "user_approved": true,
                 "user_aware_of_risk": true,
                 "user_reply": reply,
+                "answered_with": answered_with,
             });
             run(store, move |store| {
                 store

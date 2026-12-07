@@ -110,7 +110,7 @@ function AgentApproval({ token, notify }: { token: string; notify: (message: str
     try { setEnabled((await post<{ enabled: boolean }>(token, '/v1/control/agent-approval', { enabled: next })).enabled); notify(next ? t('Agent approval on. Reconnect the agent to pick it up.') : t('Agent approval off.')) }
     catch { notify(t('Could not save agent approval.')) }
   }
-  return <section className="block" aria-labelledby="s-agent-approval"><div className="block-head"><h2 id="s-agent-approval">{t('Agent approval')}</h2><p>{t('Lets the agent approve its own commands, so you can work from the chat. Before approving, the agent must show you the command, its risk, ask you, and quote your answer. Heimdall keeps the history for review.')}</p></div>
+  return <section className="block" aria-labelledby="s-agent-approval"><div className="block-head"><h2 id="s-agent-approval">{t('Agent approval')}</h2><p>{t('Lets the agent approve its own commands, so you can work from the chat. Before approving, the agent must show you the command and its risk and ask you, with a yes/no box or in the chat. Your answer is recorded. Heimdall keeps the history for review.')}</p></div>
     <label className="check"><input type="checkbox" checked={enabled} onChange={event => void toggle(event.target.checked)} /> {t('Allow agents to approve with my consent in the chat')}</label>
     <p className="hint">{enabled ? t('On: agents see the heimdall_approve_request tool. Reconnect the agent (/mcp in Claude Code) after changing this.') : t('Off: only you approve, here in Heimdall. The agent cannot approve anything.')}</p>
   </section>

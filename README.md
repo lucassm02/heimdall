@@ -305,7 +305,7 @@ Try *"How many orders are still open in the staging database?"* and approve the 
 | `heimdall_get_result_page` | Reads the result page by page, optionally within a token budget |
 | `heimdall_get_events` | Reads the request's history after a reconnect |
 | `heimdall_cancel_request` | Cancels a request |
-| `heimdall_approve_request` | Only with **Settings → Agent approval** on: the agent approves after you agree in the chat, quoting your reply |
+| `heimdall_approve_request` | Only with **Settings → Agent approval** on: the agent approves after you agree in the chat (a yes/no box or a typed answer), and Heimdall records your answer |
 | `heimdall_list_operations`, `heimdall_open_session`, `heimdall_submit_request` | Pre-defined operations with typed parameters, for teams that want them |
 
 ## How your data is protected

@@ -86,7 +86,9 @@ export function RequestDrawer({ token, id, connections, canDecide, close, change
         {detail.agent_approval && <div className="agent-approval" role="note">
           <strong>{t('Approved by the agent with the user\'s consent')}</strong>
           <p>{t('The agent declared it asked the user about this exact command, showed its risk, and the user agreed.')}</p>
-          {typeof detail.agent_approval.user_reply === 'string' && <blockquote>“{detail.agent_approval.user_reply}”</blockquote>}
+          {typeof detail.agent_approval.user_reply === 'string' && (detail.agent_approval.answered_with === 'choice'
+            ? <p>{t('The user picked:')} <b>{detail.agent_approval.user_reply}</b></p>
+            : <blockquote>“{detail.agent_approval.user_reply}”</blockquote>)}
         </div>}
         {/* Objective and the reason for the risk, before the command, as on the request card. */}
         {detail.purpose && <p className="objective"><small>{t('Objective')}</small>{detail.purpose}</p>}
