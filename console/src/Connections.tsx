@@ -172,12 +172,18 @@ function ConnectionPanel({ token, admin, connection, close, notify, changed, edi
       await api(token, `/v1/connections/${connection.id}/variables/${encodeURIComponent(name)}`, { method: 'DELETE' }); await load(); return t('Variable deleted: {name}', { name })
     }, t('Could not delete the variable.'))
   }
+  // What leaves the vault: kinds without a credential (SQLite) only lose their variables.
+  const credential = connectors.some(spec => spec.kind === connection.kind && spec.secret)
+  const count = variables.length
+  const vault = credential
+    ? [{ text: count ? t('The credential and {count} variables are revoked from the vault.', { count }) : t('The credential is revoked from the vault.') }]
+    : count ? [{ text: t('The {count} variables are revoked from the vault.', { count }) }] : []
   const remove = async () => {
     const confirmed = await confirmAction({
       title: t('Remove connection'), body: t('This cannot be undone.'), action: t('Remove connection'), typed: connection.name,
       target: { name: connection.name, detail: `${connectorName(connection.kind)} · ${destination(connection.endpoint)}`, tags: connection.tags },
       effects: [
-        { text: variables.length ? t('The credential and {count} variables are revoked from the vault.', { count: variables.length }) : t('The credential is revoked from the vault.') },
+        ...vault,
         { text: t('Agents stop seeing the connection, and waiting requests can no longer run.') },
         { kept: true, text: t('Request history and results stay available for audit.') },
       ],
@@ -219,7 +225,7 @@ function ConnectionPanel({ token, admin, connection, close, notify, changed, edi
           </form>}
           <section className="detail-section"><h3>{t('Test the connection')}</h3><p className="muted">{t('The isolated worker tries to reach the target with the credential from the vault.')}</p>
             <button className="button" disabled={busy} onClick={() => void testSaved()}>{busy ? t('Testing…') : t('Test now')}</button><TestOutcome result={tested} /></section>
-          {admin && <section className="detail-section danger-zone"><h3>{t('Remove connection')}</h3><p className="muted">{t('Revokes the credential and the variables. The history stays auditable.')}</p>
+          {admin && <section className="detail-section danger-zone"><h3>{t('Remove connection')}</h3><p className="muted">{credential ? t('Revokes the credential and the variables. The history stays auditable.') : t('Revokes the variables. The history stays auditable.')}</p>
             <button className="button danger" disabled={busy} onClick={() => void remove()}>{t('Remove connection')}</button></section>}
         </>}
       </div>
