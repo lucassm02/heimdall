@@ -582,6 +582,10 @@ const dict: Record<string, [string, string]> = {
   'Save changes': ['Salvar alterações', 'Guardar cambios'],
   'Connection saved: {name}': ['Conexão salva: {name}', 'Conexión guardada: {name}'],
   'Connection edited': ['Conexão editada', 'Conexión editada'],
+  'Duplicate': ['Duplicar', 'Duplicar'],
+  'Duplicate {name}': ['Duplicar {name}', 'Duplicar {name}'],
+  '{name} (copy)': ['{name} (cópia)', '{name} (copia)'],
+  'Leave blank to copy the one from {name}.': ['Deixe em branco para copiar a de {name}.', 'Déjalo en blanco para copiar la de {name}.'],
   'Leave blank to keep the one in the vault.': ['Deixe em branco para manter a que está no cofre.', 'Déjalo en blanco para mantener la de la bóveda.'],
   'The gateway refused the change. If the connection now signs in, type its password.': ['O gateway recusou a alteração. Se a conexão agora exige login, digite a senha.', 'El gateway rechazó el cambio. Si la conexión ahora inicia sesión, escribe su contraseña.'],
 }

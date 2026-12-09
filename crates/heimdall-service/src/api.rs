@@ -571,6 +571,9 @@ struct NewConnection {
     tags: Option<Vec<String>>,
     #[serde(default)]
     restricted: Option<bool>,
+    /// Duplicating: with an empty `password`, the new connection gets this one's credential.
+    #[serde(default)]
+    copy_secret_from: Option<String>,
 }
 
 fn default_postgres_kind() -> String {
@@ -590,6 +593,19 @@ async fn create_connection(
         .is_some_and(|tags| !crate::variables::valid_tags(tags))
     {
         return Err(StoreError::Invalid.into());
+    }
+    if let (true, Some(source)) = (body.password.is_empty(), body.copy_secret_from.take()) {
+        let reader = actor.clone();
+        let (kind, _, secret) = run(state.store.clone(), move |store| {
+            store.connection(&reader, &source)?;
+            store.probe_material(&source)
+        })
+        .await?;
+        // The credential only makes sense for the same kind of target.
+        if kind != body.kind {
+            return Err(StoreError::Invalid.into());
+        }
+        body.password = secret.to_string();
     }
     let settings_actor = actor.clone();
     let store = state.store.clone();

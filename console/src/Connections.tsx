@@ -14,6 +14,7 @@ type Props = { token: string; admin: boolean; connections: Connection[]; setConn
 export function Connections({ token, admin, connections, setConnections, notify, creating, setCreating }: Props) {
   const [openId, setOpenId] = useState<string | null>(null)
   const [editing, setEditing] = useState<Connection | null>(null)
+  const [copying, setCopying] = useState<Connection | null>(null)
   const [filter, setFilter] = useState('')
   const active = connections.filter(item => !item.revoked)
   const opened = connections.find(item => item.id === openId)
@@ -38,8 +39,9 @@ export function Connections({ token, admin, connections, setConnections, notify,
       </button></li>)}</ul>
     </section>) : <Empty title={t('No connections yet')}><p>{t('Add a database, API or queue so the agent can ask to run commands on it.')}</p>{admin && <button className="button primary" onClick={() => setCreating(true)}>{t('New connection')}</button>}</Empty>}
     {creating && <CreateConnection token={token} close={() => setCreating(false)} created={record => { setConnections(current => [...current, record]); setCreating(false); setOpenId(record.id); notify(t('Connection created: {name}', { name: record.name })) }} />}
-    {opened && <ConnectionPanel token={token} admin={admin} connection={opened} close={() => setOpenId(null)} notify={notify} changed={replace} edit={() => setEditing(opened)} revoked={() => { replace({ ...opened, revoked: true }); setOpenId(null) }} />}
+    {opened && <ConnectionPanel token={token} admin={admin} connection={opened} close={() => setOpenId(null)} notify={notify} changed={replace} edit={() => setEditing(opened)} duplicate={() => { setOpenId(null); setCopying(opened) }} revoked={() => { replace({ ...opened, revoked: true }); setOpenId(null) }} />}
     {editing && <CreateConnection token={token} editing={editing} close={() => setEditing(null)} created={record => { replace(record); setEditing(null); notify(t('Connection saved: {name}', { name: record.name })) }} />}
+    {copying && <CreateConnection token={token} copying={copying} close={() => setCopying(null)} created={record => { setConnections(current => [...current, record]); setCopying(null); setOpenId(record.id); notify(t('Connection created: {name}', { name: record.name })) }} />}
   </section>
 }
 
@@ -58,12 +60,16 @@ const formValue = (endpoint: Connection['endpoint'], field: FieldSpec) => {
   return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' ? value : field.optional ? '' : field.value
 }
 
-/** Creates a connection, or with `editing` changes one in place (the secret stays unless typed again). */
-export function CreateConnection({ token, close, created, editing }: { token: string; close: () => void; created: (record: Connection) => void; editing?: Connection }) {
-  const [spec, setSpec] = useState<ConnectorSpec | null>(() => editing ? connectors.find(item => item.kind === editing.kind) ?? null : null)
-  const [values, setValues] = useState<Record<string, string | number | boolean>>(() => editing && spec ? Object.fromEntries(spec.fields.map(field => [field.key, formValue(editing.endpoint, field)])) : {})
-  const [name, setName] = useState(editing?.name ?? '')
-  const [tags, setTags] = useState('')
+/**
+ * Creates a connection. With `editing` it changes one in place, and with `copying` it starts
+ * from another one; either way a blank secret keeps (or copies) the one in the vault.
+ */
+export function CreateConnection({ token, close, created, editing, copying }: { token: string; close: () => void; created: (record: Connection) => void; editing?: Connection; copying?: Connection }) {
+  const base = editing ?? copying
+  const [spec, setSpec] = useState<ConnectorSpec | null>(() => base ? connectors.find(item => item.kind === base.kind) ?? null : null)
+  const [values, setValues] = useState<Record<string, string | number | boolean>>(() => base && spec ? Object.fromEntries(spec.fields.map(field => [field.key, formValue(base.endpoint, field)])) : {})
+  const [name, setName] = useState(editing?.name ?? (copying ? t('{name} (copy)', { name: copying.name }) : ''))
+  const [tags, setTags] = useState(copying?.tags.join(', ') ?? '')
   const [secret, setSecret] = useState('')
   const [search, setSearch] = useState('')
   const [error, setError] = useState('')
@@ -83,7 +89,7 @@ export function CreateConnection({ token, close, created, editing }: { token: st
     try {
       created(editing
         ? await post<Connection>(token, `/v1/connections/${editing.id}/edit`, { name: name.trim(), endpoint: endpoint(spec), password: secret })
-        : await post<Connection>(token, '/v1/connections', { kind: spec.kind, name: name.trim(), endpoint: endpoint(spec), password: secret, tags: parseTags(tags) }))
+        : await post<Connection>(token, '/v1/connections', { kind: spec.kind, name: name.trim(), endpoint: endpoint(spec), password: secret, tags: parseTags(tags), ...(copying && !secret && { copy_secret_from: copying.id }) }))
     }
     catch { setError(editing && !secret ? t('The gateway refused the change. If the connection now signs in, type its password.') : t('The gateway refused the connection. Check the address, the port and the required fields.')) }
     finally { setBusy(false) }
@@ -91,7 +97,7 @@ export function CreateConnection({ token, close, created, editing }: { token: st
   const test = async (form: HTMLFormElement | null) => {
     if (!spec || !form?.reportValidity()) return
     setTesting(true); setTested(null)
-    try { setTested(await post<TestResult>(token, '/v1/connections/test', { kind: spec.kind, endpoint: endpoint(spec), password: secret, ...(editing && { connection_id: editing.id }) })) }
+    try { setTested(await post<TestResult>(token, '/v1/connections/test', { kind: spec.kind, endpoint: endpoint(spec), password: secret, ...(base && { connection_id: base.id }) })) }
     catch { setTested({ ok: false, error: t('The gateway could not run the test.') }) }
     finally { setTesting(false) }
   }
@@ -103,7 +109,7 @@ export function CreateConnection({ token, close, created, editing }: { token: st
   const found = connectors.filter(item => `${item.name} ${item.group} ${item.kind}`.toLowerCase().includes(search.trim().toLowerCase()))
   const groups = [...new Set(found.map(item => item.group))]
   const advanced = spec?.fields.filter(field => field.advanced) ?? []
-  return <Modal title={editing ? t('Edit {name}', { name: editing.name }) : spec ? t('New {name} connection', { name: spec.name }) : t('New connection')} onClose={close}>
+  return <Modal title={editing ? t('Edit {name}', { name: editing.name }) : copying ? t('Duplicate {name}', { name: copying.name }) : spec ? t('New {name} connection', { name: spec.name }) : t('New connection')} onClose={close}>
     {!spec ? <div className="modal-body">
       <input className="picker-search" placeholder={t('Search services')} aria-label={t('Search services')} value={search} onChange={event => setSearch(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && found[0]) pick(found[0]) }} />
       {groups.map(group => <section key={group} className="picker-group"><h3>{group}</h3>{found.filter(item => item.group === group).map(item => <button key={item.kind} className="pick" onClick={() => pick(item)}>{item.name}<span>{item.summary}</span></button>)}</section>)}
@@ -117,25 +123,25 @@ export function CreateConnection({ token, close, created, editing }: { token: st
         {spec.secret && (() => {
           const alternative = spec.secret.when && values[spec.secret.when.key] === spec.secret.when.value ? spec.secret.when : null
           const typed = (event: { target: { value: string } }) => { setSecret(event.target.value); setTested(null) }
-          return <label className={`field ${alternative?.multiline ? 'span-2' : ''}`}><span>{alternative?.label ?? spec.secret.label}{(spec.secret.optional || editing) && <em> {t('optional')}</em>}</span>
+          return <label className={`field ${alternative?.multiline ? 'span-2' : ''}`}><span>{alternative?.label ?? spec.secret.label}{(spec.secret.optional || base) && <em> {t('optional')}</em>}</span>
             {alternative?.multiline
-              ? <textarea className="code" required={!editing} rows={6} spellCheck={false} autoComplete="off" value={secret} onChange={typed} />
-              : <input required={!spec.secret.optional && !editing} type="password" autoComplete="new-password" placeholder={editing ? '••••••••' : undefined} value={secret} onChange={typed} />}
-            <small>{editing ? t('Leave blank to keep the one in the vault.') : t('Goes to the vault and is not shown again.')}</small></label>
+              ? <textarea className="code" required={!base} rows={6} spellCheck={false} autoComplete="off" value={secret} onChange={typed} />
+              : <input required={!spec.secret.optional && !base} type="password" autoComplete="new-password" placeholder={base ? '••••••••' : undefined} value={secret} onChange={typed} />}
+            <small>{editing ? t('Leave blank to keep the one in the vault.') : copying ? t('Leave blank to copy the one from {name}.', { name: copying.name }) : t('Goes to the vault and is not shown again.')}</small></label>
         })()}
       </div>
       {advanced.length > 0 && <details className="advanced"><summary>{t('Advanced options')}</summary><div className="grid-2">{advanced.map(input)}</div></details>}
       <TestOutcome result={tested} />
       {error && <p role="alert" className="form-error">{error}</p>}
-      <footer className="modal-foot"><button type="button" className="button ghost" onClick={() => editing ? close() : setSpec(null)}>{editing ? t('Cancel') : t('Back')}</button><button type="button" className="button" disabled={testing} onClick={event => void test(event.currentTarget.form)}>{testing ? t('Testing…') : t('Test connection')}</button><button className="button primary" disabled={busy}>{busy ? (editing ? t('Saving…') : t('Creating…')) : editing ? t('Save changes') : t('Create connection')}</button></footer>
+      <footer className="modal-foot"><button type="button" className="button ghost" onClick={() => base ? close() : setSpec(null)}>{base ? t('Cancel') : t('Back')}</button><button type="button" className="button" disabled={testing} onClick={event => void test(event.currentTarget.form)}>{testing ? t('Testing…') : t('Test connection')}</button><button className="button primary" disabled={busy}>{busy ? (editing ? t('Saving…') : t('Creating…')) : editing ? t('Save changes') : t('Create connection')}</button></footer>
     </form>}
   </Modal>
 }
 
-type PanelProps = { token: string; admin: boolean; connection: Connection; close: () => void; notify: (message: string) => void; changed: (record: Connection) => void; edit: () => void; revoked: () => void }
+type PanelProps = { token: string; admin: boolean; connection: Connection; close: () => void; notify: (message: string) => void; changed: (record: Connection) => void; edit: () => void; duplicate: () => void; revoked: () => void }
 type Tab = 'commands' | 'variables' | 'access'
 
-function ConnectionPanel({ token, admin, connection, close, notify, changed, edit, revoked }: PanelProps) {
+function ConnectionPanel({ token, admin, connection, close, notify, changed, edit, duplicate, revoked }: PanelProps) {
   const [tab, setTab] = useState<Tab>('commands')
   const [variables, setVariables] = useState<VariableView[]>([])
   const [variable, setVariable] = useState({ name: '', value: '' })
@@ -198,7 +204,7 @@ function ConnectionPanel({ token, admin, connection, close, notify, changed, edi
         <p className="muted">{connectorName(connection.kind)}</p><h2>{connection.name}</h2><p className="muted">{destination(connection.endpoint)}</p>
         {admin ? <input className="tag-input" aria-label={t('Connection tags')} placeholder={t('Tags (dev, staging, production…)')} value={tags} onChange={event => setTags(event.target.value)} onBlur={() => { const next = parseTags(tags); setTags(next.join(', ')); if (next.join() !== connection.tags.join()) void settings({ tags: next }, t('Tags saved.')) }} onKeyDown={event => { if (event.key === 'Enter') (event.target as HTMLInputElement).blur() }} />
           : connection.tags.length > 0 && <p className="tags">{connection.tags.map(tag => <span key={tag} className="tag">{tag}</span>)}</p>}
-      </div><div className="drawer-tools">{admin && <button className="button small" onClick={edit}>{t('Edit')}</button>}<button className="close" onClick={close} aria-label={t('Close')}>×</button></div></header>
+      </div><div className="drawer-tools">{admin && <><button className="button small" onClick={duplicate}>{t('Duplicate')}</button><button className="button small" onClick={edit}>{t('Edit')}</button></>}<button className="close" onClick={close} aria-label={t('Close')}>×</button></div></header>
       <div className="tabs tabs-inline" role="tablist">{tabs.map(([id, title]) => <button key={id} role="tab" aria-selected={tab === id} className={`tab ${tab === id ? 'active' : ''}`} onClick={() => setTab(id)}>{title}</button>)}</div>
       <div className="drawer-body">
         {tab === 'commands' && <CommandRules token={token} admin={admin} connection={connection} notify={notify} />}

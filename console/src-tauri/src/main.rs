@@ -8,6 +8,7 @@ use serde::Deserialize;
 use std::{
     collections::HashSet,
     fs,
+    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::Mutex,
@@ -138,22 +139,50 @@ fn revive(app: &AppHandle, paths: &Paths) {
     }
 }
 
-fn paths(app: &AppHandle) -> Result<Paths, String> {
-    let root = app
+/// Heimdall's own folder: `%LOCALAPPDATA%\Heimdall` on Windows, `~/.local/share/heimdall`
+/// on Linux. Up to 1.0.0-rc.3 the data lived under the app id instead.
+fn data_root(app: &AppHandle) -> Result<PathBuf, String> {
+    let base = app
         .path()
-        .app_local_data_dir()
+        .local_data_dir()
         .map_err(|e| format!("diretório de dados indisponível: {e}"))?;
-    // Before the rename to Heimdall the app id was dev.sentry.gateway.console.
-    if !root.exists() {
-        if let Some(legacy) = root
-            .parent()
-            .map(|parent| parent.join("dev.sentry.gateway.console"))
-        {
-            if legacy.is_dir() {
-                fs::rename(&legacy, &root).map_err(|e| format!("migrar dados do Sentry: {e}"))?;
-            }
-        }
+    Ok(base.join(if cfg!(windows) {
+        "Heimdall"
+    } else {
+        "heimdall"
+    }))
+}
+
+/// Moves the data of an earlier version into `root`, once: the first legacy folder found
+/// wins, and nothing happens when `root` already exists.
+fn migrate(root: &Path, legacy: &[PathBuf]) -> std::io::Result<()> {
+    if root.exists() {
+        return Ok(());
     }
+    let Some(old) = legacy.iter().find(|dir| dir.is_dir()) else {
+        return Ok(());
+    };
+    if let Some(parent) = root.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(old, root)
+}
+
+fn paths(app: &AppHandle) -> Result<Paths, String> {
+    let root = data_root(app)?;
+    // Folders of earlier versions: the app id (dev.heimdall.gateway.console), and before the
+    // rename to Heimdall, dev.sentry.gateway.console.
+    let mut legacy: Vec<PathBuf> = app.path().app_local_data_dir().into_iter().collect();
+    legacy.extend(
+        root.parent()
+            .map(|parent| parent.join("dev.sentry.gateway.console")),
+    );
+    migrate(&root, &legacy).map_err(|e| {
+        format!(
+            "mover os dados para {}: {e}. Feche o Heimdall (inclusive o gateway antigo) e abra de novo.",
+            root.display()
+        )
+    })?;
     let bin = std::env::current_exe()
         .map_err(|e| e.to_string())?
         .parent()
@@ -513,11 +542,28 @@ fn set_status(app: &AppHandle, text: &str) {
     }
 }
 
+/// The console address with a stamp of the bundled build. The webview cache outlives an
+/// uninstall, so a new stamp keeps an index.html cached by an older version from loading.
+fn console_url(app: &AppHandle) -> String {
+    let stamp = app
+        .path()
+        .resource_dir()
+        .ok()
+        .and_then(|dir| fs::read(dir.join("console").join("index.html")).ok())
+        .map(|page| {
+            let mut hasher = DefaultHasher::new();
+            page.hash(&mut hasher);
+            format!("{:016x}", hasher.finish())
+        })
+        .unwrap_or_default();
+    format!("{CONSOLE}?build={stamp}")
+}
+
 /// Open (or focus) the console, optionally on one request's drawer.
 fn show_console(app: &AppHandle, request: Option<&str>) {
     let url = match request {
-        Some(id) => format!("{CONSOLE}#request={id}"),
-        None => CONSOLE.to_owned(),
+        Some(id) => format!("{}#request={id}", console_url(app)),
+        None => console_url(app),
     };
     if let Some(window) = app.get_webview_window("main") {
         if request.is_some() {
@@ -530,10 +576,9 @@ fn show_console(app: &AppHandle, request: Option<&str>) {
         let _ = window.set_focus();
         return;
     }
-    let token = app
-        .path()
-        .app_local_data_dir()
-        .ok()
+    let root = data_root(app).ok();
+    let token = root
+        .as_ref()
         .and_then(|root| fs::read_to_string(root.join("operator.token")).ok())
         .unwrap_or_default();
     // Sign the console in with the desktop operator token, on the gateway origin only.
@@ -549,7 +594,12 @@ fn show_console(app: &AppHandle, request: Option<&str>) {
     let app = app.clone();
     // Window creation must not block the tray thread.
     let _ = app.clone().run_on_main_thread(move || {
-        if let Ok(window) = WebviewWindowBuilder::new(&app, "main", WebviewUrl::External(url))
+        let mut builder = WebviewWindowBuilder::new(&app, "main", WebviewUrl::External(url));
+        // The webview profile lives with the rest of the data, not in a folder named after the app id.
+        if let Some(root) = root {
+            builder = builder.data_directory(root);
+        }
+        if let Ok(window) = builder
             .title("Heimdall")
             .inner_size(1380.0, 900.0)
             .min_inner_size(900.0, 650.0)
@@ -596,5 +646,40 @@ fn paint_title_bar(hwnd: *mut std::ffi::c_void) {
                 size_of::<u32>() as u32,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::migrate;
+    use std::fs;
+
+    #[test]
+    fn migration_moves_the_first_legacy_folder_once() {
+        let base = std::env::temp_dir().join(format!("heimdall-migrate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (app_id, sentry, root) = (
+            base.join("dev.heimdall.gateway.console"),
+            base.join("dev.sentry.gateway.console"),
+            base.join("Heimdall"),
+        );
+        fs::create_dir_all(app_id.join("data")).unwrap();
+        fs::write(app_id.join("master.key"), b"key").unwrap();
+        fs::create_dir_all(&sentry).unwrap();
+        let legacy = [app_id.clone(), sentry.clone()];
+
+        migrate(&root, &legacy).unwrap();
+        assert_eq!(fs::read(root.join("master.key")).unwrap(), b"key");
+        assert!(root.join("data").is_dir());
+        assert!(!app_id.exists());
+        // Already migrated: the older folder stays where it is.
+        migrate(&root, &legacy).unwrap();
+        assert!(sentry.is_dir());
+
+        // Fresh install: nothing to move, nothing created.
+        let fresh = base.join("fresh");
+        migrate(&fresh, &[base.join("missing")]).unwrap();
+        assert!(!fresh.exists());
+        fs::remove_dir_all(&base).unwrap();
     }
 }
