@@ -5,6 +5,7 @@ import { Onboarding } from './Onboarding'
 import { RequestDrawer } from './RequestDrawer'
 import { Requests } from './Requests'
 import { Settings } from './Settings'
+import { UpdateNotice } from './Updates'
 import { t } from './i18n'
 import { ConfirmHost, Icon } from './ui'
 import './App.css'
@@ -128,6 +129,7 @@ function App() {
       <nav aria-label={t('Main navigation')}>{nav.map(item => <button key={item.id} className={`nav ${view === item.id ? 'active' : ''}`} data-tip={item.count ? `${item.title} · ${t('{count} waiting', { count: item.count })}` : item.title} aria-current={view === item.id ? 'page' : undefined} onClick={() => setView(item.id)}>
         <Icon name={item.icon} /><span className="nav-label">{item.title}</span>{item.count ? <span className="nav-count" aria-label={t('{count} waiting', { count: item.count })}>{item.count}</span> : null}
       </button>)}</nav>
+      <UpdateNotice token={token} admin={admin} />
       <button className="nav nav-toggle" data-tip={`${t('Expand menu')} (${SHORTCUT})`} aria-expanded={!collapsed} onClick={toggleRail}><Icon name={collapsed ? 'expand' : 'collapse'} /><span className="nav-label">{collapsed ? t('Expand menu') : t('Collapse menu')}</span><kbd className="nav-kbd">{SHORTCUT}</kbd></button>
       <button className="nav" data-tip={t('Sign out')} onClick={signOut}><Icon name="logout" /><span className="nav-label">{t('Sign out')}</span></button>
     </aside>

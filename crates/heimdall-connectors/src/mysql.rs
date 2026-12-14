@@ -29,7 +29,7 @@ impl MySqlEndpoint {
     pub fn valid(&self) -> bool {
         crate::valid_host(&self.host)
             && self.port != 0
-            && identifier(&self.database)
+            && (self.database.is_empty() || identifier(&self.database))
             && !self.username.is_empty()
             && self.username.len() <= 128
             && self
@@ -211,7 +211,7 @@ pub(crate) async fn connect_detailed(
         .tcp_port(endpoint.port)
         .user(Some(endpoint.username.clone()))
         .pass(Some(password.to_owned()))
-        .db_name(Some(endpoint.database.clone()))
+        .db_name((!endpoint.database.is_empty()).then(|| endpoint.database.clone()))
         .ssl_opts(ssl);
     timeout(Duration::from_secs(5), Conn::new(opts))
         .await

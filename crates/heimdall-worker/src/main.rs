@@ -879,7 +879,10 @@ async fn test_target(
         "graphql" => answered(
             graphql::test_connection(parse(endpoint, GraphQlEndpoint::valid)?, owned()).await,
         ),
-        _ => Err("Este tipo de conexão ainda não tem teste.".into()),
+        // MongoDB, Redis, Memcached, Elasticsearch, OpenSearch, HTTP, SOAP and gRPC.
+        _ => heimdall_connectors::command::probe(kind, endpoint, owned())
+            .await
+            .unwrap_or_else(|| Err("Este tipo de conexão ainda não tem teste.".into())),
     }
 }
 
@@ -899,10 +902,13 @@ async fn test_postgres(target: PgTarget, password: &str) -> Result<(), String> {
     config
         .host(&target.host)
         .port(target.port)
-        .dbname(&target.database)
         .user(&target.username)
         .password(password)
         .connect_timeout(Duration::from_secs(5));
+    // Empty: the server's default (the login's own database); commands may name another.
+    if !target.database.is_empty() {
+        config.dbname(&target.database);
+    }
     let client = timeout(
         Duration::from_secs(8),
         heimdall_connectors::pg_connect(&mut config, target.ssl_mode.as_deref()),

@@ -48,6 +48,8 @@ export function destination(endpoint: Connection['endpoint']) {
   if (typeof value.path === 'string' && !('host' in value)) return value.path.length > 48 ? `…/${value.path.split(/[\\/]/).slice(-2).join('/')}` : value.path
   const base = `${value.host}:${value.port}`
   if (typeof value.scheme === 'string') return `${value.scheme}://${base}${value.base_path ?? ''}`
+  // An empty database: a multi-database connection.
+  if (value.database === '') return `${base} · ${t('all databases')}`
   const place = value.database ?? value.keyspace ?? value.service ?? value.path ?? value.root
   return place ? `${base}/${String(place).replace(/^\//, '')}` : base
 }

@@ -91,7 +91,8 @@ impl PgEndpoint {
                 })
         }
         field(&self.host)
-            && field(&self.database)
+            // Empty: a multi-database connection (each command may name its database).
+            && (self.database.is_empty() || field(&self.database))
             && field(&self.username)
             && self.port != 0
             && self
@@ -1368,6 +1369,21 @@ impl Store {
             .map_err(|_| StoreError::Unavailable)?;
         let bearer = String::from_utf8(cleartext.to_vec()).map_err(|_| StoreError::Unavailable)?;
         Ok((endpoint, Zeroizing::new(bearer)))
+    }
+
+    /// SQLite has no server to reach: the test is the same path check commands get (inside the
+    /// allowed folder, an existing SQLite file, not Heimdall's own database).
+    pub fn test_sqlite(&self, endpoint: serde_json::Value) -> Result<(), String> {
+        let root = std::env::var("HEIMDALL_SQLITE_ALLOWED_ROOT")
+            .map_err(|_| "Nenhuma pasta liberada para SQLite neste Heimdall.".to_owned())?;
+        let endpoint: SqliteEndpoint = serde_json::from_value(endpoint)
+            .map_err(|_| "Campos da conexão inválidos.".to_owned())?;
+        if !std::path::Path::new(&endpoint.path).is_file() {
+            return Err("O arquivo não existe.".into());
+        }
+        validate_sqlite_path(&endpoint, std::path::Path::new(&root), self.db.path())
+            .map(|_| ())
+            .map_err(|_| "O arquivo está fora da pasta liberada ou não é um banco SQLite.".into())
     }
 
     /// Kind, endpoint and decrypted secret of a live connection, for a reachability test.

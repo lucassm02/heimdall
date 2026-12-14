@@ -30,7 +30,7 @@ Weigh the connection's tags (production versus staging), table size, locks, tran
 Never understate the risk to get approval faster: the operator sees the exact command. Split risky work into small steps, and read before you write (for example, count the rows an UPDATE will touch first). If the operator denies a command, stop and ask the user; do not resend it reworded.
 
 Flow:
-1. heimdall_list_connections to pick the connection and see the command fields of its kind.
+1. heimdall_list_connections to pick the connection and see the command fields of its kind. A database connection whose endpoint has an empty database is a multi-database connection: set the command's database field to the database to run in (for example, first list the databases: SELECT name FROM sys.databases on SQL Server, SHOW DATABASES on MySQL, SELECT datname FROM pg_database on PostgreSQL, {\"listDatabases\": 1} on MongoDB). A connection with a database set runs only there; leave database out.
 2. heimdall_run_command. It returns at once with the request ID, usually in state awaiting_approval.
 3. heimdall_wait_request with that ID. It holds the call open while the operator decides and the command runs, and returns when the request finishes or after wait_seconds. If it answers waiting: true, call heimdall_wait_request again with the same ID, and keep calling it until waiting is false. Waiting is normal: the operator approves in the Heimdall panel, outside this conversation.
 4. completed: read the rows with heimdall_get_result_page. denied: stop and ask the user how to proceed. failed or cancelled: report it.

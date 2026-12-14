@@ -114,6 +114,66 @@ pub fn control_routes() -> Router<AppState> {
         .merge(crate::wsl::routes())
         .merge(crate::mcp::routes())
         .route("/v1/control/restart", post(restart))
+        .route("/v1/updates", get(update_status))
+        .route("/v1/updates/check", post(check_updates))
+        .route("/v1/updates/download", post(download_update))
+        .route("/v1/updates/install", post(install_update))
+        .route("/v1/updates/seen", post(updates_seen))
+}
+
+async fn update_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<crate::updates::Status>, ApiError> {
+    principal(&state, &headers).await?;
+    Ok(Json(crate::updates::status()))
+}
+
+async fn check_updates(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<crate::updates::Status>, ApiError> {
+    administrator(&state, &headers).await?;
+    crate::updates::check().await;
+    Ok(Json(crate::updates::status()))
+}
+
+#[derive(Deserialize)]
+struct DownloadUpdate {
+    #[serde(default)]
+    language: String,
+}
+
+async fn download_update(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<DownloadUpdate>,
+) -> Result<Json<crate::updates::Status>, ApiError> {
+    administrator(&state, &headers).await?;
+    crate::updates::download(&body.language)
+        .await
+        .map_err(|_| ApiError::invalid())?;
+    Ok(Json(crate::updates::status()))
+}
+
+async fn install_update(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<crate::updates::Status>, ApiError> {
+    administrator(&state, &headers).await?;
+    crate::updates::install()
+        .await
+        .map_err(|_| ApiError::invalid())?;
+    Ok(Json(crate::updates::status()))
+}
+
+async fn updates_seen(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    principal(&state, &headers).await?;
+    crate::updates::seen();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Serialize)]
@@ -1057,6 +1117,16 @@ async fn probe(
     endpoint: Value,
     secret: Zeroizing<String>,
 ) -> Result<Json<TestResponse>, ApiError> {
+    if kind == "sqlite" {
+        let result = run(state.store.clone(), move |store| {
+            Ok(store.test_sqlite(endpoint))
+        })
+        .await?;
+        return Ok(Json(TestResponse {
+            ok: result.is_ok(),
+            error: result.err(),
+        }));
+    }
     let result = state
         .worker
         .lock()

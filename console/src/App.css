@@ -341,3 +341,17 @@ textarea.code { font-size: 12px; line-height: 1.55; width: 100%; resize: vertica
 .confirm .field b { color: var(--ink); }
 .confirm .field input { width: 100%; }
 .confirm-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 20px; border-top: 1px solid var(--line); background: var(--surface); }
+
+/* Update notice in the menu and its dialog. */
+.nav-update { color: var(--ink); margin-top: auto; }
+.nav-update ~ .nav-toggle { margin-top: 0; }
+a.button { text-decoration: none; }
+.nav-update.quiet { color: var(--muted); }
+.update-dot { width: 8px; height: 8px; margin: 0 4px; border-radius: 50%; background: var(--go); flex: none; }
+.nav-update.quiet .update-dot { background: var(--muted); }
+.release-notes { max-height: 46vh; overflow: auto; font-size: 13.5px; line-height: 1.55; }
+.release-notes h3 { font-size: 13.5px; margin: 12px 0 4px; }
+.release-notes ul { margin: 4px 0; padding-left: 18px; }
+.release-notes p { margin: 6px 0; }
+.update-progress { display: grid; gap: 6px; font-size: 13px; color: var(--muted); }
+.update-progress progress { width: 100%; accent-color: var(--go); }

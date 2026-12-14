@@ -36,10 +36,20 @@ pub struct MongoEndpoint {
 }
 
 impl MongoEndpoint {
+    /// The database commands run in; a multi-database connection (none set) uses `admin`,
+    /// where listDatabases and the other server-wide commands live.
+    pub fn database_or_admin(&self) -> &str {
+        if self.database.is_empty() {
+            "admin"
+        } else {
+            &self.database
+        }
+    }
+
     pub fn valid(&self) -> bool {
         crate::valid_host(&self.host)
             && self.port != 0
-            && identifier(&self.database)
+            && (self.database.is_empty() || identifier(&self.database))
             && !self.username.is_empty()
             && self.username.len() <= 128
             && self.auth_source.as_deref().is_none_or(identifier)
@@ -74,7 +84,7 @@ impl MongoEndpoint {
                 .source(
                     self.auth_source
                         .clone()
-                        .unwrap_or_else(|| self.database.clone()),
+                        .unwrap_or_else(|| self.database_or_admin().to_owned()),
                 )
                 .build(),
         );
@@ -336,7 +346,7 @@ pub async fn execute(
     options.connect_timeout = Some(max_time.min(Duration::from_secs(2)));
     let client = Client::with_options(options).map_err(|_| ReadOutcome::Failed)?;
     let collection = client
-        .database(&job.endpoint.database)
+        .database(job.endpoint.database_or_admin())
         .collection::<Document>(&job.template.collection);
     let filters = filter(&job.template, &job.parameters).ok_or(ReadOutcome::Failed)?;
     let mut cursor = if let Some(stages) = pipeline(&job.template, filters.clone()) {

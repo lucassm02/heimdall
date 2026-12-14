@@ -4,6 +4,11 @@ name: Desktop builds
 # or let the release workflow call it.
 on:
   workflow_dispatch:
+    inputs:
+      release:
+        description: Exact version this build is released as (for example 1.0.0-rc.5); the update check compares against it
+        required: false
+        type: string
   workflow_call:
     inputs:
       version:
@@ -91,6 +96,7 @@ jobs:
       - name: Build gateway and worker
         env:
           OPENSSL_SRC_PERL: ${{ matrix.perl }}
+          HEIMDALL_RELEASE: ${{ inputs.release || inputs.version }}
         run: cargo build --release --locked -p heimdall-service -p heimdall-worker
       - name: Stage bundled binaries
         run: |

@@ -14,6 +14,7 @@ pub mod risk;
 pub mod simulation;
 pub mod stdio;
 pub mod store;
+pub mod updates;
 pub mod variables;
 pub mod vault;
 #[cfg(windows)]

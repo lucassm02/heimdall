@@ -42,7 +42,7 @@ impl SqlServerEndpoint {
                 )
             })
             && self.port != 0
-            && identifier(&self.database)
+            && (self.database.is_empty() || identifier(&self.database))
             && !self.username.is_empty()
             && self.username.len() <= 128
     }
@@ -230,7 +230,10 @@ pub(crate) async fn connect_detailed(
     let mut config = Config::new();
     config.host(&endpoint.host);
     config.port(endpoint.port);
-    config.database(&endpoint.database);
+    // Empty: the login's default database; commands then name the one they want.
+    if !endpoint.database.is_empty() {
+        config.database(&endpoint.database);
+    }
     config.authentication(AuthMethod::sql_server(&endpoint.username, password));
     config.encryption(match endpoint.encryption.as_deref() {
         Some("strict") => EncryptionLevel::Strict,

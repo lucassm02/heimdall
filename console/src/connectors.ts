@@ -23,7 +23,7 @@ const mysqlOptions: FieldSpec[] = [
 ]
 const sql = (kind: string, name: string, portValue: number, summary: string, advanced: FieldSpec[] = []): ConnectorSpec => ({
   kind, name, group: t('Relational databases'), summary,
-  fields: [host(), port(portValue), text('database', t('Database')), text('username', t('User')), ...advanced],
+  fields: [host(), port(portValue), text('database', t('Database'), '', { optional: true, hint: t('Empty: one login for every database it can reach; each command names its database.') }), text('username', t('User')), ...advanced],
   secret: { label: t('Password') },
 })
 const sqlServerOptions: FieldSpec[] = [
@@ -51,8 +51,8 @@ export const connectors: ConnectorSpec[] = [
   sql('sql_server', 'SQL Server', 1433, t('Any T-SQL, with server-side cancellation.'), sqlServerOptions),
   { kind: 'oracle', name: 'Oracle', group: t('Relational databases'), summary: t('Any SQL or PL/SQL in a service.'), fields: [host(), port(1521), text('service', t('Service')), text('schema', t('Schema')), text('username', t('User'))], secret: { label: t('Password') } },
   { kind: 'sqlite', name: 'SQLite', group: t('Relational databases'), summary: t('A local file inside the allowed folder, read and write.'), fields: [text('path', t('Absolute file path'), '', { hint: t('Must be inside the file root the gateway allows.') })] },
-  { kind: 'mongo', name: 'MongoDB', group: t('NoSQL and search'), summary: t('Any database command (find, aggregate, update…).'), fields: [host(), port(27017), text('database', t('Database')), text('username', t('User')),
-    text('auth_source', t('Authentication database'), '', { optional: true, advanced: true, hint: t('Where the user is defined, often admin. Empty uses the database above.') }),
+  { kind: 'mongo', name: 'MongoDB', group: t('NoSQL and search'), summary: t('Any database command (find, aggregate, update…).'), fields: [host(), port(27017), text('database', t('Database'), '', { optional: true, hint: t('Empty: one login for every database it can reach; each command names its database.') }), text('username', t('User')),
+    text('auth_source', t('Authentication database'), '', { optional: true, advanced: true, hint: t('Where the user is defined, often admin. Empty uses the database above, or admin when there is none.') }),
     text('replica_set', t('Replica set'), '', { optional: true, advanced: true, hint: t('Name of the replica set, to find its members. Empty talks only to this address.') }),
     { key: 'tls', label: t('Use TLS'), type: 'checkbox', value: false, advanced: true, hint: t('Needed for MongoDB Atlas and most managed services.') }], secret: { label: t('Password') } },
   { kind: 'cassandra', name: 'Cassandra', group: t('NoSQL and search'), summary: t('Any CQL in a keyspace.'), fields: [host(), port(9042), text('keyspace', t('Keyspace')), text('username', t('User'), '', { optional: true }),

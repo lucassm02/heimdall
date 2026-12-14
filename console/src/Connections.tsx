@@ -79,7 +79,7 @@ export function CreateConnection({ token, close, created, editing, copying }: { 
   const pick = (item: ConnectorSpec) => { setSpec(item); setValues(Object.fromEntries(item.fields.map(field => [field.key, field.value]))); setError(''); setTested(null) }
   const endpoint = (item: ConnectorSpec) => Object.fromEntries(item.fields.map(field => {
     const value = values[field.key]
-    return [field.key, field.type === 'number' ? Number(value) : field.optional && value === '' ? null : value]
+    return [field.key, field.type === 'number' ? Number(value) : field.optional && value === '' && field.key !== 'database' ? null : value]
   }))
   const change = (key: string, value: string | boolean) => { setValues({ ...values, [key]: value }); setTested(null) }
   const submit = async (event: FormEvent) => {

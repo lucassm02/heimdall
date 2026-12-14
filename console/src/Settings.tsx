@@ -4,6 +4,7 @@ import { short } from './format'
 import { lang, languages, setLang, t } from './i18n'
 import { confirmAction } from './confirm'
 import { Copy, Snippet } from './ui'
+import { UpdateSettings } from './Updates'
 
 const gateway = () => window.location.port === '5173' ? 'http://127.0.0.1:47821' : window.location.origin
 const placeholder = t('PASTE_TOKEN')
@@ -221,6 +222,7 @@ export function Settings({ token, admin, openGuide, notify, sessionEnded }: Prop
   return <section className="page settings" aria-labelledby="settings-title">
     <header className="page-head"><div><h1 id="settings-title">{t('Settings')}</h1></div><button className="button ghost" onClick={openGuide}>{t('Open setup guide')}</button></header>
 
+    <UpdateSettings token={token} admin={admin} />
     <section className="block" aria-labelledby="s-language"><div className="block-head"><h2 id="s-language">{t('Language')}</h2><p>{t('The console language on this computer.')}</p></div>
       <div className="segmented" role="radiogroup" aria-label={t('Language')}>{languages.map(([id, title]) => <button key={id} role="radio" lang={id} aria-checked={lang === id} className={lang === id ? 'on' : ''} onClick={() => setLang(id)}>{title}</button>)}</div>
     </section>

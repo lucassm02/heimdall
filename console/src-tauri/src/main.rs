@@ -2,7 +2,8 @@
 
 //! Desktop shell: runs the bundled gateway for the current user, keeps a tray
 //! icon, and raises native notifications for requests that need an operator.
-//! The webview loads the gateway's own console; it gets no Tauri IPC.
+//! The webview loads the gateway's own console; it gets no Tauri IPC. Updates go through the
+//! gateway too: it checks and verifies the installer, this app only runs it.
 
 use serde::Deserialize;
 use std::{
@@ -51,6 +52,18 @@ struct RequestView {
     operation_name: String,
     connection_name: String,
     purpose: String,
+}
+
+#[derive(Deserialize)]
+struct UpdateView {
+    phase: String,
+    installer: Option<String>,
+    latest: Option<UpdateRelease>,
+}
+
+#[derive(Deserialize)]
+struct UpdateRelease {
+    version: String,
 }
 
 #[derive(Deserialize)]
@@ -249,6 +262,12 @@ fn command(paths: &Paths, args: &[&str]) -> Command {
         .env("HEIMDALL_CONSOLE_DIR", &paths.console)
         .env("HEIMDALL_SUPERVISED", "1")
         .stdin(Stdio::null());
+    // What this app can install when the gateway finds an update.
+    if cfg!(windows) {
+        command.env("HEIMDALL_UPDATE_PACKAGE", "msi");
+    } else if std::env::var_os("APPIMAGE").is_some() {
+        command.env("HEIMDALL_UPDATE_PACKAGE", "appimage");
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -350,8 +369,33 @@ fn watch(app: &AppHandle, paths: &Paths, token: &str) {
     let mut token = token.to_owned();
     let mut seen = HashSet::new();
     let mut shown: Option<String> = None;
+    let mut announced: Option<String> = None;
     loop {
         revive(app, paths);
+        if let Ok(update) = get_json::<UpdateView>(&token, "/v1/updates") {
+            let version = update.latest.map(|latest| latest.version);
+            if update.phase == "available" && version.is_some() && announced != version {
+                notify(
+                    app,
+                    &format!(
+                        "Heimdall {} disponível",
+                        version.as_deref().unwrap_or_default()
+                    ),
+                    "Abra o Heimdall para ver as novidades e atualizar.",
+                    None,
+                );
+                announced = version;
+            }
+            // The operator confirmed in the console and the gateway checked the file again.
+            if update.phase == "installing" {
+                if let Some(installer) = update.installer {
+                    match run_installer(Path::new(&installer)) {
+                        Ok(()) => app.exit(0),
+                        Err(error) => notify(app, "A atualização não começou", &error, None),
+                    }
+                }
+            }
+        }
         match (fetch(&token, "awaiting_approval"), fetch(&token, "failed")) {
             (Ok(pending), Ok(failed)) => {
                 for request in &pending {
@@ -403,6 +447,46 @@ fn watch(app: &AppHandle, paths: &Paths, token: &str) {
         }
         thread::sleep(POLL);
     }
+}
+
+fn get_json<T: serde::de::DeserializeOwned>(token: &str, path: &str) -> Result<T, String> {
+    ureq::get(format!("{ORIGIN}{path}"))
+        .header("Authorization", format!("Bearer {token}"))
+        .call()
+        .and_then(|mut response| response.body_mut().read_json())
+        .map_err(|e| e.to_string())
+}
+
+/// Starts the verified installer; the caller exits so it can replace the running files.
+/// Windows: the MSI upgrades in place and opens Heimdall again (AUTOLAUNCHAPP). Linux: the
+/// new AppImage takes the old one's place and starts once this one has closed.
+fn run_installer(installer: &Path) -> Result<(), String> {
+    if cfg!(windows) {
+        Command::new("msiexec")
+            .arg("/i")
+            .arg(installer)
+            .args(["/passive", "AUTOLAUNCHAPP=True"])
+            .spawn()
+            .map_err(|e| format!("msiexec: {e}"))?;
+        return Ok(());
+    }
+    let current = PathBuf::from(std::env::var_os("APPIMAGE").ok_or("não é um AppImage")?);
+    let staged = current.with_extension("new");
+    fs::copy(installer, &staged).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+    }
+    fs::rename(&staged, &current).map_err(|e| e.to_string())?;
+    // Single-instance would hand a launch made now to this process, which is exiting.
+    Command::new("sh")
+        .args(["-c", "sleep 2; exec \"$0\"", &current.to_string_lossy()])
+        .stdin(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn fetch(token: &str, state: &str) -> Result<Vec<RequestView>, String> {

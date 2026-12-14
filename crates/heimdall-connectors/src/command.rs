@@ -36,9 +36,11 @@ enum Field {
 fn shape(kind: &str) -> Option<&'static [(&'static str, Field, bool)]> {
     use Field::*;
     Some(match kind {
-        "postgres" | "sql_server" | "mysql" | "mariadb" | "oracle" | "sqlite" | "cassandra" => {
-            &[("statement", Text, true)]
+        // `database` picks the database on a connection made without one.
+        "postgres" | "sql_server" | "mysql" | "mariadb" => {
+            &[("statement", Text, true), ("database", Text, false)]
         }
+        "oracle" | "sqlite" | "cassandra" => &[("statement", Text, true)],
         "http" | "elasticsearch" | "opensearch" => &[
             ("method", Text, true),
             ("path", Text, true),
@@ -54,7 +56,7 @@ fn shape(kind: &str) -> Option<&'static [(&'static str, Field, bool)]> {
         "graphql" => &[("query", Text, true), ("variables", Object, false)],
         "soap" => &[("action", Text, false), ("envelope", Text, true)],
         "grpc" => &[("method", Text, true), ("message_base64", Text, true)],
-        "mongo" => &[("command", Object, true)],
+        "mongo" => &[("command", Object, true), ("database", Text, false)],
         "redis" => &[("args", Strings, true)],
         "memcached" => &[("command", Text, true), ("data", Text, false)],
         "dynamodb" | "sqs" => &[("action", Text, true), ("payload", Object, true)],
@@ -209,10 +211,11 @@ fn endpoint<T: for<'de> Deserialize<'de>>(value: &Value) -> Result<T, CommandErr
 }
 
 /// Runs the command until it finishes, the deadline passes or the operator cancels.
-pub async fn run(job: CommandJob, mut cancel: watch::Receiver<bool>) -> Rows {
+pub async fn run(mut job: CommandJob, mut cancel: watch::Receiver<bool>) -> Rows {
     if !valid(&job.kind, &job.command) {
         return fail("Comando com formato inválido para este tipo de conexão.");
     }
+    scope(&job.kind, &mut job.endpoint, &job.command)?;
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
@@ -234,6 +237,99 @@ pub async fn run(job: CommandJob, mut cancel: watch::Receiver<bool>) -> Rows {
     tokio::select! {
         result = timeout_at(deadline, dispatch(job, deadline)) => result.unwrap_or_else(|_| fail("Tempo esgotado.")),
         _ = wait_cancel(&mut cancel) => Err(CommandError::Cancelled),
+    }
+}
+
+/// A connection made without a database reaches every database its login can: the command's
+/// `database` picks one. A connection with a database runs only there.
+fn scope(kind: &str, endpoint: &mut Value, command: &Value) -> Result<(), CommandError> {
+    let Some(wanted) = field(command, "database").filter(|name| !name.trim().is_empty()) else {
+        return Ok(());
+    };
+    match endpoint.get("database").and_then(Value::as_str).unwrap_or("") {
+        "" => {
+            // The login still lives where it did: MongoDB users of a multi-database
+            // connection authenticate against admin unless told otherwise.
+            if kind == "mongo" && endpoint.get("auth_source").is_none_or(Value::is_null) {
+                endpoint["auth_source"] = json!("admin");
+            }
+            endpoint["database"] = json!(wanted);
+            Ok(())
+        }
+        fixed if fixed == wanted => Ok(()),
+        fixed => Err(CommandError::Failed(format!(
+            "Esta conexão só acessa o banco {fixed}. Para escolher o banco em cada comando, use uma conexão cadastrada sem banco."
+        ))),
+    }
+}
+
+/// Connection test for the kinds without a dedicated one: a harmless command that has to sign
+/// in and get an answer (MongoDB `ping`, Redis `PING`, Memcached `version`, `GET /` on HTTP
+/// targets, the standard gRPC health check). `None`: no probe for this kind here.
+pub async fn probe(
+    kind: &str,
+    endpoint: Value,
+    secret: Zeroizing<String>,
+) -> Option<Result<(), String>> {
+    let command = match kind {
+        "mongo" => json!({"command": {"ping": 1}}),
+        "redis" => json!({"args": ["PING"]}),
+        "memcached" => json!({"command": "version"}),
+        "http" | "elasticsearch" | "opensearch" => json!({"method": "GET", "path": "/"}),
+        // An empty envelope: any answer but 401/403 shows the service is there and took the login.
+        "soap" => {
+            json!({"envelope": "<?xml version=\"1.0\"?><Envelope xmlns=\"http://schemas.xmlsoap.org/soap/envelope/\"><Body/></Envelope>"})
+        }
+        "grpc" => json!({"method": "/grpc.health.v1.Health/Check", "message_base64": ""}),
+        _ => return None,
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let job = CommandJob {
+        kind: kind.to_owned(),
+        endpoint,
+        secret,
+        command,
+        deadline_epoch: 0,
+        sqlite_root: None,
+    };
+    let (_keep, idle) = watch::channel(false);
+    let work = async {
+        if kind == "mongo" {
+            stoppable(job, idle, deadline).await
+        } else {
+            dispatch(job, deadline).await
+        }
+    };
+    let rows = match timeout_at(deadline, work).await {
+        Err(_) => return Some(Err("O destino não respondeu em 20 s.".into())),
+        Ok(Err(CommandError::Failed(error))) => return Some(Err(error)),
+        Ok(Err(_)) => return Some(Err("O teste foi interrompido.".into())),
+        Ok(Ok(rows)) => rows,
+    };
+    let first = rows.first().cloned().unwrap_or(Value::Null);
+    Some(probe_verdict(kind, &first))
+}
+
+/// Reads the probe's first row: a refused login or an unreachable service fails the test.
+fn probe_verdict(kind: &str, first: &Value) -> Result<(), String> {
+    if let Some(error) = first.get("error").and_then(Value::as_str) {
+        return Err(error.to_owned());
+    }
+    match (kind, &first["status"]) {
+        ("grpc", Value::String(code)) => match code.as_str() {
+            "Unauthenticated" | "PermissionDenied" => {
+                Err(format!("O servidor gRPC recusou o acesso ({code})."))
+            }
+            "Unavailable" | "DeadlineExceeded" => {
+                Err(format!("O servidor gRPC não respondeu ({code})."))
+            }
+            // OK, or the service just lacks the health check: it answered.
+            _ => Ok(()),
+        },
+        (_, Value::Number(status)) if matches!(status.as_u64(), Some(401 | 403)) => {
+            Err(format!("O destino recusou as credenciais (HTTP {status})."))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -456,11 +552,14 @@ async fn postgres(
     config
         .host(&target.host)
         .port(target.port)
-        .dbname(&target.database)
         .user(&target.username)
         .password(password)
         .application_name("heimdall_worker")
         .connect_timeout(Duration::from_secs(5));
+    // Empty: the server's default (the login's own database); commands may name another.
+    if !target.database.is_empty() {
+        config.dbname(&target.database);
+    }
     let client = crate::pg_connect(&mut config, target.ssl_mode.as_deref())
         .await
         .map_err(pg_error)?;
@@ -1177,7 +1276,7 @@ async fn mongo(
     let Bson::Document(document) = Bson::try_from(command["command"].clone())? else {
         return fail("O comando precisa ser um documento.");
     };
-    let database = client.database(&endpoint.database);
+    let database = client.database(endpoint.database_or_admin());
     let work = std::future::IntoFuture::into_future(database.run_command(document));
     tokio::pin!(work);
     let reply = tokio::select! {
@@ -1605,6 +1704,153 @@ mod tests {
             ]} })
         })
         .await;
+    }
+
+    /// A connection without a database signs in and runs each command in the database it names.
+    #[tokio::test]
+    #[ignore = "set HEIMDALL_TEST_PG_PLAIN, HEIMDALL_TEST_MSSQL_CANCEL or HEIMDALL_TEST_MONGO_CANCEL"]
+    async fn multi_database_connections_reach_the_named_database() {
+        let cases: [(&str, &str, &str, Value, &str); 3] = [
+            (
+                "postgres",
+                "HEIMDALL_TEST_PG_PLAIN",
+                "postgres",
+                json!({"statement": "SELECT current_database() AS db", "database": "postgres"}),
+                "db",
+            ),
+            (
+                "sql_server",
+                "HEIMDALL_TEST_MSSQL_CANCEL",
+                "tempdb",
+                json!({"statement": "SELECT DB_NAME() AS db", "database": "tempdb"}),
+                "db",
+            ),
+            (
+                "mongo",
+                "HEIMDALL_TEST_MONGO_CANCEL",
+                "local",
+                json!({"command": {"dbStats": 1}, "database": "local"}),
+                "db",
+            ),
+        ];
+        for (kind, variable, wanted, command, column) in cases {
+            let Ok(target) = std::env::var(variable) else {
+                eprintln!("skipped {kind}: set {variable}");
+                continue;
+            };
+            let parts: Vec<&str> = target.splitn(5, ':').collect();
+            let mut endpoint = json!({"host": parts[0], "port": parts[1].parse::<u16>().unwrap(), "database": "", "username": parts[3]});
+            if kind == "sql_server" {
+                endpoint["trust_server_certificate"] = json!(true);
+            }
+            let job = |command: Value| CommandJob {
+                kind: kind.into(),
+                endpoint: endpoint.clone(),
+                secret: Zeroizing::new(parts[4].to_owned()),
+                command,
+                deadline_epoch: 4_000_000_000,
+                sqlite_root: None,
+            };
+            let (_cancel, receiver) = watch::channel(false);
+            let rows = match run(job(command), receiver.clone()).await {
+                Ok(rows) => rows,
+                Err(CommandError::Failed(error)) => panic!("{kind}: {error}"),
+                Err(_) => panic!("{kind}: cancelled"),
+            };
+            assert_eq!(rows[0][column], wanted, "{kind}");
+            // Without a database the command still runs, in the login's default database.
+            let plain = if kind == "mongo" {
+                json!({"command": {"ping": 1}})
+            } else {
+                json!({"statement": "SELECT 1 AS one"})
+            };
+            assert!(run(job(plain), receiver).await.is_ok(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_command_picks_its_database_only_on_a_multi_database_connection() {
+        use super::scope;
+        let pick = json!({"statement": "SELECT 1", "database": "sales"});
+        let mut open = json!({"host": "db", "database": ""});
+        assert!(scope("postgres", &mut open, &pick).is_ok());
+        assert_eq!(open["database"], "sales");
+        let mut mongo = json!({"host": "db", "database": ""});
+        assert!(scope(
+            "mongo",
+            &mut mongo,
+            &json!({"command": {"ping": 1}, "database": "sales"})
+        )
+        .is_ok());
+        assert_eq!(
+            (mongo["database"].as_str(), mongo["auth_source"].as_str()),
+            (Some("sales"), Some("admin"))
+        );
+        let mut fixed = json!({"host": "db", "database": "hr"});
+        assert!(scope("mysql", &mut fixed, &pick).is_err());
+        assert!(scope(
+            "mysql",
+            &mut fixed,
+            &json!({"statement": "SELECT 1", "database": "hr"})
+        )
+        .is_ok());
+        assert!(scope("mysql", &mut fixed, &json!({"statement": "SELECT 1"})).is_ok());
+        assert_eq!(fixed["database"], "hr");
+    }
+
+    #[test]
+    fn probe_verdict_fails_on_refused_logins_and_dead_services() {
+        use super::probe_verdict;
+        assert!(probe_verdict("http", &json!({"status": 200})).is_ok());
+        // Reachable, login accepted: a 404 or a SOAP fault still answers.
+        assert!(probe_verdict("soap", &json!({"status": 500})).is_ok());
+        assert!(probe_verdict("elasticsearch", &json!({"status": 401})).is_err());
+        assert!(probe_verdict("http", &json!({"status": 403})).is_err());
+        assert!(probe_verdict(
+            "redis",
+            &json!({"error": "NOAUTH Authentication required."})
+        )
+        .is_err());
+        assert!(probe_verdict("redis", &json!({"reply": "PONG"})).is_ok());
+        assert!(probe_verdict("grpc", &json!({"status": "Ok"})).is_ok());
+        assert!(probe_verdict("grpc", &json!({"status": "Unimplemented"})).is_ok());
+        assert!(probe_verdict("grpc", &json!({"status": "Unauthenticated"})).is_err());
+        assert!(probe_verdict("grpc", &json!({"status": "Unavailable"})).is_err());
+    }
+
+    /// Real servers from the CI job: MongoDB (HEIMDALL_TEST_MONGO_CANCEL), Redis
+    /// (HEIMDALL_TEST_REDIS_PORT) and Memcached (HEIMDALL_TEST_MEMCACHED_PORT). Unset ones are skipped.
+    #[tokio::test]
+    #[ignore = "set the HEIMDALL_TEST_* variables of the CI services"]
+    async fn probes_sign_in_to_real_servers() {
+        use super::probe;
+        let secret = |text: &str| Zeroizing::new(text.to_owned());
+        if let Ok(target) = std::env::var("HEIMDALL_TEST_MONGO_CANCEL") {
+            let parts: Vec<&str> = target.splitn(5, ':').collect();
+            let endpoint = json!({"host": parts[0], "port": parts[1].parse::<u16>().unwrap(), "database": parts[2], "username": parts[3], "auth_source": "admin"});
+            assert_eq!(
+                probe("mongo", endpoint.clone(), secret(parts[4])).await,
+                Some(Ok(()))
+            );
+            assert!(matches!(
+                probe("mongo", endpoint, secret("wrong-password")).await,
+                Some(Err(_))
+            ));
+        }
+        if let Ok(port) = std::env::var("HEIMDALL_TEST_REDIS_PORT") {
+            let endpoint = json!({"host": "127.0.0.1", "port": port.parse::<u16>().unwrap()});
+            assert_eq!(probe("redis", endpoint, secret("")).await, Some(Ok(())));
+        }
+        if let Ok(port) = std::env::var("HEIMDALL_TEST_MEMCACHED_PORT") {
+            let endpoint = json!({"host": "127.0.0.1", "port": port.parse::<u16>().unwrap()});
+            assert_eq!(probe("memcached", endpoint, secret("")).await, Some(Ok(())));
+        }
+        // Nothing listens there: the test must fail, not pass.
+        let closed = json!({"host": "127.0.0.1", "port": 1});
+        assert!(matches!(
+            probe("redis", closed, secret("")).await,
+            Some(Err(_))
+        ));
     }
 
     /// The interrupt reaches SQLite's engine: a statement that would run for minutes stops

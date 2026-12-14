@@ -9,6 +9,9 @@ import { t } from './i18n'
 type Input = { name: string; label: string; type: 'line' | 'long' | 'json' | 'words' | 'number'; required?: boolean; options?: string[]; hint?: string }
 
 const sql: Input[] = [{ name: 'statement', label: t('Command'), type: 'long', required: true }]
+/** Picks the database on a connection made without one. */
+const database: Input = { name: 'database', label: t('Database'), type: 'line', hint: t('Only for connections without a database.') }
+const sqlIn: Input[] = [...sql, database]
 const web: Input[] = [
   { name: 'method', label: t('Method'), type: 'line', required: true, options: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'] },
   { name: 'path', label: t('Path'), type: 'line', required: true, hint: '/orders?status=open' },
@@ -17,14 +20,14 @@ const web: Input[] = [
 ]
 
 export const commandInputs: Record<string, Input[]> = {
-  postgres: sql, sql_server: sql, mysql: sql, mariadb: sql, oracle: sql, sqlite: sql, cassandra: sql,
+  postgres: sqlIn, sql_server: sqlIn, mysql: sqlIn, mariadb: sqlIn, oracle: sql, sqlite: sql, cassandra: sql,
   http: web, elasticsearch: web, opensearch: web,
   s3: [web[0], { name: 'path', label: t('Path'), type: 'line', required: true, hint: '/bucket/folder/file.txt' }, { name: 'query', label: 'Query string', type: 'line', hint: 'list-type=2&prefix=folder/' }, { name: 'body', label: t('Content'), type: 'long' }],
   minio: [],
   graphql: [{ name: 'query', label: t('GraphQL query'), type: 'long', required: true }, { name: 'variables', label: t('Variables (JSON)'), type: 'json' }],
   soap: [{ name: 'action', label: 'SOAPAction', type: 'line' }, { name: 'envelope', label: t('XML envelope'), type: 'long', required: true }],
   grpc: [{ name: 'method', label: t('Method'), type: 'line', required: true, hint: '/package.Service/Method' }, { name: 'message_base64', label: t('Message (protobuf in base64)'), type: 'long', required: true }],
-  mongo: [{ name: 'command', label: t('Command (document)'), type: 'json', required: true, hint: '{"find": "orders", "filter": {"status": "open"}}' }],
+  mongo: [{ name: 'command', label: t('Command (document)'), type: 'json', required: true, hint: '{"find": "orders", "filter": {"status": "open"}}' }, database],
   redis: [{ name: 'args', label: t('Command'), type: 'words', required: true, hint: 'GET orders:42' }],
   memcached: [{ name: 'command', label: t('Command'), type: 'line', required: true, hint: 'get orders:42' }, { name: 'data', label: t('Data (for set/add)'), type: 'long' }],
   dynamodb: [{ name: 'action', label: t('Action'), type: 'line', required: true, hint: 'Query, GetItem, PutItem…' }, { name: 'payload', label: 'Payload (JSON)', type: 'json', required: true }],
@@ -40,7 +43,8 @@ const pretty = (value: unknown) => typeof value === 'string' ? value : JSON.stri
 /** How a free-form command reads in the panel: SQL as SQL, the rest as labelled lines. */
 export function commandText(command: Record<string, unknown> | null | undefined): Command | null {
   if (!command) return null
-  if (typeof command.statement === 'string') return { language: 'sql', text: command.statement, exact: true }
+  // The database a multi-database connection runs in is part of what the operator approves.
+  if (typeof command.statement === 'string') return { language: 'sql', text: command.database ? `-- ${t('database')}: ${String(command.database)}\n${command.statement}` : command.statement, exact: true }
   const lines: string[] = []
   if (command.method && command.path) lines.push(`${command.method} ${command.path}${command.query ? `?${command.query}` : ''}`)
   else if (command.action) lines.push([command.action, command.path ?? command.topic ?? command.queue ?? command.exchange].filter(Boolean).join(' '))
