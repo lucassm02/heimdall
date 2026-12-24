@@ -112,6 +112,39 @@ fn substitute(
     Ok(())
 }
 
+/// What an administrator may change on a saved connection; absent fields stay as they are.
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectionSettings {
+    pub tags: Option<Vec<String>>,
+    pub restricted: Option<bool>,
+    pub notes: Option<String>,
+    pub structure_allowed: Option<bool>,
+    /// API connections: agents may send only the calls of the list.
+    pub calls_only: Option<bool>,
+}
+
+/// Longest note, in characters: agents read it on every connection listing.
+const MAX_NOTES: usize = 1_000;
+
+impl ConnectionSettings {
+    pub fn valid(&self) -> bool {
+        self.tags.as_deref().is_none_or(valid_tags)
+            && self
+                .notes
+                .as_deref()
+                .is_none_or(|notes| notes.trim().chars().count() <= MAX_NOTES)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tags.is_none()
+            && self.restricted.is_none()
+            && self.notes.is_none()
+            && self.structure_allowed.is_none()
+            && self.calls_only.is_none()
+    }
+}
+
 impl Store {
     /// Create or replace a variable. Replacing revokes the previous secret.
     pub fn set_variable(
@@ -223,22 +256,29 @@ impl Store {
         &self,
         actor: &Principal,
         connection_id: &str,
-        tags: Option<Vec<String>>,
-        restricted: Option<bool>,
+        settings: ConnectionSettings,
     ) -> Result<(), StoreError> {
         if !actor.has(Role::Administer) {
             return Err(StoreError::Forbidden);
         }
-        if tags.as_deref().is_some_and(|tags| !valid_tags(tags)) {
+        if !settings.valid() {
             return Err(StoreError::Invalid);
         }
+        let ConnectionSettings {
+            tags,
+            restricted,
+            notes,
+            structure_allowed,
+            calls_only,
+        } = settings;
+        let notes = notes.map(|notes| notes.trim().to_owned());
         let tags_json = tags
             .map(|tags| serde_json::to_string(&tags))
             .transpose()
             .map_err(internal)?;
         let mut db = self.db.connect().map_err(internal)?;
         let tx = db.transaction().map_err(internal)?;
-        let changed = tx.execute("UPDATE connections SET tags_json=COALESCE(?2,tags_json),restricted=COALESCE(?3,restricted) WHERE id=?1 AND revoked_at IS NULL", params![connection_id, tags_json, restricted]).map_err(internal)?;
+        let changed = tx.execute("UPDATE connections SET tags_json=COALESCE(?2,tags_json),restricted=COALESCE(?3,restricted),notes=COALESCE(?4,notes),structure_allowed=COALESCE(?5,structure_allowed),calls_only=COALESCE(?6,calls_only) WHERE id=?1 AND revoked_at IS NULL", params![connection_id, tags_json, restricted, notes, structure_allowed, calls_only]).map_err(internal)?;
         if changed == 0 {
             return Err(StoreError::NotFound);
         }
@@ -319,7 +359,14 @@ mod tests {
             .create_connection(&admin, "App (staging)".into(), endpoint, "pw".into())
             .unwrap();
         store
-            .connection_settings(&admin, &connection.id, Some(vec!["staging".into()]), None)
+            .connection_settings(
+                &admin,
+                &connection.id,
+                ConnectionSettings {
+                    tags: Some(vec!["staging".into()]),
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert!(matches!(
             store.set_variable(&agent, &connection.id, "API_KEY", "s3cr3t".into()),

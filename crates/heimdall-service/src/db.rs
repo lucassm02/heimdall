@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-pub const SCHEMA_VERSION: u32 = 11;
+pub const SCHEMA_VERSION: u32 = 13;
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_foundation.sql"),
     include_str!("../migrations/0002_identity_vault.sql"),
@@ -18,6 +18,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0009_login_protection.sql"),
     include_str!("../migrations/0010_command_rules.sql"),
     include_str!("../migrations/0011_agent_risk.sql"),
+    include_str!("../migrations/0012_patterns_exports.sql"),
+    include_str!("../migrations/0013_api_calls.sql"),
 ];
 
 #[derive(Debug, Clone)]
@@ -181,7 +183,7 @@ fn configure_connection(connection: &Connection) -> rusqlite::Result<()> {
 }
 
 #[cfg(unix)]
-fn secure_directory(path: &std::path::Path) -> io::Result<()> {
+pub(crate) fn secure_directory(path: &std::path::Path) -> io::Result<()> {
     use std::os::unix::{fs::DirBuilderExt, fs::PermissionsExt};
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true).mode(0o700).create(path)?;
@@ -199,7 +201,7 @@ fn secure_directory(path: &std::path::Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn secure_directory(path: &std::path::Path) -> io::Result<()> {
+pub(crate) fn secure_directory(path: &std::path::Path) -> io::Result<()> {
     fs::create_dir_all(path)?;
     crate::winsec::restrict_to_owner(path)
 }

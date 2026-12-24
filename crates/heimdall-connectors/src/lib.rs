@@ -1,4 +1,6 @@
 //! Connector contract and verified destination implementations.
+pub mod api;
+pub mod batch;
 pub mod cassandra;
 pub mod command;
 pub mod dynamodb;
@@ -19,6 +21,7 @@ pub mod soap;
 pub mod sql_server;
 pub mod sqlite;
 pub mod sqs;
+pub mod ssh;
 use heimdall_domain::ReadOutcome;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

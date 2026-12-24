@@ -98,8 +98,9 @@ function WslCompat({ token, agentToken, notify }: { token: string; agentToken?: 
 const agentGuide = `## Heimdall
 - Use the Heimdall MCP tools to reach databases, APIs and queues. Never ask for credentials.
 - After heimdall_run_command, call heimdall_wait_request with the request ID and keep calling it while it answers waiting: true. Do not ask me whether I approved: Heimdall tells you.
-- Send related commands together, then wait for each one, so I can review them at once.
-- If a command is denied, stop and ask me how to proceed. Do not resend it reworded.`
+- Send related commands together, then wait for all of them in one call, so I can review them at once.
+- If a command is denied with a comment, follow the comment. Without one, stop and ask me how to proceed; do not resend it reworded.
+- For many similar commands, ask once with heimdall_request_pattern.`
 
 /** Opt-in: the agent may approve its own requests after the user agrees in the chat. */
 function AgentApproval({ token, notify }: { token: string; notify: (message: string) => void }) {
@@ -114,6 +115,45 @@ function AgentApproval({ token, notify }: { token: string; notify: (message: str
   return <section className="block" aria-labelledby="s-agent-approval"><div className="block-head"><h2 id="s-agent-approval">{t('Agent approval')}</h2><p>{t('Lets the agent approve its own commands, so you can work from the chat. Before approving, the agent must show you the command and its risk and ask you, with a yes/no box or in the chat. Your answer is recorded. Heimdall keeps the history for review.')}</p></div>
     <label className="check"><input type="checkbox" checked={enabled} onChange={event => void toggle(event.target.checked)} /> {t('Allow agents to approve with my consent in the chat')}</label>
     <p className="hint">{enabled ? t('On: agents see the heimdall_approve_request tool. Reconnect the agent (/mcp in Claude Code) after changing this.') : t('Off: only you approve, here in Heimdall. The agent cannot approve anything.')}</p>
+  </section>
+}
+
+type Files = { enabled: boolean; hours: number; folder: string; files: number; bytes: number }
+
+/** Large results as files the agent queries by itself, and when they go away. */
+function ResultFiles({ token, notify }: { token: string; notify: (message: string) => void }) {
+  const [state, setState] = useState<Files | null>(null)
+  const [hours, setHours] = useState('')
+  const show = (next: Files) => { setState(next); setHours(String(next.hours)) }
+  useEffect(() => { api<Files>(token, '/v1/control/exports').then(show).catch(() => setState(null)) }, [token])
+  if (!state) return null
+  const save = async (enabled: boolean, limit: number, message: string) => {
+    try { show(await post<Files>(token, '/v1/control/exports', { enabled, hours: limit })); notify(message) }
+    catch { notify(t('Could not save the result files setting.')); setHours(String(state.hours)) }
+  }
+  const toggle = async (next: boolean) => {
+    if (!next && state.files > 0 && !await confirmAction({ tone: 'caution', title: t('Turn off result files?'), body: t('Files still on disk ({count}) are deleted now.', { count: state.files }), action: t('Turn off') })) return
+    void save(next, state.hours, next ? t('Result files on. Reconnect the agent to pick it up.') : t('Result files off.'))
+  }
+  const keep = () => {
+    const limit = Number(hours)
+    if (limit === state.hours) return
+    if (!Number.isInteger(limit) || limit < 1 || limit > 720) { notify(t('Choose from 1 to 720 hours.')); setHours(String(state.hours)); return }
+    void save(state.enabled, limit, t('Files are now kept for up to {hours} h.', { hours: limit }))
+  }
+  const clear = async () => {
+    try { await api(token, '/v1/control/exports', { method: 'DELETE' }); notify(t('Result files deleted.')) }
+    catch { notify(t('Some files are in use. Delete them again after closing them.')) }
+    api<Files>(token, '/v1/control/exports').then(show).catch(() => {})
+  }
+  const size = state.bytes < 1024 * 1024 ? `${Math.ceil(state.bytes / 1024)} KB` : `${(state.bytes / 1024 / 1024).toFixed(1)} MB`
+  return <section className="block" aria-labelledby="s-files"><div className="block-head"><h2 id="s-files">{t('Result files')}</h2><p>{t('Lets the agent save a large result to a file on this computer and query it there, instead of passing every row through the conversation. The rows are written unencrypted, readable only by your user.')}</p></div>
+    <label className="check"><input type="checkbox" checked={state.enabled} onChange={event => void toggle(event.target.checked)} /> {t('Allow agents to save results as files')}</label>
+    {state.enabled && <>
+      <label className="field field-short"><span>{t('Delete after (hours)')}</span><input type="number" min={1} max={720} value={hours} onChange={event => setHours(event.target.value)} onBlur={keep} onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur() }} /><small>{t('The agent is asked to say when it is done, and the file goes right then. If it never does, Heimdall deletes it after this time.')}</small></label>
+      <p className="hint">{state.files ? t('Files on disk: {count}, {size}, in {folder}', { count: state.files, size, folder: state.folder }) : t('No files on disk. They go to {folder}', { folder: state.folder })}</p>
+      {state.files > 0 && <div className="actions"><button className="button" onClick={() => void clear()}>{t('Delete files now')}</button></div>}
+    </>}
   </section>
 }
 
@@ -242,6 +282,7 @@ export function Settings({ token, admin, openGuide, notify, sessionEnded }: Prop
     </section>
 
     {admin && <AgentApproval token={token} notify={notify} />}
+    {admin && <ResultFiles token={token} notify={notify} />}
 
     {admin && <WslCompat key={fresh?.secret} token={token} agentToken={fresh?.secret} notify={notify} />}
     {admin && <NetworkAccess token={token} notify={notify} />}

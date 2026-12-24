@@ -4,7 +4,7 @@ Version under test: Heimdall workspace `0.1.0`, `ssh2` crate `0.9.7` with vendor
 
 | Capability | Supported subset |
 | --- | --- |
-| Destination | Explicit IP and port; pinned SHA-256 server host key |
+| Destination | Host name or IP and port; pinned SHA-256 server host key, in hex or as OpenSSH shows it (`SHA256:…`). The console can read it from the server for the operator to compare |
 | Authentication | RSA PEM private key encrypted in the vault; one declared SSH username |
 | Operation | Approved read of one literal relative file path under a declared remote root |
 | Result | One UTF-8 row with `content`, `path` and `size_bytes`, inspected before delivery |

@@ -1,4 +1,5 @@
 //! Fixed-shape GraphQL query operations over a pinned HTTP endpoint.
+use crate::api::auth::{ApiAuth, FixedHeaders};
 use futures_util::StreamExt;
 use heimdall_domain::inspector::{ResultPolicy, MAX_BATCH_BYTES, MAX_CELL_BYTES, MAX_RESULT_BYTES};
 use heimdall_domain::ReadOutcome;
@@ -18,24 +19,35 @@ pub struct GraphQlEndpoint {
     pub host: String,
     pub port: u16,
     pub path: String,
+    /// Before 1.1: whether the secret goes as a bearer token.
+    #[serde(default)]
     pub bearer: bool,
     /// HTTPS instead of HTTP; absent means HTTP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub https: Option<bool>,
+    /// How calls are signed; absent on connections from before 1.1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<ApiAuth>,
+    /// Sent with every call. Not secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: FixedHeaders,
 }
 
 impl GraphQlEndpoint {
     pub fn valid(&self) -> bool {
         crate::valid_host(&self.host)
             && self.port != 0
-            && self.path.starts_with('/')
-            && self.path.len() <= 256
-            && !self.path.contains("//")
-            && !self.path.contains("..")
-            && self
-                .path
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'_' | b'-'))
+            && crate::api::auth::valid_path(&self.path)
+            && self.signing().valid_for_web()
+            && crate::api::auth::valid_headers(&self.headers)
+    }
+
+    pub fn signing(&self) -> ApiAuth {
+        self.auth.clone().unwrap_or(if self.bearer {
+            ApiAuth::Bearer
+        } else {
+            ApiAuth::None
+        })
     }
 
     fn url(&self) -> Option<reqwest::Url> {
@@ -225,55 +237,6 @@ pub struct GraphQlJob {
     pub deadline_epoch: i64,
 }
 
-pub async fn test_connection(endpoint: GraphQlEndpoint, bearer: Zeroizing<String>) -> bool {
-    let Some(url) = endpoint.url() else {
-        return false;
-    };
-    if endpoint.bearer && (bearer.is_empty() || bearer.len() > 4096) {
-        return false;
-    }
-    let Ok(client) = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(2))
-        .timeout(Duration::from_secs(5))
-        .build()
-    else {
-        return false;
-    };
-    let mut request = client
-        .post(url)
-        .json(&json!({"query":"query HeimdallProbe{__typename}","operationName":"HeimdallProbe"}));
-    if endpoint.bearer {
-        request = request.bearer_auth(bearer.as_str());
-    }
-    let Ok(response) = request.send().await else {
-        return false;
-    };
-    if !response.status().is_success() {
-        return false;
-    }
-    let mut stream = response.bytes_stream();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let Ok(chunk) = chunk else {
-            return false;
-        };
-        if bytes.len() + chunk.len() > 4096 {
-            return false;
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
-        return false;
-    };
-    value.get("errors").is_none()
-        && value
-            .pointer("/data/__typename")
-            .and_then(Value::as_str)
-            .is_some()
-}
-
 pub async fn execute(
     job: GraphQlJob,
     mut cancel: watch::Receiver<bool>,
@@ -283,7 +246,6 @@ pub async fn execute(
         || !job.template.valid()
         || !job.template.accepts(&job.parameters)
         || !job.result_policy.valid()
-        || (job.endpoint.bearer && (job.bearer.is_empty() || job.bearer.len() > 4096))
     {
         return Err(ReadOutcome::Failed);
     }
@@ -323,8 +285,15 @@ pub async fn execute(
         )
         .header("content-type", "application/json")
         .body(bytes);
-    if job.endpoint.bearer {
-        request = request.bearer_auth(job.bearer.as_str());
+    let signature = crate::api::auth::sign_template(
+        &job.endpoint.signing(),
+        &job.endpoint.headers,
+        &job.bearer,
+    )
+    .await
+    .ok_or(ReadOutcome::Failed)?;
+    for (name, value) in &signature {
+        request = request.header(name, value);
     }
     let response = tokio::select! {
         result = timeout_at(cutoff, request.send()) => result.map_err(|_| ReadOutcome::Failed)?.map_err(|_| ReadOutcome::Failed)?,
@@ -464,15 +433,20 @@ mod tests {
             port,
             path: "/graphql".into(),
             bearer: true,
+            auth: None,
+            headers: None,
         };
-        assert!(
-            test_connection(
-                endpoint.clone(),
-                Zeroizing::new("heimdall-graphql-token".into())
+        let probe = async |token: &str| {
+            crate::command::probe(
+                "graphql",
+                serde_json::to_value(&endpoint).unwrap(),
+                Zeroizing::new(token.into()),
             )
             .await
-        );
-        assert!(!test_connection(endpoint.clone(), Zeroizing::new("wrong-token".into())).await);
+            .unwrap()
+        };
+        assert_eq!(probe("heimdall-graphql-token").await, Ok(()));
+        assert!(probe("wrong-token").await.is_err());
         let deadline = || {
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

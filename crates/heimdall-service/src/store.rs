@@ -20,6 +20,7 @@ use heimdall_connectors::soap::SoapEndpoint;
 use heimdall_connectors::sql_server::SqlServerEndpoint;
 use heimdall_connectors::sqlite::{validate_path as validate_sqlite_path, SqliteEndpoint};
 use heimdall_connectors::sqs::SqsEndpoint;
+use heimdall_connectors::ssh::SshEndpoint;
 use heimdall_domain::{IdentityKind, Role};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -112,9 +113,28 @@ pub struct ConnectionRecord {
     pub test_target: bool,
     pub restricted: bool,
     pub tags: Vec<String>,
+    /// What the operator wants agents to know about this connection.
+    pub notes: String,
+    /// Heimdall's own structure lookups run here without asking.
+    pub structure_allowed: bool,
+    /// API connections: how many calls the list has, and whether agents may send only those.
+    pub calls: i64,
+    pub calls_only: bool,
 }
 
-type ConnectionRow = (String, String, String, Option<String>, bool, bool, String);
+type ConnectionRow = (
+    String,
+    String,
+    String,
+    Option<String>,
+    bool,
+    bool,
+    String,
+    String,
+    bool,
+    i64,
+    bool,
+);
 
 #[derive(Serialize)]
 pub struct IdentityRecord {
@@ -400,7 +420,38 @@ impl Store {
             test_target,
             restricted: false,
             tags: Vec::new(),
+            notes: String::new(),
+            structure_allowed: false,
+            calls: 0,
+            calls_only: false,
         })
+    }
+
+    /// HTTP, GraphQL, SOAP and gRPC. Without a sign-in the vault keeps a placeholder, since every
+    /// connection has a secret.
+    pub fn create_api_connection(
+        &self,
+        owner: &Principal,
+        name: String,
+        kind: &str,
+        endpoint: serde_json::Value,
+        secret: String,
+        test_target: bool,
+    ) -> Result<ConnectionRecord, StoreError> {
+        let kind = match kind {
+            "http" => "http",
+            "graphql" => "graphql",
+            "soap" => "soap",
+            "grpc" => "grpc",
+            _ => return Err(StoreError::Invalid),
+        };
+        let endpoint = self.checked_endpoint(kind, endpoint)?;
+        let secret = if credentialed(kind, &endpoint) {
+            secret
+        } else {
+            format!("{kind}-local")
+        };
+        self.create_secret_connection(owner, name, kind, endpoint, secret, test_target)
     }
 
     pub fn create_http_connection(
@@ -411,17 +462,8 @@ impl Store {
         bearer: String,
         test_target: bool,
     ) -> Result<ConnectionRecord, StoreError> {
-        if !endpoint.valid() {
-            return Err(StoreError::Invalid);
-        }
-        self.create_secret_connection(
-            owner,
-            name,
-            "http",
-            serde_json::to_value(endpoint).map_err(internal)?,
-            bearer,
-            test_target,
-        )
+        let endpoint = serde_json::to_value(endpoint).map_err(internal)?;
+        self.create_api_connection(owner, name, "http", endpoint, bearer, test_target)
     }
 
     pub fn create_sql_server_connection(
@@ -535,86 +577,6 @@ impl Store {
         )
     }
 
-    pub fn create_graphql_connection(
-        &self,
-        owner: &Principal,
-        name: String,
-        endpoint: GraphQlEndpoint,
-        bearer: String,
-        test_target: bool,
-    ) -> Result<ConnectionRecord, StoreError> {
-        if !endpoint.valid() || (endpoint.bearer && (bearer.is_empty() || bearer.len() > 4096)) {
-            return Err(StoreError::Invalid);
-        }
-        let secret = if endpoint.bearer {
-            bearer
-        } else {
-            "graphql-local".into()
-        };
-        self.create_secret_connection(
-            owner,
-            name,
-            "graphql",
-            serde_json::to_value(endpoint).map_err(internal)?,
-            secret,
-            test_target,
-        )
-    }
-
-    pub fn create_soap_connection(
-        &self,
-        owner: &Principal,
-        name: String,
-        endpoint: SoapEndpoint,
-        password: String,
-        test_target: bool,
-    ) -> Result<ConnectionRecord, StoreError> {
-        if !endpoint.valid()
-            || (endpoint.username.is_some() && (password.is_empty() || password.len() > 4096))
-        {
-            return Err(StoreError::Invalid);
-        }
-        let secret = if endpoint.username.is_some() {
-            password
-        } else {
-            "soap-local".into()
-        };
-        self.create_secret_connection(
-            owner,
-            name,
-            "soap",
-            serde_json::to_value(endpoint).map_err(internal)?,
-            secret,
-            test_target,
-        )
-    }
-
-    pub fn create_grpc_connection(
-        &self,
-        owner: &Principal,
-        name: String,
-        endpoint: GrpcEndpoint,
-        bearer: String,
-        test_target: bool,
-    ) -> Result<ConnectionRecord, StoreError> {
-        if !endpoint.valid() || (endpoint.bearer && (bearer.is_empty() || bearer.len() > 4096)) {
-            return Err(StoreError::Invalid);
-        }
-        let secret = if endpoint.bearer {
-            bearer
-        } else {
-            "grpc-local".into()
-        };
-        self.create_secret_connection(
-            owner,
-            name,
-            "grpc",
-            serde_json::to_value(endpoint).map_err(internal)?,
-            secret,
-            test_target,
-        )
-    }
-
     pub fn create_s3_connection(
         &self,
         owner: &Principal,
@@ -659,6 +621,27 @@ impl Store {
             "sftp",
             serde_json::to_value(endpoint).map_err(internal)?,
             private_key,
+            test_target,
+        )
+    }
+
+    pub fn create_ssh_connection(
+        &self,
+        owner: &Principal,
+        name: String,
+        endpoint: SshEndpoint,
+        secret: String,
+        test_target: bool,
+    ) -> Result<ConnectionRecord, StoreError> {
+        if !endpoint.valid() || secret.is_empty() || secret.len() > 4096 {
+            return Err(StoreError::Invalid);
+        }
+        self.create_secret_connection(
+            owner,
+            name,
+            "ssh",
+            serde_json::to_value(endpoint).map_err(internal)?,
+            secret,
             test_target,
         )
     }
@@ -876,6 +859,10 @@ impl Store {
             test_target,
             restricted: false,
             tags: Vec::new(),
+            notes: String::new(),
+            structure_allowed: false,
+            calls: 0,
+            calls_only: false,
         })
     }
 
@@ -883,13 +870,25 @@ impl Store {
         let connection = self.db.connect().map_err(internal)?;
         let row: Option<ConnectionRow> = connection
             .query_row(
-                "SELECT name, kind, endpoint, revoked_at, test_target, restricted, tags_json FROM connections WHERE id = ?1",
+                "SELECT name, kind, endpoint, revoked_at, test_target, restricted, tags_json, notes, structure_allowed, (SELECT count(*) FROM api_calls WHERE connection_id = connections.id), calls_only FROM connections WHERE id = ?1",
                 [id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?)),
             )
             .optional()
             .map_err(internal)?;
-        let Some((name, kind, endpoint, revoked_at, test_target, restricted, tags_json)) = row
+        let Some((
+            name,
+            kind,
+            endpoint,
+            revoked_at,
+            test_target,
+            restricted,
+            tags_json,
+            notes,
+            structure_allowed,
+            calls,
+            calls_only,
+        )) = row
         else {
             return Err(StoreError::NotFound);
         };
@@ -986,6 +985,13 @@ impl Store {
                 }
                 serde_json::to_value(parsed).map_err(internal)?
             }
+            "ssh" => {
+                let parsed: SshEndpoint = serde_json::from_str(&endpoint).map_err(internal)?;
+                if !parsed.valid() {
+                    return Err(StoreError::Unavailable);
+                }
+                serde_json::to_value(parsed).map_err(internal)?
+            }
             "sqs" => {
                 let parsed: SqsEndpoint = serde_json::from_str(&endpoint).map_err(internal)?;
                 if !parsed.valid() {
@@ -1057,6 +1063,7 @@ impl Store {
                 "s3" => "s3",
                 "minio" => "minio",
                 "sftp" => "sftp",
+                "ssh" => "ssh",
                 "sqs" => "sqs",
                 "rabbitmq" => "rabbitmq",
                 "kafka" => "kafka",
@@ -1073,6 +1080,10 @@ impl Store {
             test_target,
             restricted,
             tags: serde_json::from_str(&tags_json).map_err(internal)?,
+            notes,
+            structure_allowed,
+            calls,
+            calls_only,
         })
     }
 
@@ -1223,6 +1234,7 @@ impl Store {
             "grpc" => typed(endpoint, GrpcEndpoint::valid),
             "s3" | "minio" => typed(endpoint, S3Endpoint::valid),
             "sftp" => typed(endpoint, SftpEndpoint::valid),
+            "ssh" => typed(endpoint, SshEndpoint::valid),
             "sqs" => typed(endpoint, SqsEndpoint::valid),
             "rabbitmq" => typed(endpoint, RabbitEndpoint::valid),
             "kafka" => typed(endpoint, KafkaEndpoint::valid),
@@ -1569,6 +1581,13 @@ fn record_connection_event(
     Ok(())
 }
 
+fn signs<T: serde::de::DeserializeOwned>(
+    endpoint: &serde_json::Value,
+    signing: impl Fn(T) -> heimdall_connectors::api::auth::ApiAuth,
+) -> bool {
+    serde_json::from_value(endpoint.clone()).is_ok_and(|endpoint| signing(endpoint).needs_secret())
+}
+
 /// Whether a connection of this kind at this address signs in with the vault's secret. The
 /// others keep a placeholder there, since every connection has one.
 fn credentialed(kind: &str, endpoint: &serde_json::Value) -> bool {
@@ -1578,8 +1597,11 @@ fn credentialed(kind: &str, endpoint: &serde_json::Value) -> bool {
             .is_some_and(|value| !value.is_empty())
     };
     match kind {
-        "cassandra" | "soap" | "elasticsearch" | "opensearch" => named("username"),
-        "graphql" | "grpc" => endpoint["bearer"] == true,
+        "cassandra" | "elasticsearch" | "opensearch" => named("username"),
+        "http" => signs(endpoint, |endpoint: HttpEndpoint| endpoint.signing()),
+        "graphql" => signs(endpoint, |endpoint: GraphQlEndpoint| endpoint.signing()),
+        "soap" => signs(endpoint, |endpoint: SoapEndpoint| endpoint.signing()),
+        "grpc" => signs(endpoint, |endpoint: GrpcEndpoint| endpoint.signing()),
         "kafka" => serde_json::from_value::<KafkaEndpoint>(endpoint.clone())
             .is_ok_and(|endpoint| endpoint.authenticated()),
         "sqlite" | "memcached" => false,
@@ -1627,7 +1649,14 @@ mod tests {
         // Open connections need only the role; grants isolate restricted ones.
         assert!(store.connection(&b, &connection.id).is_ok());
         store
-            .connection_settings(&admin, &connection.id, None, Some(true))
+            .connection_settings(
+                &admin,
+                &connection.id,
+                crate::variables::ConnectionSettings {
+                    restricted: Some(true),
+                    ..Default::default()
+                },
+            )
             .unwrap();
         let result_id = Uuid::new_v4().to_string();
         {

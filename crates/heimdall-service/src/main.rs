@@ -88,6 +88,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         WorkerProcess::start(&config.worker_bin).await?,
     ));
     heimdall_service::execution::start_dispatchers(store.clone(), config.worker_bin.clone());
+    heimdall_service::exports::start(store.clone());
     heimdall_service::updates::start(&data_dir);
     let listener = TcpListener::bind(config.bind).await?;
     tracing::info!(address = %config.bind, "heimdall service listening");

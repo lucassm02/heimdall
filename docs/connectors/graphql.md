@@ -1,5 +1,7 @@
 # GraphQL connector sheet
 
+This sheet is about structured operations. For domain names, TLS, the other ways to sign in and the list of calls, see [API connections and their calls](api-calls.md).
+
 Version tested: Heimdall workspace `0.1.0` on 2026-12-03 with the `graphql` npm package `17.1.0` fixture over HTTP. The supported subset is a declared, generated GraphQL `query` with scalar arguments and scalar projected fields. The connector does not accept a user supplied GraphQL document.
 
 | Capability | Supported subset |

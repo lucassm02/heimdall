@@ -1,4 +1,5 @@
 //! Bounded SOAP 1.1 document/literal calls with a declared response shape.
+use crate::api::auth::{ApiAuth, FixedHeaders};
 use futures_util::StreamExt;
 use heimdall_domain::inspector::{ResultPolicy, MAX_BATCH_BYTES, MAX_CELL_BYTES, MAX_RESULT_BYTES};
 use heimdall_domain::ReadOutcome;
@@ -20,10 +21,18 @@ pub struct SoapEndpoint {
     pub host: String,
     pub port: u16,
     pub path: String,
+    /// Before 1.1: the user of HTTP Basic.
+    #[serde(default)]
     pub username: Option<String>,
     /// HTTPS instead of HTTP; absent means HTTP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub https: Option<bool>,
+    /// How calls are signed; absent on connections from before 1.1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<ApiAuth>,
+    /// Sent with every call. Not secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: FixedHeaders,
 }
 
 fn identifier(value: &str) -> bool {
@@ -39,15 +48,18 @@ impl SoapEndpoint {
     pub fn valid(&self) -> bool {
         crate::valid_host(&self.host)
             && self.port != 0
-            && self.path.starts_with('/')
-            && self.path.len() <= 256
-            && !self.path.contains("..")
-            && !self.path.contains("//")
-            && self
-                .path
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'-' | b'_'))
-            && self.username.as_ref().is_none_or(|name| identifier(name))
+            && crate::api::auth::valid_path(&self.path)
+            && self.signing().valid()
+            && crate::api::auth::valid_headers(&self.headers)
+    }
+
+    pub fn signing(&self) -> ApiAuth {
+        self.auth.clone().unwrap_or_else(|| match &self.username {
+            Some(username) => ApiAuth::Basic {
+                username: username.clone(),
+            },
+            None => ApiAuth::None,
+        })
     }
 
     fn url(&self) -> Option<reqwest::Url> {
@@ -328,8 +340,6 @@ pub async fn execute(
         || !job.template.valid()
         || !job.template.accepts(&job.parameters)
         || !job.result_policy.valid()
-        || (job.endpoint.username.is_some()
-            && (job.password.is_empty() || job.password.len() > 4096))
     {
         return Err(ReadOutcome::Failed);
     }
@@ -365,8 +375,15 @@ pub async fn execute(
         .header("accept", "text/xml")
         .header("SOAPAction", format!("\"{}\"", job.template.action))
         .body(body);
-    if let Some(username) = &job.endpoint.username {
-        request = request.basic_auth(username, Some(job.password.as_str()));
+    let signature = crate::api::auth::sign_template(
+        &job.endpoint.signing(),
+        &job.endpoint.headers,
+        &job.password,
+    )
+    .await
+    .ok_or(ReadOutcome::Failed)?;
+    for (name, value) in &signature {
+        request = request.header(name, value);
     }
     let response = tokio::select! {
         result = timeout_at(cutoff, request.send()) => result.map_err(|_| ReadOutcome::OutcomeUnknown)?.map_err(|_| ReadOutcome::OutcomeUnknown)?,
@@ -476,6 +493,8 @@ mod tests {
             port,
             path: "/soap".into(),
             username: Some("heimdall".into()),
+            auth: None,
+            headers: None,
         };
         let deadline = || {
             std::time::SystemTime::now()

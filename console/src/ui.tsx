@@ -24,6 +24,17 @@ export function Snippet({ title, text, note }: { title: string; text: string; no
   return <div className="snippet"><div className="snippet-head"><span>{title}</span><Copy text={text} /></div><pre>{text}</pre>{note && <p className="hint">{note}</p>}</div>
 }
 
+/** Denies with an optional word for the agent, which reads it as the operator's answer. */
+export function DenyBox({ busy, deny, back, action = t('Deny') }: { busy?: boolean; deny: (comment: string) => void; back: () => void; action?: string }) {
+  const [comment, setComment] = useState('')
+  return <form className="deny-box" onSubmit={event => { event.preventDefault(); deny(comment.trim()) }}>
+    <label className="field"><span>{t('Tell the agent why')} <em>{t('optional')}</em></span>
+      <textarea autoFocus rows={2} maxLength={500} placeholder={t('For example: use the replica, or add a date filter')} value={comment} onChange={event => setComment(event.target.value)}
+        onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); event.currentTarget.form?.requestSubmit() } else if (event.key === 'Escape') { event.stopPropagation(); back() } }} /></label>
+    <div className="actions"><button className="button deny" disabled={busy}>{action}</button><button type="button" className="button ghost" onClick={back}>{t('Back')}</button></div>
+  </form>
+}
+
 /** Escape closes, and the first field (or the first button) takes focus. */
 function useDialog(box: RefObject<HTMLDivElement | null>, onClose: () => void) {
   const close = useRef(onClose)

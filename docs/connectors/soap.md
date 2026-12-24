@@ -1,5 +1,7 @@
 # SOAP connector sheet
 
+This sheet is about structured operations. For domain names, TLS, the other ways to sign in and the list of calls, see [API connections and their calls](api-calls.md).
+
 Version tested: Heimdall workspace `0.1.0` on 2026-12-03 with the local Python SOAP 1.1 fixture. This subset sends a generated document/literal HTTP POST for one declared action and operation, then reads a declared list response. It does not accept a WSDL, arbitrary XML, user-supplied SOAP headers or an unbounded method call.
 
 | Capability | Supported subset |

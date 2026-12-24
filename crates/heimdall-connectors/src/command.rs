@@ -1,11 +1,25 @@
 //! Free-form commands an agent writes itself. The operator approves each exact command (or
 //! allows it for good); this module only checks its shape and runs it against the destination.
 use crate::{
-    cassandra::CassandraEndpoint, elasticsearch::ElasticsearchEndpoint, graphql::GraphQlEndpoint,
-    grpc::GrpcEndpoint, http::HttpEndpoint, kafka::KafkaEndpoint, key_value::KeyValueEndpoint,
-    mongo::MongoEndpoint, mysql::MySqlEndpoint, oracle::OracleEndpoint, rabbitmq::RabbitEndpoint,
-    s3::S3Endpoint, sftp::SftpEndpoint, soap::SoapEndpoint, sql_server::SqlServerEndpoint,
-    sqlite::SqliteEndpoint, sqs::SqsEndpoint,
+    api::auth::{client, net_error, read, redact, sign, ApiAuth, FixedHeaders},
+    cassandra::CassandraEndpoint,
+    elasticsearch::ElasticsearchEndpoint,
+    graphql::GraphQlEndpoint,
+    grpc::GrpcEndpoint,
+    http::HttpEndpoint,
+    kafka::KafkaEndpoint,
+    key_value::KeyValueEndpoint,
+    mongo::MongoEndpoint,
+    mysql::MySqlEndpoint,
+    oracle::OracleEndpoint,
+    rabbitmq::RabbitEndpoint,
+    s3::S3Endpoint,
+    sftp::SftpEndpoint,
+    soap::SoapEndpoint,
+    sql_server::SqlServerEndpoint,
+    sqlite::SqliteEndpoint,
+    sqs::SqsEndpoint,
+    ssh::SshEndpoint,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -54,12 +68,26 @@ fn shape(kind: &str) -> Option<&'static [(&'static str, Field, bool)]> {
             ("body", Text, false),
         ],
         "graphql" => &[("query", Text, true), ("variables", Object, false)],
-        "soap" => &[("action", Text, false), ("envelope", Text, true)],
-        "grpc" => &[("method", Text, true), ("message_base64", Text, true)],
+        // `version` 1.1 (default) or 1.2; `response` json turns the answer's XML into JSON.
+        "soap" => &[
+            ("action", Text, false),
+            ("envelope", Text, true),
+            ("version", Text, false),
+            ("response", Text, false),
+        ],
+        // The message in JSON, or already encoded in `message_base64`.
+        "grpc" => &[
+            ("method", Text, true),
+            ("message", Any, false),
+            ("message_base64", Text, false),
+            ("metadata", Object, false),
+        ],
         "mongo" => &[("command", Object, true), ("database", Text, false)],
         "redis" => &[("args", Strings, true)],
         "memcached" => &[("command", Text, true), ("data", Text, false)],
         "dynamodb" | "sqs" => &[("action", Text, true), ("payload", Object, true)],
+        // `stdin` may be a variable, for a command that reads a password.
+        "ssh" => &[("command", Text, true), ("stdin", Text, false)],
         "sftp" => &[
             ("action", Text, true),
             ("path", Text, true),
@@ -114,6 +142,10 @@ pub fn valid(kind: &str, command: &Value) -> bool {
     let (Some(fields), Some(object)) = (shape(kind), command.as_object()) else {
         return false;
     };
+    let given = |name: &str| object.get(name).is_some_and(|value| !value.is_null());
+    if kind == "grpc" && given("message") == given("message_base64") {
+        return false;
+    }
     object
         .keys()
         .all(|key| fields.iter().any(|(name, _, _)| name == key))
@@ -154,6 +186,8 @@ pub struct CommandJob {
     pub secret: Zeroizing<String>,
     pub command: Value,
     pub deadline_epoch: i64,
+    /// gRPC only: the descriptors read from the documentation, in base64.
+    pub schema: Option<String>,
     /// SQLite only: the folder files may live in, and Heimdall's own database.
     pub sqlite_root: Option<(PathBuf, PathBuf)>,
 }
@@ -178,6 +212,9 @@ fn fail<T>(message: impl Into<String>) -> Result<T, CommandError> {
     Err(CommandError::Failed(message.into()))
 }
 
+/// Marks a text that was cut to fit.
+pub(crate) const CUT: &str = "…[cortado]";
+
 fn text(value: impl Into<String>) -> Value {
     let mut value = value.into();
     if value.len() > MAX_TEXT {
@@ -186,7 +223,7 @@ fn text(value: impl Into<String>) -> Value {
             cut -= 1;
         }
         value.truncate(cut);
-        value.push_str("…[cortado]");
+        value.push_str(CUT);
     }
     Value::String(value)
 }
@@ -228,7 +265,7 @@ pub async fn run(mut job: CommandJob, mut cancel: watch::Receiver<bool>) -> Rows
     // are abandoned locally and may still finish on the target.
     if matches!(
         job.kind.as_str(),
-        "postgres" | "sql_server" | "mysql" | "mariadb" | "oracle" | "sqlite" | "mongo"
+        "postgres" | "sql_server" | "mysql" | "mariadb" | "oracle" | "sqlite" | "mongo" | "ssh"
     ) {
         return timeout_at(deadline, stoppable(job, cancel, deadline))
             .await
@@ -276,6 +313,7 @@ pub async fn probe(
         "redis" => json!({"args": ["PING"]}),
         "memcached" => json!({"command": "version"}),
         "http" | "elasticsearch" | "opensearch" => json!({"method": "GET", "path": "/"}),
+        "graphql" => json!({"query": "query HeimdallProbe{__typename}"}),
         // An empty envelope: any answer but 401/403 shows the service is there and took the login.
         "soap" => {
             json!({"envelope": "<?xml version=\"1.0\"?><Envelope xmlns=\"http://schemas.xmlsoap.org/soap/envelope/\"><Body/></Envelope>"})
@@ -290,6 +328,7 @@ pub async fn probe(
         secret,
         command,
         deadline_epoch: 0,
+        schema: None,
         sqlite_root: None,
     };
     let (_keep, idle) = watch::channel(false);
@@ -329,6 +368,9 @@ fn probe_verdict(kind: &str, first: &Value) -> Result<(), String> {
         (_, Value::Number(status)) if matches!(status.as_u64(), Some(401 | 403)) => {
             Err(format!("O destino recusou as credenciais (HTTP {status})."))
         }
+        ("graphql", status) if first["body"]["data"]["__typename"].is_null() => Err(format!(
+            "O endereço respondeu HTTP {status}, mas não como uma API GraphQL. Confira o caminho."
+        )),
         _ => Ok(()),
     }
 }
@@ -353,11 +395,21 @@ async fn stoppable(job: CommandJob, cancel: watch::Receiver<bool>, deadline: Ins
             sqlite(endpoint(&job.endpoint)?, root, protected, statement, cancel).await
         }
         "mongo" => mongo(endpoint(&job.endpoint)?, &secret, &job.command, cancel).await,
+        "ssh" => {
+            ssh(
+                endpoint(&job.endpoint)?,
+                secret,
+                job.command,
+                deadline,
+                cancel,
+            )
+            .await
+        }
         _ => fail("Este tipo de conexão não aceita comandos."),
     }
 }
 
-async fn dispatch(job: CommandJob, deadline: Instant) -> Rows {
+pub(crate) async fn dispatch(job: CommandJob, deadline: Instant) -> Rows {
     let command = &job.command;
     let secret = job.secret.clone();
     match job.kind.as_str() {
@@ -381,8 +433,8 @@ async fn dispatch(job: CommandJob, deadline: Instant) -> Rows {
                 endpoint.port,
                 endpoint.base_path.trim_end_matches('/')
             );
-            let auth = (!secret.is_empty()).then(|| Auth::Bearer(secret.to_string()));
-            web(&base, command, auth, None).await
+            let auth = endpoint.signing();
+            web(&base, command, &auth, &endpoint.headers, &secret).await
         }
         "elasticsearch" | "opensearch" => {
             let endpoint: ElasticsearchEndpoint = endpoint(&job.endpoint)?;
@@ -397,8 +449,8 @@ async fn dispatch(job: CommandJob, deadline: Instant) -> Rows {
             );
             let auth = endpoint
                 .username
-                .map(|user| Auth::Basic(user, secret.to_string()));
-            web(&base, command, auth, None).await
+                .map_or(ApiAuth::None, |username| ApiAuth::Basic { username });
+            web(&base, command, &auth, &None, &secret).await
         }
         "graphql" => {
             let endpoint: GraphQlEndpoint = endpoint(&job.endpoint)?;
@@ -412,39 +464,20 @@ async fn dispatch(job: CommandJob, deadline: Instant) -> Rows {
                 endpoint.port
             );
             let body = json!({"query": command["query"], "variables": command.get("variables").cloned().unwrap_or(json!({}))});
-            let auth = endpoint.bearer.then(|| Auth::Bearer(secret.to_string()));
             web(
                 &url,
-                &json!({"method":"POST","path":endpoint.path,"body":body}),
-                auth,
-                None,
+                &json!({"method": "POST", "path": endpoint.path, "body": body}),
+                &endpoint.signing(),
+                &endpoint.headers,
+                &secret,
             )
             .await
         }
-        "soap" => {
-            let endpoint: SoapEndpoint = endpoint(&job.endpoint)?;
-            if !crate::valid_host(&endpoint.host)
-                || endpoint.port == 0
-                || !endpoint.path.starts_with('/')
-            {
-                return fail("Conexão inválida.");
-            }
-            let url = format!(
-                "{}://{}:{}",
-                crate::scheme(endpoint.https),
-                crate::bracket(&endpoint.host),
-                endpoint.port
-            );
-            let mut headers = json!({"content-type": "text/xml; charset=utf-8"});
-            if let Some(action) = field(command, "action") {
-                headers["soapaction"] = json!(action);
-            }
-            let auth = endpoint
-                .username
-                .map(|user| Auth::Basic(user, secret.to_string()));
-            web(&url, &json!({"method":"POST","path":endpoint.path,"body":command["envelope"],"headers":headers}), auth, None).await
+        "soap" => soap(endpoint(&job.endpoint)?, command, &secret).await,
+        "grpc" => {
+            let schema = job.schema.as_deref();
+            grpc(endpoint(&job.endpoint)?, &secret, command, schema, deadline).await
         }
-        "grpc" => grpc(endpoint(&job.endpoint)?, &secret, command, deadline).await,
         "redis" => redis(endpoint(&job.endpoint)?, &secret, command).await,
         "memcached" => memcached(endpoint(&job.endpoint)?, command).await,
         "dynamodb" | "sqs" => {
@@ -470,11 +503,10 @@ async fn dispatch(job: CommandJob, deadline: Instant) -> Rows {
             } else {
                 ("DynamoDB_20120810", "dynamodb")
             };
-            let signing = Signing {
+            let signing = ApiAuth::Aws {
+                access_key_id: key,
                 region,
-                key,
-                secret: secret.to_string(),
-                service,
+                service: service.into(),
             };
             let base = format!(
                 "{}://{}:{port}",
@@ -482,7 +514,7 @@ async fn dispatch(job: CommandJob, deadline: Instant) -> Rows {
                 crate::bracket(&host)
             );
             let headers = json!({"content-type":"application/x-amz-json-1.0","x-amz-target":format!("{target}.{action}")});
-            web(&base, &json!({"method":"POST","path":"/","body":serde_json::to_string(&command["payload"])?,"headers":headers}), None, Some(signing)).await
+            web(&base, &json!({"method":"POST","path":"/","body":serde_json::to_string(&command["payload"])?,"headers":headers}), &signing, &None, &secret).await
         }
         "s3" | "minio" => {
             let e: S3Endpoint = endpoint(&job.endpoint)?;
@@ -495,11 +527,10 @@ async fn dispatch(job: CommandJob, deadline: Instant) -> Rows {
                 crate::bracket(&e.host),
                 e.port
             );
-            let signing = Signing {
+            let signing = ApiAuth::Aws {
+                access_key_id: e.access_key_id,
                 region: e.region,
-                key: e.access_key_id,
-                secret: secret.to_string(),
-                service: "s3",
+                service: "s3".into(),
             };
             let mut request = command.clone();
             if let Some(query) = field(command, "query").filter(|q| !q.is_empty()) {
@@ -509,7 +540,7 @@ async fn dispatch(job: CommandJob, deadline: Instant) -> Rows {
                     query.trim_start_matches('?')
                 ));
             }
-            web(&base, &request, None, Some(signing)).await
+            web(&base, &request, &signing, &None, &secret).await
         }
         "sftp" => {
             let endpoint: SftpEndpoint = endpoint(&job.endpoint)?;
@@ -683,54 +714,179 @@ async fn sql_server(
     statement: &str,
     mut cancel: watch::Receiver<bool>,
 ) -> Rows {
-    use mssql::ColumnData;
+    use futures_util::TryStreamExt;
     let mut client = crate::sql_server::connect_detailed(&endpoint, password)
         .await
         .map_err(CommandError::Failed)?;
     if *cancel.borrow_and_update() {
         return Err(CommandError::CancelledConfirmed);
     }
-    // The trailing count reports what an UPDATE or DELETE changed.
-    let batch = format!("{statement}\n;SELECT @@ROWCOUNT AS [rows_affected]");
+    // The statement travels alone: text appended to the batch would become part of a
+    // CREATE PROCEDURE body and break CREATE VIEW, which must be the only statement.
+    let work = async {
+        let mut stream = client.simple_query(statement).await?;
+        let mut returned_rows = false;
+        let mut rows = Vec::new();
+        while let Some(item) = stream.try_next().await? {
+            // The column list comes first, even for a query that finds nothing.
+            returned_rows = true;
+            let Some(row) = item.into_row() else {
+                continue;
+            };
+            let mut object = Map::new();
+            for (column, data) in row.cells() {
+                object.insert(column.name().to_owned(), mssql_value(data));
+            }
+            push(&mut rows, Value::Object(object))?;
+        }
+        drop(stream);
+        if !returned_rows {
+            // @@ROWCOUNT outlives the batch: what an UPDATE or DELETE without OUTPUT changed.
+            let count = client
+                .simple_query("SELECT ROWCOUNT_BIG()")
+                .await?
+                .into_row()
+                .await?
+                .and_then(|row| row.get::<i64, _>(0));
+            rows.push(json!({ "rows_affected": count }));
+        }
+        Ok(rows)
+    };
     let finished = tokio::select! {
-        result = async { client.simple_query(batch).await?.into_results().await } => Some(result),
+        result = work => Some(result),
         _ = wait_cancel(&mut cancel) => None,
     };
-    let Some(sets) = finished else {
-        // The next call on this session sends Attention, SQL Server's own cancel, and waits
-        // until the server acknowledges that the batch stopped.
-        return Err(
-            match crate::sql_server::cancel_and_confirm(&mut client).await {
-                heimdall_domain::ReadOutcome::CancelledConfirmed => {
-                    CommandError::CancelledConfirmed
-                }
-                _ => CommandError::Cancelled,
-            },
-        );
-    };
-    let sets = sets?;
-    let mut rows = Vec::new();
-    for row in sets.iter().flatten() {
-        let mut object = Map::new();
-        for (column, data) in row.cells() {
-            let value = match data {
-                ColumnData::U8(v) => json!(v),
-                ColumnData::I16(v) => json!(v),
-                ColumnData::I32(v) => json!(v),
-                ColumnData::I64(v) => json!(v),
-                ColumnData::F32(v) => json!(v),
-                ColumnData::F64(v) => json!(v),
-                ColumnData::Bit(v) => json!(v),
-                ColumnData::String(v) => v.as_ref().map_or(Value::Null, |s| text(s.to_string())),
-                ColumnData::Guid(v) => v.map_or(Value::Null, |g| json!(g.to_string())),
-                ColumnData::Numeric(v) => v.map_or(Value::Null, |n| json!(n.to_string())),
-                other => text(format!("{other:?}")),
-            };
-            object.insert(column.name().to_owned(), value);
-        }
-        push(&mut rows, Value::Object(object))?;
+    if let Some(result) = finished {
+        return result;
     }
-    Ok(rows)
+    // The next call on this session sends Attention, SQL Server's own cancel, and waits
+    // until the server acknowledges that the batch stopped.
+    Err(
+        match crate::sql_server::cancel_and_confirm(&mut client).await {
+            heimdall_domain::ReadOutcome::CancelledConfirmed => CommandError::CancelledConfirmed,
+            _ => CommandError::Cancelled,
+        },
+    )
+}
+
+/// A SQL Server cell as JSON: dates and times in ISO 8601, binary as the `0x…` literal T-SQL takes.
+fn mssql_value(data: &mssql::ColumnData<'_>) -> Value {
+    use mssql::ColumnData;
+    const DAYS_1900: i64 = -25_567;
+    const DAYS_0001: i64 = -719_162;
+    let nanos =
+        |time: mssql::time::Time| time.increments() * 10u64.pow(9 - u32::from(time.scale().min(9)));
+    let shown = |value: Option<String>| value.map_or(Value::Null, text);
+    match data {
+        ColumnData::U8(v) => json!(v),
+        ColumnData::I16(v) => json!(v),
+        ColumnData::I32(v) => json!(v),
+        ColumnData::I64(v) => json!(v),
+        ColumnData::F32(v) => json!(v),
+        ColumnData::F64(v) => json!(v),
+        ColumnData::Bit(v) => json!(v),
+        ColumnData::String(v) => shown(v.as_ref().map(|s| s.to_string())),
+        ColumnData::Guid(v) => shown(v.map(|g| g.to_string())),
+        ColumnData::Numeric(v) => shown(v.map(|n| n.to_string())),
+        ColumnData::Binary(v) => shown(v.as_ref().map(|bytes| hex(bytes))),
+        ColumnData::Xml(v) => shown(v.as_ref().map(|xml| xml.to_string())),
+        ColumnData::DateTime(v) => shown(v.map(|d| {
+            // 1/300 s, shown in the milliseconds SQL Server itself rounds to.
+            let millis = (u64::from(d.seconds_fragments()) * 1000 + 150) / 300;
+            iso_date_time(DAYS_1900 + i64::from(d.days()), millis * 1_000_000, 3)
+        })),
+        ColumnData::SmallDateTime(v) => shown(v.map(|d| {
+            let nanos = u64::from(d.seconds_fragments()) * 60_000_000_000;
+            iso_date_time(DAYS_1900 + i64::from(d.days()), nanos, 0)
+        })),
+        ColumnData::Date(v) => shown(v.map(|d| iso_date(DAYS_0001 + i64::from(d.days())))),
+        ColumnData::Time(v) => shown(v.map(|t| iso_time(nanos(t), t.scale()))),
+        ColumnData::DateTime2(v) => shown(v.map(|d| {
+            let days = DAYS_0001 + i64::from(d.date().days());
+            iso_date_time(days, nanos(d.time()), d.time().scale())
+        })),
+        ColumnData::DateTimeOffset(v) => shown(v.map(|d| {
+            // On the wire the moment is UTC; the offset says how the value was written.
+            let (at, offset) = (d.datetime2(), i64::from(d.offset()));
+            let utc = i128::from(DAYS_0001 + i64::from(at.date().days())) * DAY_NANOS as i128
+                + i128::from(nanos(at.time()));
+            let local = utc + i128::from(offset) * 60_000_000_000;
+            format!(
+                "{}{}{:02}:{:02}",
+                iso_date_time(
+                    local.div_euclid(DAY_NANOS as i128) as i64,
+                    local.rem_euclid(DAY_NANOS as i128) as u64,
+                    at.time().scale()
+                ),
+                if offset < 0 { '-' } else { '+' },
+                offset.abs() / 60,
+                offset.abs() % 60
+            )
+        })),
+        other => text(format!("{other:?}")),
+    }
+}
+
+const DAY_NANOS: u64 = 86_400_000_000_000;
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    // Two characters per byte; past the cell limit `text` cuts and marks the value.
+    let mut out = String::from("0x");
+    for byte in bytes.iter().take(MAX_TEXT) {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Days since 1970-01-01 as `YYYY-MM-DD` (proleptic Gregorian calendar).
+fn iso_date(days: i64) -> String {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Nanoseconds since midnight as `HH:MM:SS`, with `scale` decimal places.
+fn iso_time(nanos: u64, scale: u8) -> String {
+    let seconds = nanos / 1_000_000_000;
+    let mut out = format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    );
+    if scale > 0 {
+        let fraction = format!("{:09}", nanos % 1_000_000_000);
+        out.push('.');
+        out.push_str(&fraction[..usize::from(scale.min(9))]);
+    }
+    out
+}
+
+/// The current instant, as in `2026-01-31T12:00:00Z`.
+pub(crate) fn now_utc() -> String {
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let day = DAY_NANOS / 1_000_000_000;
+    format!(
+        "{}Z",
+        iso_date_time((now / day) as i64, now % day * 1_000_000_000, 0)
+    )
+}
+
+fn iso_date_time(days: i64, nanos: u64, scale: u8) -> String {
+    // Rounding 23:59:59.999 up lands on the next day.
+    let days = days + (nanos / DAY_NANOS) as i64;
+    format!("{}T{}", iso_date(days), iso_time(nanos % DAY_NANOS, scale))
 }
 
 async fn mysql(
@@ -1015,58 +1171,136 @@ fn cql(value: scylla::value::CqlValue) -> Value {
         Double(v) => json!(v),
         Text(v) | Ascii(v) => text(v),
         Uuid(v) => json!(v.to_string()),
-        List(items) | Set(items) => Value::Array(items.into_iter().map(cql).collect()),
+        Timeuuid(v) => json!(v.to_string()),
+        Inet(v) => json!(v.to_string()),
+        Counter(v) => json!(v.0),
+        Blob(v) => text(hex(&v)),
+        Date(v) => json!(iso_date(i64::from(v.0) - (1 << 31))),
+        Time(v) => json!(iso_time(v.0.max(0) as u64, 9)),
+        Timestamp(v) => json!(format!(
+            "{}Z",
+            iso_date_time(
+                v.0.div_euclid(86_400_000),
+                v.0.rem_euclid(86_400_000) as u64 * 1_000_000,
+                3
+            )
+        )),
+        Duration(v) => json!(format!("{}mo{}d{}ns", v.months, v.days, v.nanoseconds)),
+        Varint(v) => json!(big_decimal(v.as_signed_bytes_be_slice(), 0)),
+        Decimal(v) => {
+            let (digits, scale) = v.as_signed_be_bytes_slice_and_exponent();
+            json!(big_decimal(digits, scale))
+        }
+        Empty => json!(""),
+        List(items) | Set(items) | Vector(items) => {
+            Value::Array(items.into_iter().map(cql).collect())
+        }
+        Tuple(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| item.map_or(Value::Null, cql))
+                .collect(),
+        ),
+        Map(items) => Value::Object(
+            items
+                .into_iter()
+                .map(|(key, value)| {
+                    let key = match cql(key) {
+                        Value::String(key) => key,
+                        other => other.to_string(),
+                    };
+                    (key, cql(value))
+                })
+                .collect(),
+        ),
+        UserDefinedType { fields, .. } => Value::Object(
+            fields
+                .into_iter()
+                .map(|(name, value)| (name, value.map_or(Value::Null, cql)))
+                .collect(),
+        ),
         other => text(format!("{other:?}")),
     }
 }
 
+/// A two's complement big-endian integer with `scale` decimal places, in exact digits.
+/// ponytail: past 128 bits it comes back as hex; use a bignum crate if anyone needs more.
+fn big_decimal(bytes: &[u8], scale: i32) -> String {
+    if bytes.len() > 16 {
+        return format!("{}e{}", hex(bytes), -i64::from(scale));
+    }
+    let negative = bytes.first().is_some_and(|byte| byte & 0x80 != 0);
+    let mut wide = [if negative { 0xff } else { 0 }; 16];
+    wide[16 - bytes.len()..].copy_from_slice(bytes);
+    let value = i128::from_be_bytes(wide);
+    if !(1..=60).contains(&scale) {
+        return if scale == 0 {
+            value.to_string()
+        } else {
+            format!("{value}e{}", -i64::from(scale))
+        };
+    }
+    let scale = scale as usize;
+    let digits = format!("{:0>width$}", value.unsigned_abs(), width = scale + 1);
+    let (whole, fraction) = digits.split_at(digits.len() - scale);
+    format!("{}{whole}.{fraction}", if negative { "-" } else { "" })
+}
+
 // --- HTTP family ----------------------------------------------------------------------------
 
-enum Auth {
-    Bearer(String),
-    Basic(String, String),
-}
-
-struct Signing {
-    region: String,
-    key: String,
-    secret: String,
-    service: &'static str,
-}
-
 /// One HTTP call: `{method, path, body?, headers?}` relative to `base`.
-async fn web(base: &str, command: &Value, auth: Option<Auth>, signing: Option<Signing>) -> Rows {
+async fn web(
+    base: &str,
+    command: &Value,
+    auth: &ApiAuth,
+    fixed: &FixedHeaders,
+    secret: &str,
+) -> Rows {
     let method = field(command, "method")
         .unwrap_or("GET")
         .to_ascii_uppercase();
     let method = reqwest::Method::from_bytes(method.as_bytes())
         .map_err(|_| CommandError::Failed("Método HTTP inválido.".into()))?;
     let path = field(command, "path").unwrap_or("/");
-    if !path.starts_with('/') || path.contains("..") || path.contains("://") {
-        return fail("O caminho precisa começar com / e não pode subir de pasta.");
+    // A URL reader takes %2e for a dot, so `/%2e%2e/` also goes up.
+    let climbs = path
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .split('/')
+        .any(|part| part.to_ascii_lowercase().replace("%2e", ".") == "..");
+    if !path.starts_with('/') || climbs || path.contains(['\\', '#', '\t', '\r', '\n']) {
+        return fail("O caminho precisa começar com / e não pode subir de pasta nem ter # ou \\.");
     }
-    let url = format!("{base}{path}");
+    let mut url = reqwest::Url::parse(&format!("{base}{path}"))
+        .map_err(|_| CommandError::Failed("Caminho inválido.".into()))?;
     let body: Vec<u8> = match command.get("body") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::String(text)) => text.clone().into_bytes(),
         Some(other) => serde_json::to_vec(other)?,
     };
-    let mut headers: Vec<(String, String)> = Vec::new();
-    if let Some(Value::Object(map)) = command.get("headers") {
-        for (name, value) in map {
-            let lower = name.to_ascii_lowercase();
-            if lower == "host" || lower == "authorization" {
-                continue;
-            }
-            headers.push((
-                lower,
-                value
+    let sent: Vec<(String, String)> = match command.get("headers") {
+        Some(Value::Object(map)) => map
+            .iter()
+            .map(|(name, value)| {
+                let value = value
                     .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| value.to_string()),
-            ));
-        }
+                    .map_or_else(|| value.to_string(), str::to_owned);
+                (name.to_ascii_lowercase(), value)
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let names: Vec<&str> = sent.iter().map(|(name, _)| name.as_str()).collect();
+    if let Some(why) = auth.refuses(&names, fixed) {
+        return fail(why);
     }
+    let mut headers: Vec<(String, String)> = fixed
+        .iter()
+        .flatten()
+        .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+        .collect();
+    headers.extend(sent);
     if !body.is_empty() && !headers.iter().any(|(name, _)| name == "content-type") {
         let json = command.get("body").is_some_and(|b| !b.is_string());
         headers.push((
@@ -1079,93 +1313,128 @@ async fn web(base: &str, command: &Value, auth: Option<Auth>, signing: Option<Si
             .into(),
         ));
     }
-    if let Some(signing) = signing {
-        use aws_sigv4::http_request::{
-            sign, PayloadChecksumKind, SignableBody, SignableRequest, SigningSettings,
-        };
-        use aws_sigv4::sign::v4;
-        let host = reqwest::Url::parse(&url)?;
-        let host = match host.port() {
-            Some(port) => format!("{}:{port}", host.host_str().unwrap_or_default()),
-            None => host.host_str().unwrap_or_default().to_owned(),
-        };
-        headers.push(("host".into(), host));
-        let identity = aws_credential_types::Credentials::new(
-            &signing.key,
-            &signing.secret,
-            None,
-            None,
-            "heimdall_vault",
-        )
-        .into();
-        let mut settings = SigningSettings::default();
-        if signing.service == "s3" {
-            settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
+    let signature = sign(auth, secret).await.map_err(CommandError::Failed)?;
+    if let Some((name, value)) = &signature.query {
+        if url.query_pairs().any(|(other, _)| other == name.as_str()) {
+            return fail(format!(
+                "O parâmetro {name} é preenchido pelo Heimdall, com a chave da conexão. Envie o comando sem ele."
+            ));
         }
-        let params = v4::SigningParams::builder()
-            .identity(&identity)
-            .region(&signing.region)
-            .name(signing.service)
-            .time(SystemTime::now())
-            .settings(settings)
-            .build()?
-            .into();
-        let request = SignableRequest::new(
-            method.as_str(),
-            url.as_str(),
-            headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-            SignableBody::Bytes(&body),
-        )?;
-        let (instructions, _) = sign(request, &params)?.into_parts();
-        for (name, value) in instructions.headers() {
-            headers.push((name.to_owned(), value.to_owned()));
-        }
-        headers.retain(|(name, _)| name != "host");
+        url.query_pairs_mut().append_pair(name, value);
     }
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
-        .build()?;
-    let mut request = client.request(method, &url).body(body);
+    if let ApiAuth::Aws {
+        access_key_id,
+        region,
+        service,
+    } = auth
+    {
+        aws_headers(
+            &method,
+            &url,
+            &mut headers,
+            &body,
+            [access_key_id, region, service],
+            secret,
+        )?;
+    }
+    headers.extend(signature.headers);
+    let mut request = client()?.request(method, url).body(body);
     for (name, value) in &headers {
         request = request.header(name, value);
     }
-    request = match auth {
-        Some(Auth::Bearer(token)) => request.bearer_auth(token),
-        Some(Auth::Basic(user, password)) => request.basic_auth(user, Some(password)),
-        None => request,
-    };
-    let response = request.send().await?;
+    crate::api::auth::mark_sent();
+    let response = request
+        .send()
+        .await
+        .map_err(|error| CommandError::Failed(net_error(error)))?;
     let status = response.status().as_u16();
-    let content_type = response
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_owned();
-    let mut bytes = Vec::new();
-    let mut stream = response.bytes_stream();
-    use futures_util::StreamExt;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        if bytes.len() + chunk.len() > MAX_BODY {
-            return fail("A resposta passou de 8 MB.");
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+    };
+    let content_type = header("content-type").unwrap_or("").to_owned();
+    // The ones that say what to do next; cookies and the rest stay out.
+    let mut useful = Map::new();
+    for name in response.headers().keys().map(|name| name.as_str()) {
+        let wanted = matches!(
+            name,
+            "location" | "link" | "retry-after" | "etag" | "x-total-count" | "x-request-id"
+        ) || name.contains("ratelimit")
+            || name.contains("rate-limit");
+        if let Some(value) = header(name).filter(|_| wanted) {
+            useful.insert(name.to_owned(), json!(value));
         }
-        bytes.extend_from_slice(&chunk);
     }
+    let bytes = read(response, MAX_BODY)
+        .await
+        .map_err(CommandError::Failed)?;
     let body = serde_json::from_slice::<Value>(&bytes)
-        .map(trim)
-        .unwrap_or_else(|_| text(String::from_utf8_lossy(&bytes)));
-    Ok(vec![
-        json!({"status": status, "content_type": content_type, "body": body}),
-    ])
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+    let mut row = json!({"status": status, "content_type": content_type, "body": body});
+    if !useful.is_empty() {
+        row["headers"] = Value::Object(useful);
+    }
+    if (300..400).contains(&status) && row["headers"]["location"].is_string() {
+        row["note"] = json!(
+            "O Heimdall não segue redirecionamentos, para a credencial não ir a outro endereço."
+        );
+    }
+    // Hidden before the text is cut: a cut in the middle of the key would leave half of it.
+    Ok(vec![trim(redact(row, &signature.secrets))])
+}
+
+/// Signature Version 4 over the final URL, headers and body.
+fn aws_headers(
+    method: &reqwest::Method,
+    url: &reqwest::Url,
+    headers: &mut Vec<(String, String)>,
+    body: &[u8],
+    [key, region, service]: [&String; 3],
+    secret: &str,
+) -> Result<(), CommandError> {
+    use aws_sigv4::http_request::{
+        sign, PayloadChecksumKind, SignableBody, SignableRequest, SigningSettings,
+    };
+    use aws_sigv4::sign::v4;
+    let host = match url.port() {
+        Some(port) => format!("{}:{port}", url.host_str().unwrap_or_default()),
+        None => url.host_str().unwrap_or_default().to_owned(),
+    };
+    headers.push(("host".into(), host));
+    let identity =
+        aws_credential_types::Credentials::new(key, secret, None, None, "heimdall_vault").into();
+    let mut settings = SigningSettings::default();
+    if service == "s3" {
+        settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
+    }
+    let params = v4::SigningParams::builder()
+        .identity(&identity)
+        .region(region)
+        .name(service)
+        .time(SystemTime::now())
+        .settings(settings)
+        .build()?
+        .into();
+    let request = SignableRequest::new(
+        method.as_str(),
+        url.as_str(),
+        headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        SignableBody::Bytes(body),
+    )?;
+    let (instructions, _) = sign(request, &params)?.into_parts();
+    for (name, value) in instructions.headers() {
+        headers.push((name.to_owned(), value.to_owned()));
+    }
+    headers.retain(|(name, _)| name != "host");
+    Ok(())
 }
 
 // --- gRPC ------------------------------------------------------------------------------------
 
 #[derive(Default, Clone)]
-struct RawCodec;
+pub(crate) struct RawCodec;
 
 impl tonic::codec::Codec for RawCodec {
     type Encode = Vec<u8>;
@@ -1208,8 +1477,14 @@ impl tonic::codec::Decoder for RawCodec {
     }
 }
 
-async fn grpc(endpoint: GrpcEndpoint, bearer: &str, command: &Value, deadline: Instant) -> Rows {
-    use base64::Engine;
+async fn grpc(
+    endpoint: GrpcEndpoint,
+    secret: &str,
+    command: &Value,
+    schema: Option<&str>,
+    deadline: Instant,
+) -> Rows {
+    use base64::{engine::general_purpose::STANDARD, Engine};
     if !endpoint.valid() {
         return fail("Conexão inválida.");
     }
@@ -1217,32 +1492,112 @@ async fn grpc(endpoint: GrpcEndpoint, bearer: &str, command: &Value, deadline: I
     if !method.starts_with('/') || method.matches('/').count() != 2 {
         return fail("Use o método no formato /pacote.Servico/Metodo.");
     }
-    let message = base64::engine::general_purpose::STANDARD
-        .decode(field(command, "message_base64").unwrap_or(""))
-        .map_err(|_| CommandError::Failed("message_base64 não é base64.".into()))?;
-    let uri = endpoint.uri().unwrap_or_default();
-    let channel = tonic::transport::Endpoint::from_shared(uri)?
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(deadline.saturating_duration_since(Instant::now()));
-    let channel = endpoint.channel(channel).await?;
-    let mut client = tonic::client::Grpc::new(channel).max_decoding_message_size(MAX_BODY);
-    client.ready().await?;
-    let mut request = tonic::Request::new(message);
-    if endpoint.bearer {
-        request
-            .metadata_mut()
-            .insert("authorization", format!("Bearer {bearer}").parse()?);
+    let mut extra = Vec::new();
+    if let Some(Value::Object(map)) = command.get("metadata") {
+        for (name, value) in map {
+            let Some(value) = value.as_str() else {
+                return fail(format!("O metadado {name} precisa ser um texto."));
+            };
+            extra.push((name.to_ascii_lowercase(), value.to_owned()));
+        }
     }
-    let path: tonic::codegen::http::uri::PathAndQuery = method.parse()?;
-    match client.unary(request, path, RawCodec).await {
-        Ok(response) => Ok(vec![json!({
-            "status": "OK",
-            "message_base64": base64::engine::general_purpose::STANDARD.encode(response.into_inner()),
-        })]),
-        Err(status) => Ok(vec![
-            json!({"status": format!("{:?}", status.code()), "message": text(status.message().to_owned())}),
-        ]),
+    let names: Vec<&str> = extra.iter().map(|(name, _)| name.as_str()).collect();
+    if let Some(why) = endpoint.signing().refuses(&names, &endpoint.headers) {
+        return fail(why);
     }
+    let mut session = crate::api::grpc_docs::Session::open(&endpoint, secret, deadline)
+        .await
+        .map_err(CommandError::Failed)?;
+    let json = command.get("message").filter(|message| !message.is_null());
+    let described = match (json, schema) {
+        (None, _) => None,
+        (Some(_), Some(schema)) => {
+            Some(crate::api::grpc_docs::method(schema, method).map_err(CommandError::Failed)?)
+        }
+        (Some(_), None) => Some(
+            session
+                .reflected_method(method)
+                .await
+                .map_err(CommandError::Failed)?,
+        ),
+    };
+    let message = match (&described, json) {
+        (Some(described), Some(json)) => {
+            crate::api::grpc_docs::encode(&described.input(), json).map_err(CommandError::Failed)?
+        }
+        _ => STANDARD
+            .decode(field(command, "message_base64").unwrap_or(""))
+            .map_err(|_| CommandError::Failed("message_base64 não é base64.".into()))?,
+    };
+    crate::api::auth::mark_sent();
+    let row = match session
+        .unary(method, message, &extra)
+        .await
+        .map_err(CommandError::Failed)?
+    {
+        Ok(reply) => match &described {
+            Some(described) => json!({
+                "status": "OK",
+                "message": crate::api::grpc_docs::decode(described.output(), &reply)
+                    .map_err(CommandError::Failed)?,
+            }),
+            None => json!({"status": "OK", "message_base64": STANDARD.encode(reply)}),
+        },
+        Err(status) => {
+            json!({"status": format!("{:?}", status.code()), "message": status.message()})
+        }
+    };
+    Ok(vec![trim(redact(row, session.secrets()))])
+}
+
+async fn soap(endpoint: SoapEndpoint, command: &Value, secret: &str) -> Rows {
+    if !endpoint.valid() {
+        return fail("Conexão inválida.");
+    }
+    let action = field(command, "action");
+    if action.is_some_and(|action| action.contains(['\r', '\n'])) {
+        return fail("SOAPAction inválida.");
+    }
+    let mut envelope = field(command, "envelope").unwrap_or("").to_owned();
+    let headers = match (field(command, "version"), action) {
+        (None | Some("" | "1.1"), None) => json!({"content-type": "text/xml; charset=utf-8"}),
+        (None | Some("" | "1.1"), Some(action)) => {
+            json!({"content-type": "text/xml; charset=utf-8", "soapaction": action})
+        }
+        // In 1.2 the action is a parameter of the content type.
+        (Some("1.2"), action) => match action.map(|action| action.trim_matches('"')) {
+            None | Some("") => json!({"content-type": "application/soap+xml; charset=utf-8"}),
+            Some(action) => {
+                json!({"content-type": format!("application/soap+xml; charset=utf-8; action=\"{action}\"")})
+            }
+        },
+        _ => return fail("version precisa ser 1.1 ou 1.2."),
+    };
+    let signing = endpoint.signing();
+    if let ApiAuth::WsSecurity { username, digest } = &signing {
+        envelope = crate::api::wsdl::with_username_token(&envelope, username, secret, *digest)
+            .map_err(CommandError::Failed)?;
+    }
+    let base = format!(
+        "{}://{}:{}",
+        crate::scheme(endpoint.https),
+        crate::bracket(&endpoint.host),
+        endpoint.port
+    );
+    let call =
+        json!({"method": "POST", "path": endpoint.path, "body": envelope, "headers": headers});
+    let mut rows = web(&base, &call, &signing, &endpoint.headers, secret).await?;
+    if field(command, "response") == Some("json") {
+        for row in &mut rows {
+            if let Some(body) = row["body"]
+                .as_str()
+                .and_then(crate::api::wsdl::body_as_json)
+            {
+                row["body"] = body;
+            }
+        }
+    }
+    Ok(rows)
 }
 
 // --- Document and key-value stores ------------------------------------------------------------
@@ -1413,38 +1768,148 @@ async fn memcached(endpoint: KeyValueEndpoint, command: &Value) -> Rows {
         request.push_str(data);
         request.push_str("\r\n");
     }
+    let reply = MemcachedReply::of(line);
+    request.push_str(reply.barrier());
     reader.get_mut().write_all(request.as_bytes()).await?;
-    let mut lines = Vec::new();
-    loop {
-        let mut reply = String::new();
-        if reader.read_line(&mut reply).await? == 0 || lines.len() >= MAX_ROWS {
-            break;
-        }
-        let reply = reply.trim_end_matches(['\r', '\n']).to_owned();
-        let done = matches!(
-            reply.as_str(),
-            "END"
-                | "STORED"
-                | "NOT_STORED"
-                | "EXISTS"
-                | "NOT_FOUND"
-                | "DELETED"
-                | "TOUCHED"
-                | "OK"
-                | "ERROR"
-        ) || reply.starts_with("CLIENT_ERROR")
-            || reply.starts_with("SERVER_ERROR")
-            || reply.starts_with("VERSION")
-            || reply.parse::<u64>().is_ok();
-        lines.push(text(reply));
-        if done {
-            break;
+    Ok(vec![memcached_reply(&mut reader, reply).await?])
+}
+
+/// How a Memcached command's answer ends.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum MemcachedReply {
+    /// One line: storage, `incr`, `delete`, `version`…
+    Line,
+    /// Items or statistics, closed by `END` (`EN` in the meta dump).
+    UntilEnd,
+    /// Meta commands may stay silent (`q` flag), so a `mn` after them marks the end.
+    UntilNoop,
+    /// `noreply`: nothing comes back; a `version` after it proves the server took the command.
+    Nothing,
+}
+
+impl MemcachedReply {
+    fn of(line: &str) -> Self {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words.as_slice() {
+            ["mg" | "ms" | "md" | "ma" | "me", ..] => Self::UntilNoop,
+            ["get" | "gets" | "gat" | "gats" | "stats", ..]
+            | ["lru_crawler", "metadump" | "mgdump", ..] => Self::UntilEnd,
+            [_, .., "noreply"] => Self::Nothing,
+            _ => Self::Line,
         }
     }
-    Ok(vec![json!({ "lines": lines })])
+
+    fn barrier(self) -> &'static str {
+        match self {
+            Self::UntilNoop => "mn\r\n",
+            Self::Nothing => "version\r\n",
+            Self::Line | Self::UntilEnd => "",
+        }
+    }
+}
+
+/// Reads one answer as `{"lines": […]}`. Values are read by their announced size, so a value
+/// that looks like a protocol line ("1", "END") never ends the answer early. An answer that
+/// could not be read to its end says so in `truncated`.
+async fn memcached_reply<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    reply: MemcachedReply,
+) -> Result<Value, CommandError> {
+    let mut lines = Vec::new();
+    let mut size = 0;
+    let truncated = loop {
+        if lines.len() >= MAX_ROWS || size > MAX_BODY {
+            break Some("A resposta passou do limite; peça menos chaves.");
+        }
+        let mut line = Vec::new();
+        if (&mut *reader)
+            .take(MAX_BODY as u64)
+            .read_until(b'\n', &mut line)
+            .await?
+            == 0
+        {
+            break Some("O servidor fechou a conexão antes do fim da resposta.");
+        }
+        size += line.len();
+        let line = String::from_utf8_lossy(&line)
+            .trim_end_matches(['\r', '\n'])
+            .to_owned();
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let failed = matches!(
+            words.first(),
+            Some(&("ERROR" | "CLIENT_ERROR" | "SERVER_ERROR"))
+        );
+        let done = failed
+            || match reply {
+                MemcachedReply::Line => true,
+                MemcachedReply::UntilEnd => {
+                    matches!(line.as_str(), "END" | "EN" | "OK" | "RESET")
+                }
+                MemcachedReply::UntilNoop => line == "MN",
+                MemcachedReply::Nothing => words.first() == Some(&"VERSION"),
+            };
+        // `VALUE <key> <flags> <bytes> [<cas>]` and `VA <bytes> <flags>*` announce a data block.
+        let block = match (reply, words.as_slice()) {
+            (MemcachedReply::UntilEnd, ["VALUE", _, _, bytes, ..])
+            | (MemcachedReply::UntilNoop, ["VA", bytes, ..]) => bytes.parse::<usize>().ok(),
+            _ => None,
+        };
+        // The barrier's own answer is not part of the command's.
+        if !done || failed || matches!(reply, MemcachedReply::Line | MemcachedReply::UntilEnd) {
+            lines.push(text(line));
+        }
+        if done {
+            break None;
+        }
+        if let Some(bytes) = block {
+            if size + bytes > MAX_BODY {
+                break Some("A resposta passou do limite; peça menos chaves.");
+            }
+            let mut data = vec![0; bytes + 2];
+            if reader.read_exact(&mut data).await.is_err() {
+                break Some("O servidor fechou a conexão antes do fim da resposta.");
+            }
+            size += data.len();
+            data.truncate(bytes);
+            lines.push(text(String::from_utf8_lossy(&data)));
+        }
+    };
+    let mut row = json!({ "lines": lines });
+    if let Some(reason) = truncated {
+        row["truncated"] = json!(reason);
+    }
+    Ok(row)
 }
 
 // --- Files and messaging -----------------------------------------------------------------------
+
+/// One shell command. A cancel, the deadline or too much output stops it on the server.
+async fn ssh(
+    endpoint: SshEndpoint,
+    secret: Zeroizing<String>,
+    command: Value,
+    deadline: Instant,
+    cancel: watch::Receiver<bool>,
+) -> Rows {
+    let time = deadline.saturating_duration_since(Instant::now());
+    let ending = tokio::task::spawn_blocking(move || {
+        crate::ssh::exec(
+            &endpoint,
+            &secret,
+            field(&command, "command").unwrap_or(""),
+            field(&command, "stdin").unwrap_or("").as_bytes(),
+            time,
+            &cancel,
+        )
+    })
+    .await?;
+    match ending {
+        Ok(crate::ssh::Ending::Rows(rows)) => Ok(rows),
+        Ok(crate::ssh::Ending::Cancelled(true)) => Err(CommandError::CancelledConfirmed),
+        Ok(crate::ssh::Ending::Cancelled(false)) => Err(CommandError::Cancelled),
+        Err(error) => fail(error),
+    }
+}
 
 fn sftp(endpoint: SftpEndpoint, key: &str, command: &Value, timeout_ms: u64) -> Rows {
     use std::io::{Read, Write};
@@ -1456,8 +1921,8 @@ fn sftp(endpoint: SftpEndpoint, key: &str, command: &Value, timeout_ms: u64) -> 
         Ok(std::path::Path::new(&endpoint.root).join(path.trim_start_matches('/')))
     };
     let path = inside(relative)?;
-    let (_session, sftp) = crate::sftp::connect(&endpoint, key, timeout_ms)
-        .map_err(|_| CommandError::Failed("Não foi possível conectar ao SFTP.".into()))?;
+    let (_session, sftp) =
+        crate::sftp::open(&endpoint, key, timeout_ms).map_err(CommandError::Failed)?;
     let row = match field(command, "action").unwrap_or("") {
         "list" => {
             let entries = sftp.readdir(&path)?;
@@ -1508,8 +1973,37 @@ fn sftp(endpoint: SftpEndpoint, key: &str, command: &Value, timeout_ms: u64) -> 
     Ok(vec![row])
 }
 
+/// Publishes one message; the confirm says whether a queue took it.
+pub(crate) async fn publish(
+    channel: &lapin::Channel,
+    command: &Value,
+) -> lapin::Result<lapin::publisher_confirm::PublisherConfirm> {
+    channel
+        .basic_publish(
+            field(command, "exchange").unwrap_or(""),
+            field(command, "routing_key")
+                .or(field(command, "queue"))
+                .unwrap_or(""),
+            lapin::options::BasicPublishOptions {
+                // Without it the server drops a message no queue takes, and still confirms.
+                mandatory: true,
+                ..Default::default()
+            },
+            field(command, "body").unwrap_or("").as_bytes(),
+            lapin::BasicProperties::default().with_delivery_mode(2),
+        )
+        .await
+}
+
+pub(crate) fn returned(message: &lapin::message::BasicReturnMessage) -> String {
+    format!(
+        "A mensagem não chegou a nenhuma fila e foi devolvida pelo RabbitMQ ({} {}). Confira o nome da fila, ou o exchange e a routing key.",
+        message.reply_code, message.reply_text
+    )
+}
+
 async fn rabbitmq(endpoint: RabbitEndpoint, password: &str, command: &Value) -> Rows {
-    use lapin::{options::*, BasicProperties};
+    use lapin::{options::*, publisher_confirm::Confirmation};
     if !endpoint.valid() || password.is_empty() {
         return fail("Conexão inválida.");
     }
@@ -1520,19 +2014,11 @@ async fn rabbitmq(endpoint: RabbitEndpoint, password: &str, command: &Value) -> 
             channel
                 .confirm_select(ConfirmSelectOptions::default())
                 .await?;
-            let confirm = channel
-                .basic_publish(
-                    field(command, "exchange").unwrap_or(""),
-                    field(command, "routing_key")
-                        .or(field(command, "queue"))
-                        .unwrap_or(""),
-                    BasicPublishOptions::default(),
-                    field(command, "body").unwrap_or("").as_bytes(),
-                    BasicProperties::default().with_delivery_mode(2),
-                )
-                .await?
-                .await?;
-            json!({"published": true, "acked": confirm.is_ack()})
+            match publish(&channel, command).await?.await? {
+                Confirmation::Ack(None) => json!({"published": true, "acked": true}),
+                Confirmation::Ack(Some(message)) => return fail(returned(&message)),
+                _ => return fail("O RabbitMQ recusou a mensagem. Ela não foi publicada."),
+            }
         }
         "get" => {
             let queue = field(command, "queue").unwrap_or("");
@@ -1629,6 +2115,143 @@ async fn kafka(
 
 #[cfg(test)]
 mod tests {
+    async fn memcached_answer(command: &str, wire: &str) -> Value {
+        let mut reader = BufReader::new(wire.as_bytes());
+        match memcached_reply(&mut reader, MemcachedReply::of(command)).await {
+            Ok(row) => row,
+            Err(_) => panic!("{command}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn memcached_values_that_look_like_protocol_do_not_end_the_answer() {
+        let row = memcached_answer(
+            "get a b c",
+            "VALUE a 0 1\r\n1\r\nVALUE b 0 3\r\nEND\r\nVALUE c 0 4\r\nx\r\ny\r\nEND\r\n",
+        )
+        .await;
+        assert_eq!(
+            row,
+            json!({"lines": ["VALUE a 0 1", "1", "VALUE b 0 3", "END", "VALUE c 0 4", "x\r\ny", "END"]})
+        );
+        assert_eq!(
+            memcached_answer("incr n 1", "42\r\n").await,
+            json!({"lines": ["42"]})
+        );
+        let cut = memcached_answer("get a b", "VALUE a 0 1\r\n1\r\n").await;
+        assert!(cut["truncated"].is_string());
+    }
+
+    #[tokio::test]
+    async fn memcached_meta_commands_end_at_their_own_answer() {
+        for (command, wire, lines) in [
+            ("mg k v", "EN\r\nMN\r\n", json!(["EN"])),
+            (
+                "mg k v",
+                "VA 2 t0\r\nMN\r\nMN\r\n",
+                json!(["VA 2 t0", "MN"]),
+            ),
+            ("md k q", "MN\r\n", json!([])),
+            ("ms k 2", "HD\r\nMN\r\n", json!(["HD"])),
+            // Servers older than 1.6 do not know them.
+            ("mg k v", "ERROR\r\nERROR\r\n", json!(["ERROR"])),
+            ("mn", "MN\r\n", json!(["MN"])),
+            ("set k 0 0 1 noreply", "VERSION 1.6.0\r\n", json!([])),
+        ] {
+            let row = memcached_answer(command, wire).await;
+            assert_eq!(row, json!({ "lines": lines }), "{command}");
+        }
+    }
+
+    #[test]
+    fn dates_and_binary_are_readable() {
+        use mssql::{time, ColumnData};
+        let day = time::Date::new(739_607); // 2025-12-23
+        let noon = time::Time::new(432_001_234_567, 7);
+        let at = time::DateTime2::new(day, noon);
+        for (data, shown) in [
+            (ColumnData::Date(Some(day)), json!("2025-12-23")),
+            (ColumnData::Time(Some(noon)), json!("12:00:00.1234567")),
+            (
+                ColumnData::DateTime2(Some(at)),
+                json!("2025-12-23T12:00:00.1234567"),
+            ),
+            (
+                ColumnData::DateTimeOffset(Some(time::DateTimeOffset::new(at, -780))),
+                json!("2025-12-22T23:00:00.1234567-13:00"),
+            ),
+            (
+                ColumnData::DateTime(Some(time::DateTime::new(0, 25_919_999))),
+                json!("1900-01-01T23:59:59.997"),
+            ),
+            (
+                ColumnData::SmallDateTime(Some(time::SmallDateTime::new(59, 61))),
+                json!("1900-03-01T01:01:00"),
+            ),
+            (ColumnData::Date(None), Value::Null),
+            (
+                ColumnData::Binary(Some(vec![0u8, 0xff].into())),
+                json!("0x00ff"),
+            ),
+        ] {
+            assert_eq!(mssql_value(&data), shown);
+        }
+        assert_eq!(iso_date(0), "1970-01-01");
+        assert_eq!(iso_date(11_016), "2000-02-29");
+        assert_eq!(iso_date(-719_162), "0001-01-01");
+        assert_eq!(big_decimal(&[0xff], 2), "-0.01");
+        assert_eq!(big_decimal(&[0x04, 0xd2], 2), "12.34");
+        use scylla::value::{CqlDate, CqlTimestamp, CqlValue};
+        assert_eq!(cql(CqlValue::Date(CqlDate(1 << 31))), "1970-01-01");
+        assert_eq!(
+            cql(CqlValue::Timestamp(CqlTimestamp(-1))),
+            "1969-12-31T23:59:59.999Z"
+        );
+    }
+
+    /// Real server: a SELECT carries only its own rows, a write says how many it changed, and
+    /// a statement that must be alone in its batch is sent alone.
+    #[tokio::test]
+    #[ignore = "set HEIMDALL_TEST_MSSQL_CANCEL"]
+    async fn sql_server_rows_dates_and_counts() {
+        let Ok(target) = std::env::var("HEIMDALL_TEST_MSSQL_CANCEL") else {
+            eprintln!("skipped: set HEIMDALL_TEST_MSSQL_CANCEL");
+            return;
+        };
+        let parts: Vec<&str> = target.splitn(5, ':').collect();
+        let ask = |statement: &'static str| {
+            let job = CommandJob {
+                kind: "sql_server".into(),
+                endpoint: json!({"host": parts[0], "port": parts[1].parse::<u16>().unwrap(), "database": "tempdb", "username": parts[3], "trust_server_certificate": true}),
+                secret: Zeroizing::new(parts[4].to_owned()),
+                command: json!({ "statement": statement }),
+                deadline_epoch: 4_000_000_000,
+                schema: None,
+                sqlite_root: None,
+            };
+            async move {
+                let (_cancel, receiver) = watch::channel(false);
+                match run(job, receiver).await {
+                    Ok(rows) => Value::Array(rows),
+                    Err(CommandError::Failed(error)) => panic!("{statement}: {error}"),
+                    Err(_) => panic!("{statement}: cancelled"),
+                }
+            }
+        };
+        assert_eq!(
+            ask("SELECT CAST('2026-01-02T03:04:05.67' AS datetime2(2)) AS at, CAST('2026-01-02' AS date) AS day, 0x0aff AS bin").await,
+            json!([{"at": "2026-01-02T03:04:05.67", "day": "2026-01-02", "bin": "0x0aff"}])
+        );
+        assert_eq!(ask("SELECT 1 AS n WHERE 1 = 0").await, json!([]));
+        assert_eq!(
+            ask("DECLARE @t TABLE(n int); INSERT INTO @t VALUES (1),(2),(3)").await,
+            json!([{"rows_affected": 3}])
+        );
+        ask("CREATE OR ALTER PROCEDURE dbo.heimdall_alone AS SELECT 7 AS n").await;
+        assert_eq!(ask("EXEC dbo.heimdall_alone").await, json!([{ "n": 7 }]));
+        ask("DROP PROCEDURE dbo.heimdall_alone").await;
+    }
+
     /// A long command, cancelled after a second, must end as confirmed by the server.
     /// `target` is `host:port:database:user:password`; the test is skipped when it is unset.
     async fn cancel_is_confirmed(
@@ -1655,6 +2278,7 @@ mod tests {
             secret: Zeroizing::new(parts[4].to_owned()),
             command: command(statement),
             deadline_epoch: 4_000_000_000,
+            schema: None,
             sqlite_root: None,
         };
         let (cancel, receiver) = watch::channel(false);
@@ -1749,6 +2373,7 @@ mod tests {
                 secret: Zeroizing::new(parts[4].to_owned()),
                 command,
                 deadline_epoch: 4_000_000_000,
+                schema: None,
                 sqlite_root: None,
             };
             let (_cancel, receiver) = watch::channel(false);
@@ -1869,6 +2494,7 @@ mod tests {
             secret: Zeroizing::new(String::new()),
             command: serde_json::json!({ "statement": "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT count(*) FROM n" }),
             deadline_epoch: 4_000_000_000,
+            schema: None,
             sqlite_root: Some((root.path().into(), protected)),
         };
         let (cancel, receiver) = watch::channel(false);
@@ -1898,6 +2524,7 @@ mod tests {
             secret: Zeroizing::new(parts[4].clone()),
             command: serde_json::json!({ "statement": statement }),
             deadline_epoch: 4_000_000_000,
+            schema: None,
             sqlite_root: None,
         };
         let (_keep, idle) = watch::channel(false);
@@ -1933,6 +2560,7 @@ mod tests {
                 secret: Zeroizing::new("hdpass".into()),
                 command,
                 deadline_epoch: 4_000_000_000,
+                schema: None,
                 sqlite_root: None,
             };
             async move {
@@ -1942,13 +2570,15 @@ mod tests {
         };
         let rabbit =
             json!({"host": "127.0.0.1", "port": 5673, "username": "hd", "virtual_host": "loja"});
-        assert!(call(
+        // No such queue: the answer comes back only after signing in.
+        let answer = call(
             "rabbitmq",
             rabbit.clone(),
-            json!({"action": "publish", "routing_key": "nada", "body": "x"})
-        )
-        .await
-        .is_ok());
+            json!({"action": "publish", "routing_key": "nada", "body": "x"}),
+        );
+        assert!(
+            matches!(answer.await, Err(CommandError::Failed(why)) if why.contains("nenhuma fila"))
+        );
         let wrong =
             json!({"host": "127.0.0.1", "port": 5673, "username": "hd", "virtual_host": "outro"});
         assert!(call(
@@ -2022,6 +2652,7 @@ mod tests {
                 secret: Zeroizing::new(secret.into()),
                 command,
                 deadline_epoch: 4_000_000_000,
+                schema: None,
                 sqlite_root: None,
             };
             async move {
@@ -2044,11 +2675,8 @@ mod tests {
         let rabbit =
             |tls: &str| json!({"host": "localhost", "port": 5674, "username": "hd", "tls": tls});
         let publish = json!({"action": "publish", "routing_key": "nada", "body": "x"});
-        assert!(
-            call("rabbitmq", rabbit("require"), "hdpass", publish.clone())
-                .await
-                .is_ok()
-        );
+        let answer = call("rabbitmq", rabbit("require"), "hdpass", publish.clone()).await;
+        assert!(matches!(answer, Err(CommandError::Failed(why)) if why.contains("nenhuma fila")));
         assert!(call("rabbitmq", rabbit("verify"), "hdpass", publish)
             .await
             .is_err());

@@ -7,9 +7,9 @@ import { t } from './i18n'
 
 const steps = [t('Add a connection'), t('Connect your MCP client'), t('Done')]
 
-type Props = { token: string; connections: Connection[]; added: (record: Connection) => void; finish: () => void }
+type Props = { notify: (message: string) => void; token: string; connections: Connection[]; added: (record: Connection) => void; finish: () => void }
 
-export function Onboarding({ token, connections, added, finish }: Props) {
+export function Onboarding({ token, connections, added, finish, notify }: Props) {
   const [step, setStep] = useState(0)
   const [creating, setCreating] = useState(false)
   const [clientToken, setClientToken] = useState('')
@@ -46,6 +46,6 @@ export function Onboarding({ token, connections, added, finish }: Props) {
         {step < steps.length - 1 ? <button className="button primary" onClick={() => setStep(step + 1)}>{t('Continue')}</button> : <button className="button primary" onClick={finish}>{t('Go to requests')}</button>}
       </footer>
     </div>
-    {creating && <CreateConnection token={token} close={() => setCreating(false)} created={record => { added(record); setCreating(false) }} />}
+    {creating && <CreateConnection token={token} notify={notify} close={() => setCreating(false)} created={record => { added(record); setCreating(false) }} />}
   </div>
 }

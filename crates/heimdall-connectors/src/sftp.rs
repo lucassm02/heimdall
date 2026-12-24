@@ -3,10 +3,9 @@ use heimdall_domain::inspector::{ResultPolicy, MAX_BATCH_BYTES, MAX_CELL_BYTES};
 use heimdall_domain::ReadOutcome;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use ssh2::{HashType, Session, Sftp};
+use ssh2::{Session, Sftp};
 use std::{
     io::Read,
-    net::{SocketAddr, TcpStream, ToSocketAddrs},
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -36,30 +35,13 @@ impl SftpEndpoint {
     pub fn valid(&self) -> bool {
         crate::valid_host(&self.host)
             && self.port != 0
-            && !self.username.is_empty()
-            && self.username.len() <= 64
-            && self
-                .username
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+            && crate::ssh::valid_user(&self.username)
             && self.root.starts_with('/')
             && self.root.len() <= 1024
             && self.root != "/"
             && safe_segments(&self.root[1..])
-            && self.host_key_sha256.len() == 64
-            && self
-                .host_key_sha256
-                .bytes()
-                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            && crate::ssh::fingerprint(&self.host_key_sha256).is_some()
             && matches!(self.auth.as_deref(), None | Some("password" | "key"))
-    }
-
-    /// The first address the host resolves to. The pinned host key still has to match.
-    fn address(&self) -> Option<SocketAddr> {
-        (self.host.as_str(), self.port)
-            .to_socket_addrs()
-            .ok()?
-            .next()
     }
 }
 
@@ -98,45 +80,27 @@ fn safe_segments(value: &str) -> bool {
         && !value.bytes().any(|c| c < 0x20 || c == 0x7f || c == b'\\')
 }
 
-pub(crate) fn connect(
+/// Signs in and opens the file subsystem; the error says what went wrong.
+pub(crate) fn open(
     endpoint: &SftpEndpoint,
-    private_key: &str,
+    secret: &str,
     timeout_ms: u64,
-) -> Result<(Session, Sftp), ReadOutcome> {
-    if !endpoint.valid() || private_key.is_empty() || private_key.len() > 4096 {
-        return Err(ReadOutcome::Failed);
+) -> Result<(Session, Sftp), String> {
+    if !endpoint.valid() || secret.is_empty() {
+        return Err("Conexão inválida.".into());
     }
-    let address = endpoint.address().ok_or(ReadOutcome::Failed)?;
-    let duration = Duration::from_millis(timeout_ms.min(5000));
-    let tcp = TcpStream::connect_timeout(&address, duration).map_err(|_| ReadOutcome::Failed)?;
-    tcp.set_read_timeout(Some(Duration::from_millis(timeout_ms)))
-        .map_err(|_| ReadOutcome::Failed)?;
-    tcp.set_write_timeout(Some(Duration::from_millis(timeout_ms)))
-        .map_err(|_| ReadOutcome::Failed)?;
-    let mut session = Session::new().map_err(|_| ReadOutcome::Failed)?;
-    session.set_tcp_stream(tcp);
-    session.set_timeout(timeout_ms as u32);
-    session.handshake().map_err(|_| ReadOutcome::Failed)?;
-    let hash = session
-        .host_key_hash(HashType::Sha256)
-        .ok_or(ReadOutcome::Failed)?;
-    let actual = hash
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    if actual != endpoint.host_key_sha256 {
-        return Err(ReadOutcome::Failed);
-    }
-    let signed_in = if endpoint.auth.as_deref() == Some("password") {
-        session.userauth_password(&endpoint.username, private_key)
-    } else {
-        session.userauth_pubkey_memory(&endpoint.username, None, private_key, None)
-    };
-    signed_in.map_err(|_| ReadOutcome::Failed)?;
-    if !session.authenticated() {
-        return Err(ReadOutcome::Failed);
-    }
-    let sftp = session.sftp().map_err(|_| ReadOutcome::Failed)?;
+    let session = crate::ssh::open(
+        &endpoint.host,
+        endpoint.port,
+        &endpoint.username,
+        &endpoint.host_key_sha256,
+        endpoint.auth.as_deref() == Some("password"),
+        secret,
+        Duration::from_millis(timeout_ms),
+    )?;
+    let sftp = session
+        .sftp()
+        .map_err(|error| format!("O servidor não abriu o SFTP: {error}."))?;
     Ok((session, sftp))
 }
 
@@ -147,7 +111,8 @@ fn read_object(
     cancel: watch::Receiver<bool>,
 ) -> Result<Vec<u8>, ReadOutcome> {
     let deadline = std::time::Instant::now() + Duration::from_millis(template.timeout_ms);
-    let (_session, sftp) = connect(&endpoint, &private_key, template.timeout_ms)?;
+    let (_session, sftp) =
+        open(&endpoint, &private_key, template.timeout_ms).map_err(|_| ReadOutcome::Failed)?;
     if *cancel.borrow() {
         return Err(ReadOutcome::CancelledLocal);
     }
@@ -185,15 +150,11 @@ fn read_object(
     Ok(bytes)
 }
 
-pub async fn test_connection(endpoint: SftpEndpoint, private_key: Zeroizing<String>) -> bool {
-    tokio::task::spawn_blocking(move || {
-        let Ok((_session, sftp)) = connect(&endpoint, &private_key, 5000) else {
-            return false;
-        };
-        sftp.realpath(Path::new(&endpoint.root)).is_ok()
-    })
-    .await
-    .is_ok_and(|ok| ok)
+pub fn test_connection(endpoint: &SftpEndpoint, secret: &str) -> Result<(), String> {
+    let (_session, sftp) = open(endpoint, secret, 10_000)?;
+    sftp.realpath(Path::new(&endpoint.root))
+        .map(|_| ())
+        .map_err(|error| format!("Pasta raiz indisponível: {error}."))
 }
 
 pub struct SftpJob {
@@ -325,11 +286,11 @@ mod tests {
     #[ignore = "requires the local sshd SFTP fixture and HEIMDALL_TEST_SFTP_* variables"]
     async fn real_sftp_pins_host_inspects_and_rejects_escapes() {
         let (endpoint, key) = fixture();
-        assert!(test_connection(endpoint.clone(), key.clone()).await);
+        test_connection(&endpoint, &key).unwrap();
         let mut wrong_host = endpoint.clone();
         wrong_host.host_key_sha256 = "0".repeat(64);
-        assert!(!test_connection(wrong_host, key.clone()).await);
-        assert!(!test_connection(endpoint.clone(), Zeroizing::new("bad-key".into())).await);
+        assert!(test_connection(&wrong_host, &key).is_err());
+        assert!(test_connection(&endpoint, "bad-key").is_err());
         let policy = ResultPolicy {
             fields: vec![
                 FieldRule {

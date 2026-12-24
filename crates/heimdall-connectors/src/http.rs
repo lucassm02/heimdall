@@ -1,9 +1,10 @@
 //! Bounded REST connector. Destinations and headers are fixed by an authorized template.
+use crate::api::auth::{ApiAuth, FixedHeaders};
 use futures_util::StreamExt;
 use heimdall_domain::inspector::{ResultPolicy, MAX_BATCH_BYTES};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeMap, net::IpAddr, time::Duration};
+use std::{collections::BTreeMap, time::Duration};
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
@@ -13,24 +14,34 @@ pub struct HttpEndpoint {
     pub host: String,
     pub port: u16,
     pub base_path: String,
+    /// How calls are signed; absent on connections from before 1.1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<ApiAuth>,
+    /// Sent with every call. Not secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: FixedHeaders,
 }
 
 impl HttpEndpoint {
     pub fn valid(&self) -> bool {
         matches!(self.scheme.as_str(), "http" | "https")
-            && self.host.parse::<IpAddr>().is_ok()
+            && crate::valid_host(&self.host)
             && self.port != 0
-            && safe_path(&self.base_path)
+            && crate::api::auth::valid_path(&self.base_path)
+            && self.signing().valid_for_web()
+            && crate::api::auth::valid_headers(&self.headers)
+    }
+
+    /// Before 1.1 every connection sent its secret as a bearer token.
+    pub fn signing(&self) -> ApiAuth {
+        self.auth.clone().unwrap_or(ApiAuth::Bearer)
     }
 
     pub fn url(&self, path: &str) -> Option<reqwest::Url> {
         if !self.valid() || !safe_path(path) {
             return None;
         }
-        let host = match self.host.parse::<IpAddr>().ok()? {
-            IpAddr::V4(ip) => ip.to_string(),
-            IpAddr::V6(ip) => format!("[{ip}]"),
-        };
+        let host = crate::bracket(&self.host);
         reqwest::Url::parse(&format!(
             "{}://{}:{}{}{}",
             self.scheme,
@@ -194,8 +205,6 @@ pub async fn execute(
         || !job.template.valid()
         || !job.template.accepts(&job.parameters)
         || !job.result_policy.valid()
-        || job.bearer.is_empty()
-        || job.bearer.len() > 4096
         || job.idempotency_key.len() > 128
         || job
             .idempotency_key
@@ -221,6 +230,13 @@ pub async fn execute(
     if url.as_str().len() > job.template.max_request_bytes {
         return Err(HttpFailure::Rejected);
     }
+    let signature = crate::api::auth::sign_template(
+        &job.endpoint.signing(),
+        &job.endpoint.headers,
+        &job.bearer,
+    )
+    .await
+    .ok_or(HttpFailure::Rejected)?;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
@@ -233,8 +249,10 @@ pub async fn execute(
         HttpMethod::Get => client.get(url),
         HttpMethod::Post => client.post(url),
     }
-    .header("accept", "application/json")
-    .bearer_auth(job.bearer.as_str());
+    .header("accept", "application/json");
+    for (name, value) in &signature {
+        request = request.header(name, value);
+    }
     for (name, value) in &job.template.headers {
         request = request.header(name, value);
     }
@@ -382,6 +400,8 @@ mod tests {
                 host: "127.0.0.1".into(),
                 port,
                 base_path: "/api".into(),
+                auth: None,
+                headers: None,
             },
             template: HttpTemplate {
                 method,
@@ -491,6 +511,8 @@ mod tests {
             host: "127.0.0.1".into(),
             port: 80,
             base_path: "/api".into(),
+            auth: None,
+            headers: None,
         };
         assert!(endpoint.url("/orders").is_some());
         assert!(endpoint.url("/../admin").is_none());

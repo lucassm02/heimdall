@@ -1,4 +1,6 @@
+use crate::calls::{Mode, Prepared, CALL};
 use crate::{
+    batch::BATCH,
     policy::{self, Decision, PolicySet},
     store::{Principal, Store, StoreError},
 };
@@ -319,7 +321,10 @@ impl OperationTemplate {
             Self::Sqs(value) => value.accepts(parameters),
             Self::RabbitMq(value) => value.accepts(parameters),
             Self::Kafka(value) => value.accepts(parameters),
-            Self::Command(kind) => heimdall_connectors::command::valid(kind, parameters),
+            Self::Command(kind) => {
+                heimdall_connectors::command::valid(kind, parameters)
+                    || heimdall_connectors::batch::valid_batch(kind, parameters)
+            }
         }
     }
 
@@ -475,7 +480,7 @@ pub struct AgentRisk {
 }
 
 impl AgentRisk {
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         matches!(self.level.as_str(), "low" | "moderate" | "high")
             && !self.reason.trim().is_empty()
             && self.reason.len() <= 400
@@ -505,7 +510,7 @@ pub struct CommandRule {
     pub created_at: String,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub struct RequestRecord {
     pub id: String,
     pub correlation_id: String,
@@ -514,6 +519,22 @@ pub struct RequestRecord {
     pub decision: String,
     pub reason: String,
     pub policy_version: i64,
+    /// What the operator wrote for the agent when deciding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    /// Why the run ended without a result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+    /// When the command reached the target (UTC) and how long it took there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executed_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<i64>,
+    /// How a batch ended: confirmed, failed, uncertain and not sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch: Option<Value>,
+    #[serde(skip)]
+    pub is_batch: bool,
 }
 
 #[derive(Serialize)]
@@ -725,15 +746,23 @@ impl Store {
         actor: &Principal,
         input: SubmitInput,
     ) -> Result<RequestRecord, StoreError> {
-        self.submit(actor, input, None)
+        self.submit(actor, input, None, None, None, None)
     }
 
-    fn submit(
+    pub(crate) fn submit(
         &self,
         actor: &Principal,
         input: SubmitInput,
         risk: Option<&AgentRisk>,
+        source: Option<&str>,
+        call: Option<&Prepared>,
+        batch: Option<&Value>,
     ) -> Result<RequestRecord, StoreError> {
+        // Only `submit_batch` writes one; sent as an ordinary command it would skip its rules.
+        let batching = source == Some(BATCH) && batch.is_some();
+        if heimdall_connectors::batch::is_batch(&input.parameters) != batching {
+            return Err(StoreError::Invalid);
+        }
         if risk.is_some_and(|risk| !risk.valid()) {
             return Err(StoreError::Invalid);
         }
@@ -751,7 +780,11 @@ impl Store {
             || serde_json::to_vec(&input.parameters)
                 .map_err(internal)?
                 .len()
-                > 16_384
+                > if batching {
+                    heimdall_connectors::batch::MAX_BYTES + 16_384
+                } else {
+                    16_384
+                }
         {
             return Err(StoreError::Invalid);
         }
@@ -846,10 +879,28 @@ impl Store {
             return Err(StoreError::Unavailable);
         }
         let is_command = matches!(template, OperationTemplate::Command(_));
-        let mut evaluated = if is_command {
-            command_decision(&tx, &input.connection_id, &input.parameters)?
+        let (mut evaluated, pattern_id) = if batching {
+            let waiting = policy::Evaluation {
+                decision: Decision::AwaitingApproval,
+                reason: "batch_new",
+                valid_until_epoch: None,
+            };
+            (waiting, None)
+        } else if is_command {
+            command_decision(
+                &tx,
+                &input.connection_id,
+                &actor.id,
+                &kind,
+                &input.parameters,
+                source,
+                call,
+            )?
         } else {
-            policy::evaluate(&policy, &input.operation_id, input.revision, &resolved, now)
+            (
+                policy::evaluate(&policy, &input.operation_id, input.revision, &resolved, now),
+                None,
+            )
         };
         let single_use = !is_command
             && evaluated.decision == Decision::Authorized
@@ -878,6 +929,16 @@ impl Store {
             .vault
             .encrypt(&id, &payload)
             .map_err(|_| StoreError::Unavailable)?;
+        let shown_call = call
+            .map(Prepared::shown)
+            .or_else(|| batch.cloned())
+            .map(|shown| {
+                let shown = serde_json::to_vec(&shown).map_err(internal)?;
+                self.vault
+                    .encrypt(&call_id(&id), &shown)
+                    .map_err(|_| StoreError::Unavailable)
+            })
+            .transpose()?;
         let connection_fingerprint = connection_fingerprint(&tx, &input.connection_id)?;
         let fingerprint = digest(
             format!(
@@ -904,7 +965,10 @@ impl Store {
             Decision::AwaitingApproval => "awaiting_approval",
             Decision::Denied => "denied",
         };
-        tx.execute("INSERT INTO requests(id,correlation_id,session_id,connection_id,operation_id,revision,idempotency_key,payload_hash,protected_payload,purpose,state,deadline_epoch,idempotency_hash,agent_risk,agent_risk_reason) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",params![id,correlation_id,input.session_id,input.connection_id,input.operation_id,input.revision,input.idempotency_key,payload_hash,encrypted,input.purpose,state,input.deadline_epoch,idem,risk.map(|r| &r.level),risk.map(|r| &r.reason)]).map_err(internal)?;
+        tx.execute("INSERT INTO requests(id,correlation_id,session_id,connection_id,operation_id,revision,idempotency_key,payload_hash,protected_payload,purpose,state,deadline_epoch,idempotency_hash,agent_risk,agent_risk_reason,source,pattern_id,call_name,protected_call) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",params![id,correlation_id,input.session_id,input.connection_id,input.operation_id,input.revision,input.idempotency_key,payload_hash,encrypted,input.purpose,state,input.deadline_epoch,idem,risk.map(|r| &r.level),risk.map(|r| &r.reason),source,pattern_id,call.map(|call| &call.name),shown_call]).map_err(internal)?;
+        if let Some(call) = call.filter(|_| evaluated.reason == "call_allowed") {
+            crate::calls::count_use(&tx, &input.connection_id, &call.name)?;
+        }
         if consume_once {
             tx.execute("INSERT INTO policy_once_uses(policy_id,policy_version,operation_id,revision,request_id) VALUES (?1,?2,?3,?4,?5)",params![policy_id,version,input.operation_id,input.revision,id]).map_err(internal)?;
         }
@@ -927,7 +991,10 @@ impl Store {
                 duration_ms: started.elapsed().as_millis() as i64,
                 outcome: evaluated.reason,
                 correlation_id: &correlation_id,
-                details: None,
+                details: pattern_id
+                    .as_ref()
+                    .map(|id| serde_json::json!({ "pattern_id": id }))
+                    .as_ref(),
             },
         )?;
         if evaluated.decision == Decision::Authorized {
@@ -954,6 +1021,7 @@ impl Store {
             decision: evaluated.decision.as_str().into(),
             reason: evaluated.reason.into(),
             policy_version: version,
+            ..RequestRecord::default()
         })
     }
 
@@ -977,24 +1045,30 @@ impl Store {
         id: &str,
         approve: bool,
     ) -> Result<RequestRecord, StoreError> {
-        self.decide_request_remembering(actor, id, approve, false)
+        self.decide_request_with(actor, id, approve, false, "")
     }
 
     /// Decides one request; with `remember`, the exact command is allowed (or blocked) for
-    /// good on its connection, and later requests with it skip the approval step.
-    pub fn decide_request_remembering(
+    /// good on its connection, and later requests with it skip the approval step. `comment`
+    /// reaches the agent with the decision.
+    pub fn decide_request_with(
         &self,
         actor: &Principal,
         id: &str,
         approve: bool,
         remember: bool,
+        comment: &str,
     ) -> Result<RequestRecord, StoreError> {
         if actor.kind != IdentityKind::Operator
             || (!actor.has(Role::Approve) && !actor.has(Role::Administer))
         {
             return Err(StoreError::Forbidden);
         }
-        self.decide(actor, id, approve, remember, None)
+        let comment = comment.trim();
+        if comment.chars().count() > MAX_COMMENT {
+            return Err(StoreError::Invalid);
+        }
+        self.decide(actor, id, approve, remember, None, comment)
     }
 
     /// The agent approves its own request after asking the user, when the operator turned
@@ -1008,7 +1082,7 @@ impl Store {
         if actor.kind != IdentityKind::Agent || !actor.has(Role::Execute) {
             return Err(StoreError::Forbidden);
         }
-        self.decide(actor, id, true, false, Some(statement))
+        self.decide(actor, id, true, false, Some(statement), "")
     }
 
     fn decide(
@@ -1018,6 +1092,7 @@ impl Store {
         approve: bool,
         remember: bool,
         agent_statement: Option<&Value>,
+        comment: &str,
     ) -> Result<RequestRecord, StoreError> {
         let mut db = self.db.connect().map_err(internal)?;
         let write_wait = Instant::now();
@@ -1048,15 +1123,19 @@ impl Store {
         } else {
             require_scope(&tx, actor, &record.connection_id, Role::Approve)?;
         }
+        // A batch is decided by the operator, and only for these exact messages.
+        if (remember || agent_statement.is_some()) && is_batch_request(&tx, id)? {
+            return Err(StoreError::Forbidden);
+        }
         if !snapshot_valid(&tx, &self.vault, id)? {
             return Err(StoreError::Conflict);
         }
         if remember {
-            let operation_id: String = tx
+            let (operation_id, source, call_name): (String, Option<String>, Option<String>) = tx
                 .query_row(
-                    "SELECT operation_id FROM requests WHERE id=?1",
+                    "SELECT operation_id,source,call_name FROM requests WHERE id=?1",
                     [id],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .map_err(internal)?;
             if operation_id != command_operation_id(&record.connection_id) {
@@ -1074,18 +1153,46 @@ impl Store {
                 .decrypt(id, &payload)
                 .map_err(|_| StoreError::Unavailable)?;
             let command: Value = serde_json::from_slice(&clear).map_err(internal)?;
-            save_command_rule(
-                &tx,
-                actor,
-                &record.connection_id,
-                &command,
-                if approve { "allow" } else { "deny" },
-                "",
-            )?;
+            if approve && source.as_deref() == Some(STRUCTURE) {
+                // "Always" on a structure lookup means every lookup here, not this one table.
+                tx.execute(
+                    "UPDATE connections SET structure_allowed=1 WHERE id=?1",
+                    [&record.connection_id],
+                )
+                .map_err(internal)?;
+                audit(
+                    &tx,
+                    &record.connection_id,
+                    &actor.id,
+                    "structure_allowed",
+                    AuditMeta::new("allowed"),
+                )?;
+            } else if let Some(name) = call_name {
+                // "Always" on a call means the call, with any parameters and for any agent.
+                let mode = if approve { Mode::Allow } else { Mode::Block };
+                crate::calls::set_mode(
+                    &tx,
+                    &actor.id,
+                    &record.connection_id,
+                    &name,
+                    mode,
+                    &Default::default(),
+                )?;
+            } else {
+                save_command_rule(
+                    &tx,
+                    actor,
+                    &record.connection_id,
+                    &command,
+                    if approve { "allow" } else { "deny" },
+                    "",
+                )?;
+            }
         }
         let decision = if approve { "authorized" } else { "denied" };
+        let comment = Some(comment).filter(|text| !text.is_empty());
         let state = if approve { "queued" } else { "denied" };
-        let changed = tx.execute("UPDATE decisions SET decision=?1,actor_id=?2,consumed_at=CURRENT_TIMESTAMP WHERE request_id=?3 AND consumed_at IS NULL",params![decision,actor.id,id]).map_err(internal)?;
+        let changed = tx.execute("UPDATE decisions SET decision=?1,actor_id=?2,comment=?4,consumed_at=CURRENT_TIMESTAMP WHERE request_id=?3 AND consumed_at IS NULL",params![decision,actor.id,id,comment]).map_err(internal)?;
         if changed != 1 {
             return Err(StoreError::Conflict);
         }
@@ -1136,6 +1243,7 @@ impl Store {
             } else {
                 "operator_decision".into()
             },
+            comment: comment.map(str::to_owned),
             ..record
         })
     }
@@ -1149,7 +1257,15 @@ impl Store {
     ) -> Result<RequestRecord, StoreError> {
         // The command's shape is checked after variables resolve, in submit_request.
         self.ensure_command_operation(actor, &input.connection_id)?;
-        let command = heimdall_connectors::command::canonical(&input.command);
+        // A call becomes the command it stands for; from here on, that is what is approved and run.
+        let call = self
+            .prepare_call(actor, &input.connection_id, &input.command)?
+            .transpose()
+            .map_err(|_| StoreError::Invalid)?;
+        let command = match &call {
+            Some(call) => call.command.clone(),
+            None => heimdall_connectors::command::canonical(&input.command),
+        };
         let session_id = match input.session_id {
             Some(id) => id,
             None => self.create_session(actor)?,
@@ -1166,16 +1282,50 @@ impl Store {
                 idempotency_key: input
                     .idempotency_key
                     .unwrap_or_else(|| Uuid::new_v4().to_string()),
-                deadline_epoch: input
-                    .deadline_epoch
-                    .unwrap_or_else(|| epoch() + COMMAND_MAX_SECONDS - 60),
+                deadline_epoch: input.deadline_epoch.unwrap_or_else(default_deadline),
             },
             Some(&input.risk),
+            call.as_ref().map(|_| CALL),
+            call.as_ref(),
+            None,
+        )
+    }
+
+    /// Looks up tables or columns with SQL Heimdall writes itself (`structure.rs`). It asks for
+    /// approval like any command unless the connection allows structure lookups.
+    pub fn submit_structure(
+        &self,
+        actor: &Principal,
+        lookup: &crate::structure::Lookup,
+    ) -> Result<RequestRecord, StoreError> {
+        self.ensure_command_operation(actor, &lookup.connection_id)?;
+        let kind = self.connection(actor, &lookup.connection_id)?.kind;
+        let command = lookup.command(kind).ok_or(StoreError::Invalid)?;
+        let session_id = self.create_session(actor)?;
+        self.submit(
+            actor,
+            SubmitInput {
+                session_id,
+                connection_id: lookup.connection_id.clone(),
+                operation_id: command_operation_id(&lookup.connection_id),
+                revision: 1,
+                parameters: heimdall_connectors::command::canonical(&command),
+                purpose: lookup.purpose(),
+                idempotency_key: Uuid::new_v4().to_string(),
+                deadline_epoch: epoch() + COMMAND_MAX_SECONDS - 60,
+            },
+            Some(&AgentRisk {
+                level: "low".into(),
+                reason: "Fixed lookup written by Heimdall: reads only names and types from the catalogue, no table data.".into(),
+            }),
+            Some(STRUCTURE),
+            None,
+            None,
         )
     }
 
     /// Creates the connection's command operation the first time it is used.
-    fn ensure_command_operation(
+    pub(crate) fn ensure_command_operation(
         &self,
         actor: &Principal,
         connection_id: &str,
@@ -1370,12 +1520,36 @@ pub(crate) fn require_scope(
         Err(StoreError::NotFound)
     }
 }
-/// A saved rule for this exact command decides it; any other command waits for the operator.
+/// Longest text the operator may send with a decision.
+pub const MAX_COMMENT: usize = 500;
+/// The vault binds each blob to a name; a request has two.
+pub(crate) fn call_id(request_id: &str) -> String {
+    format!("{request_id}:call")
+}
+/// `requests.source` of the lookups Heimdall writes itself.
+const STRUCTURE: &str = "structure";
+
+/// In order: what the API's list of calls blocks, a saved rule for this exact command, a call the
+/// operator allowed, the connection's permission for structure lookups, a pattern the operator
+/// approved for this agent. Any other command waits for the operator. The second value is the pattern that let it through.
 fn command_decision(
     db: &rusqlite::Connection,
     connection_id: &str,
+    agent_id: &str,
+    kind: &str,
     command: &Value,
-) -> Result<policy::Evaluation, StoreError> {
+    source: Option<&str>,
+    call: Option<&Prepared>,
+) -> Result<(policy::Evaluation, Option<String>), StoreError> {
+    let decided = |decision, reason| policy::Evaluation {
+        decision,
+        reason,
+        valid_until_epoch: None,
+    };
+    let listed = crate::calls::decision(db, connection_id, kind, command, call)?;
+    if let Some((false, reason)) = listed {
+        return Ok((decided(Decision::Denied, reason), None));
+    }
     let hash = command_hash(command)?;
     let rule: Option<String> = db
         .query_row(
@@ -1385,23 +1559,65 @@ fn command_decision(
         )
         .optional()
         .map_err(internal)?;
-    Ok(match rule.as_deref() {
-        Some("allow") => policy::Evaluation {
-            decision: Decision::Authorized,
-            reason: "command_allowed",
-            valid_until_epoch: None,
+    match rule.as_deref() {
+        Some("allow") => return Ok((decided(Decision::Authorized, "command_allowed"), None)),
+        Some(_) => return Ok((decided(Decision::Denied, "command_blocked"), None)),
+        None => {}
+    }
+    if let Some((true, reason)) = listed {
+        return Ok((decided(Decision::Authorized, reason), None));
+    }
+    if source == Some(STRUCTURE) {
+        let allowed: bool = db
+            .query_row(
+                "SELECT structure_allowed FROM connections WHERE id=?1",
+                [connection_id],
+                |row| row.get(0),
+            )
+            .map_err(internal)?;
+        if allowed {
+            return Ok((decided(Decision::Authorized, "structure_allowed"), None));
+        }
+    }
+    Ok(
+        match crate::patterns::use_matching(db, connection_id, agent_id, kind, command)? {
+            Some(id) => (decided(Decision::Authorized, "pattern_allowed"), Some(id)),
+            None => (decided(Decision::AwaitingApproval, "command_new"), None),
         },
-        Some(_) => policy::Evaluation {
-            decision: Decision::Denied,
-            reason: "command_blocked",
-            valid_until_epoch: None,
-        },
-        None => policy::Evaluation {
-            decision: Decision::AwaitingApproval,
-            reason: "command_new",
-            valid_until_epoch: None,
-        },
-    })
+    )
+}
+
+pub(crate) fn is_batch_request(db: &rusqlite::Connection, id: &str) -> Result<bool, StoreError> {
+    db.query_row(
+        "SELECT source IS ?2 FROM requests WHERE id=?1",
+        params![id, BATCH],
+        |row| row.get(0),
+    )
+    .map_err(internal)
+}
+
+/// Whether the list of calls or a saved rule refuses this command.
+pub(crate) fn is_blocked(
+    db: &rusqlite::Connection,
+    connection_id: &str,
+    kind: &str,
+    command: &Value,
+    call: Option<&Prepared>,
+) -> Result<bool, StoreError> {
+    let listed = crate::calls::decision(db, connection_id, kind, command, call)?;
+    if matches!(listed, Some((false, _))) {
+        return Ok(true);
+    }
+    db.query_row(
+        "SELECT count(*)>0 FROM command_rules WHERE connection_id=?1 AND command_hash=?2 AND decision='deny'",
+        params![connection_id, command_hash(command)?],
+        |row| row.get(0),
+    )
+    .map_err(internal)
+}
+
+pub(crate) fn default_deadline() -> i64 {
+    epoch() + COMMAND_MAX_SECONDS - 60
 }
 
 fn command_hash(command: &Value) -> Result<String, StoreError> {
@@ -1465,18 +1681,18 @@ fn connection_fingerprint(db: &rusqlite::Connection, id: &str) -> Result<String,
     Ok(digest(format!("{endpoint}:{secret}").as_bytes()))
 }
 fn load_record(db: &rusqlite::Connection, id: &str) -> Result<RequestRecord, StoreError> {
-    db.query_row("SELECT r.id,r.correlation_id,r.connection_id,r.state,d.decision,COALESCE((SELECT outcome FROM audit_events a WHERE a.correlation_id=r.correlation_id AND a.kind IN ('request_evaluated','operator_decided','agent_approved') ORDER BY a.rowid DESC LIMIT 1),''),d.policy_version FROM requests r JOIN decisions d ON d.request_id=r.id WHERE r.id=?1",[id],|row|Ok(RequestRecord{id:row.get(0)?,correlation_id:row.get(1)?,connection_id:row.get(2)?,state:row.get(3)?,decision:row.get(4)?,reason:row.get(5)?,policy_version:row.get(6)?})).optional().map_err(internal)?.ok_or(StoreError::NotFound)
+    db.query_row("SELECT r.id,r.correlation_id,r.connection_id,r.state,d.decision,COALESCE((SELECT outcome FROM audit_events a WHERE a.correlation_id=r.correlation_id AND a.kind IN ('request_evaluated','operator_decided','agent_approved') ORDER BY a.rowid DESC LIMIT 1),''),d.policy_version,d.comment,COALESCE(a.failure,CASE j.final_reason WHEN 'authorization_changed' THEN 'It never ran: while it waited in the queue its deadline passed, or the connection, policy or your access changed. Send it again.' WHEN 'unsupported_endpoint' THEN 'It never ran: the connection''s address or file is no longer allowed. Tell the user to check the connection.' END),strftime('%Y-%m-%dT%H:%M:%SZ',a.dispatched_at),a.duration_ms,(SELECT json_extract(summary_json,'$.batch') FROM result_metadata WHERE id=r.id),r.source IS 'batch' FROM requests r JOIN decisions d ON d.request_id=r.id LEFT JOIN jobs j ON j.request_id=r.id LEFT JOIN attempts a ON a.id=j.attempt_id WHERE r.id=?1",[id],|row|Ok(RequestRecord{id:row.get(0)?,correlation_id:row.get(1)?,connection_id:row.get(2)?,state:row.get(3)?,decision:row.get(4)?,reason:row.get(5)?,policy_version:row.get(6)?,comment:row.get(7)?,failure:row.get(8)?,executed_at:row.get(9)?,duration_ms:row.get(10)?,batch:row.get::<_,Option<String>>(11)?.and_then(|text|serde_json::from_str(&text).ok()),is_batch:row.get(12)?})).optional().map_err(internal)?.ok_or(StoreError::NotFound)
 }
-struct AuditMeta<'a> {
-    version: Option<i64>,
-    decision: Option<&'a str>,
-    duration_ms: i64,
-    outcome: &'a str,
-    correlation_id: &'a str,
-    details: Option<&'a Value>,
+pub(crate) struct AuditMeta<'a> {
+    pub(crate) version: Option<i64>,
+    pub(crate) decision: Option<&'a str>,
+    pub(crate) duration_ms: i64,
+    pub(crate) outcome: &'a str,
+    pub(crate) correlation_id: &'a str,
+    pub(crate) details: Option<&'a Value>,
 }
 impl<'a> AuditMeta<'a> {
-    fn new(outcome: &'a str) -> Self {
+    pub(crate) fn new(outcome: &'a str) -> Self {
         Self {
             version: None,
             decision: None,
@@ -1488,7 +1704,7 @@ impl<'a> AuditMeta<'a> {
     }
 }
 
-fn audit(
+pub(crate) fn audit(
     db: &rusqlite::Connection,
     connection_id: &str,
     actor_id: &str,
@@ -1852,6 +2068,240 @@ mod tests {
             )
             .unwrap();
         assert_eq!(serde_json::from_str::<Value>(&kept).unwrap(), statement);
+    }
+
+    #[test]
+    fn a_batch_cannot_go_in_as_an_ordinary_command() {
+        use serde_json::json;
+        let f = fixture();
+        let queue = f
+            .store
+            .create_api_connection(
+                &f.admin,
+                "Shop".into(),
+                "http",
+                json!({"scheme": "https", "host": "api.shop.test", "port": 443, "base_path": "/v1",
+                    "auth": {"type": "none"}}),
+                String::new(),
+                false,
+            )
+            .unwrap();
+        let batch = heimdall_connectors::batch::payload(
+            1,
+            vec![json!({"method": "DELETE", "path": "/orders/1"})],
+        );
+        let command = CommandInput {
+            session_id: None,
+            connection_id: queue.id.clone(),
+            command: batch.clone(),
+            purpose: "Skip the rules".into(),
+            risk: AgentRisk {
+                level: "low".into(),
+                reason: "Nothing".into(),
+            },
+            idempotency_key: None,
+            deadline_epoch: None,
+        };
+        assert!(matches!(
+            f.store.submit_command(&f.agent, command),
+            Err(StoreError::Invalid)
+        ));
+        // The path of `heimdall_submit_request`, straight at the command operation.
+        f.store
+            .ensure_command_operation(&f.agent, &queue.id)
+            .unwrap();
+        let request = || SubmitInput {
+            session_id: f.store.create_session(&f.agent).unwrap(),
+            connection_id: queue.id.clone(),
+            operation_id: command_operation_id(&queue.id),
+            revision: 1,
+            parameters: batch.clone(),
+            purpose: "Skip the rules".into(),
+            idempotency_key: Uuid::new_v4().to_string(),
+            deadline_epoch: epoch() + 600,
+        };
+        assert!(matches!(
+            f.store.submit_request(&f.agent, request()),
+            Err(StoreError::Invalid)
+        ));
+        // A real one waits; only the operator decides it, and only this once.
+        let shown = json!({"count": 1, "first": 1});
+        let record = f
+            .store
+            .submit(&f.agent, request(), None, Some(BATCH), None, Some(&shown))
+            .unwrap();
+        assert_eq!(record.state, "awaiting_approval");
+        assert!(matches!(
+            f.store
+                .approve_as_agent(&f.agent, &record.id, &json!({"user_approved": true})),
+            Err(StoreError::Forbidden)
+        ));
+        assert!(matches!(
+            f.store
+                .decide_request_with(&f.approver, &record.id, true, true, ""),
+            Err(StoreError::Forbidden)
+        ));
+        let approved = f
+            .store
+            .decide_request(&f.approver, &record.id, true)
+            .unwrap();
+        assert_eq!(approved.state, "queued");
+    }
+
+    #[test]
+    fn each_call_of_an_api_follows_its_own_permission() {
+        use crate::calls::{CallChanges, Mode, ModeChange};
+        use serde_json::json;
+        let f = fixture();
+        let api = f
+            .store
+            .create_api_connection(
+                &f.admin,
+                "Shop".into(),
+                "http",
+                json!({"scheme": "https", "host": "api.shop.test", "port": 443, "base_path": "/v1",
+                    "auth": {"type": "api_key", "name": "X-Key", "in": "header"}}),
+                "super-secret".into(),
+                false,
+            )
+            .unwrap();
+        let get = |path: &str| {
+            json!({"name": "getOrder", "title": "Reads one order", "params": [{"name": "id", "in": "path", "required": true}],
+                "template": {"method": "GET", "path": path}})
+        };
+        let delete = json!({"name": "deleteOrder", "params": [{"name": "id", "in": "path", "required": true}],
+            "template": {"method": "DELETE", "path": "/orders/{id}"}});
+        let save = |calls: Value| {
+            let calls = serde_json::from_value(calls).unwrap();
+            let changes = CallChanges {
+                calls,
+                remove: vec![],
+                source: None,
+                schema: None,
+            };
+            f.store.change_calls(&f.admin, &api.id, changes).unwrap()
+        };
+        let mode = |name: &str, mode: Mode, limits: Value| {
+            let limits = serde_json::from_value(limits).unwrap();
+            let change = ModeChange {
+                names: vec![name.into()],
+                mode,
+                limits,
+            };
+            f.store.call_modes(&f.admin, &api.id, &change).unwrap();
+        };
+        let send = |command: Value| {
+            f.store.submit_command(
+                &f.agent,
+                CommandInput {
+                    session_id: None,
+                    connection_id: api.id.clone(),
+                    command,
+                    purpose: "Check one order".into(),
+                    risk: AgentRisk {
+                        level: "low".into(),
+                        reason: "One read".into(),
+                    },
+                    idempotency_key: None,
+                    deadline_epoch: None,
+                },
+            )
+        };
+        let call = |name: &str, id: i64| send(json!({"call": name, "params": {"id": id}})).unwrap();
+        let shown = |id: &str| {
+            serde_json::to_value(f.store.console_request_detail(&f.approver, id).unwrap()).unwrap()
+        };
+        save(json!([get("/orders/{id}"), delete]));
+
+        // New calls ask, and the operator sees both the call and what is really sent.
+        let first = call("getOrder", 1);
+        assert_eq!(first.state, "awaiting_approval");
+        let detail = shown(&first.id);
+        assert_eq!(
+            detail["parameters"],
+            json!({"method": "GET", "path": "/orders/1"})
+        );
+        assert_eq!(
+            detail["call"],
+            json!({"name": "getOrder", "title": "Reads one order", "params": {"id": 1}})
+        );
+        assert!(matches!(
+            send(json!({"call": "getOrder"})),
+            Err(StoreError::Invalid)
+        ));
+        assert!(matches!(
+            send(json!({"call": "nothing", "params": {}})),
+            Err(StoreError::Invalid)
+        ));
+
+        // "Always allow" on it allows the call, with any parameters.
+        f.store
+            .decide_request_with(&f.approver, &first.id, true, true, "")
+            .unwrap();
+        let second = call("getOrder", 2);
+        assert_eq!(
+            (second.state.as_str(), second.reason.as_str()),
+            ("queued", "call_allowed")
+        );
+        // The same request written by hand still asks: the permission is the call's.
+        assert_eq!(
+            send(json!({"method": "GET", "path": "/orders/3"}))
+                .unwrap()
+                .state,
+            "awaiting_approval"
+        );
+
+        // Inside the limits it runs; outside, it asks.
+        mode(
+            "getOrder",
+            Mode::Allow,
+            json!({"id": {"type": "integer", "max": 10}}),
+        );
+        assert_eq!(call("getOrder", 10).state, "queued");
+        assert_eq!(call("getOrder", 11).state, "awaiting_approval");
+
+        // Blocked, by name or written by hand.
+        mode("deleteOrder", Mode::Block, json!({}));
+        assert_eq!(call("deleteOrder", 1).reason, "call_blocked");
+        assert_eq!(
+            send(json!({"method": "delete", "path": "/orders/1"}))
+                .unwrap()
+                .state,
+            "denied"
+        );
+
+        // New documentation: the changed call asks again, the blocked one stays blocked.
+        let mut changed = delete.clone();
+        changed["template"]["path"] = json!("/v2/orders/{id}");
+        let list = save(json!([get("/v2/orders/{id}"), changed]));
+        assert_eq!(
+            (list.calls[0].mode, list.calls[1].mode),
+            (Mode::Ask, Mode::Block)
+        );
+        assert!(list.calls[0].limits.is_empty());
+
+        // Only the list.
+        let only = crate::variables::ConnectionSettings {
+            calls_only: Some(true),
+            ..Default::default()
+        };
+        f.store
+            .connection_settings(&f.admin, &api.id, only)
+            .unwrap();
+        assert_eq!(
+            send(json!({"method": "GET", "path": "/x"})).unwrap().reason,
+            "calls_only"
+        );
+        assert_eq!(call("getOrder", 5).state, "awaiting_approval");
+        // An approver cannot change permissions in the list itself, and an agent cannot at all.
+        for actor in [&f.agent, &f.approver] {
+            let change = ModeChange {
+                names: vec!["getOrder".into()],
+                mode: Mode::Allow,
+                limits: Default::default(),
+            };
+            assert!(f.store.call_modes(actor, &api.id, &change).is_err());
+        }
     }
 
     #[test]

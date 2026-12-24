@@ -26,6 +26,12 @@ const translations: Record<string, string> = {
   unclassified_operations_require_explicit_policy_review: 'unclassified operation: review the policy',
   free_command: "command written by the agent: may read or change whatever the connection's account reaches",
   command_rule_saved: 'Command rule saved', command_rule_deleted: 'Command rule removed',
+  pattern_requested: 'Permission to stop asking requested', pattern_approved: 'Permission to stop asking given', pattern_denied: 'Permission to stop asking denied', pattern_revoked: 'Permission taken back',
+  result_exported: 'Result saved to a file', result_file_removed: 'Result file removed',
+  call_allowed: 'call you allowed on this connection', call_blocked: 'call you blocked on this connection', calls_only: 'this connection only accepts the calls of its list',
+  batch_new: 'batch send, always asks', confirmed: 'Confirmed', uncertain: 'Uncertain', not_sent: 'Not sent',
+  calls_changed: 'List of calls changed', call_permission_changed: 'Permission of a call changed',
+  pattern_allowed: 'matches a permission you gave this agent', structure_allowed: 'structure lookup, allowed on this connection',
 }
 export const riskTone = (level: string) => level === 'low' ? 'low' : level === 'high' ? 'high' : 'moderate'
 export const riskName = (level: string) => level === 'low' ? t('Low risk') : level === 'high' ? t('High risk') : level === 'moderate' || level === 'medium' ? t('Moderate risk') : label(level)
@@ -47,6 +53,8 @@ export function destination(endpoint: Connection['endpoint']) {
   // A file path can be long; the file name and its folder are enough to recognise it.
   if (typeof value.path === 'string' && !('host' in value)) return value.path.length > 48 ? `…/${value.path.split(/[\\/]/).slice(-2).join('/')}` : value.path
   const base = `${value.host}:${value.port}`
+  // API kinds since 1.1 say how they sign in; their address reads as a URL.
+  if (value.auth) return `${value.scheme === 'https' || value.https === true || value.tls ? 'https' : 'http'}://${base}${value.base_path ?? value.path ?? ''}`.replace(/^(https:.*):443(?=\/|$)|^(http:.*):80(?=\/|$)/, '$1$2').replace(/\/$/, '')
   if (typeof value.scheme === 'string') return `${value.scheme}://${base}${value.base_path ?? ''}`
   // An empty database: a multi-database connection.
   if (value.database === '') return `${base} · ${t('all databases')}`

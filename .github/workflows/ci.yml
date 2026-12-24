@@ -93,7 +93,7 @@ jobs:
           HEIMDALL_TEST_MONGO_CONTAINER: ${{ job.services.mongo.id }}
       - name: Seed key-value conformance fixtures
         run: bash scripts/key_value_fixture.sh
-      - run: 'cargo test -p heimdall-connectors -- --ignored --skip mysql:: --skip oracle:: --skip cassandra:: --skip dynamodb:: --skip elasticsearch::tests::real_elasticsearch --skip elasticsearch::tests::real_opensearch --skip graphql:: --skip soap:: --skip grpc:: --skip s3:: --skip sftp:: --skip sqs:: --skip rabbitmq:: --skip kafka:: --skip tests::postgres_ssl_modes --skip command::tests::advanced_options_reach_real_servers --skip command::tests::tls_and_sign_in_options_reach_real_servers'
+      - run: 'cargo test -p heimdall-connectors -- --ignored --skip mysql:: --skip oracle:: --skip cassandra:: --skip dynamodb:: --skip elasticsearch::tests::real_elasticsearch --skip elasticsearch::tests::real_opensearch --skip graphql:: --skip soap:: --skip grpc:: --skip s3:: --skip sftp:: --skip ssh:: --skip sqs:: --skip rabbitmq:: --skip kafka:: --skip batch:: --skip tests::postgres_ssl_modes --skip command::tests::advanced_options_reach_real_servers --skip command::tests::tls_and_sign_in_options_reach_real_servers'
       - run: cargo build --workspace
       - name: Smoke test service and persistence
         run: bash scripts/smoke.sh
@@ -664,6 +664,7 @@ jobs:
           done
           bash -c 'echo > /dev/tcp/127.0.0.1/19022'
           cargo test -p heimdall-connectors sftp::tests::real_sftp_pins_host_inspects_and_rejects_escapes -- --ignored
+          cargo test -p heimdall-connectors ssh::tests::real_ssh_runs_stops_and_checks_the_host -- --ignored
           cargo build --workspace
           bash scripts/smoke.sh
 
@@ -709,7 +710,9 @@ jobs:
             sleep 0.2
           done
           curl -fsS -X POST -d 'Action=CreateQueue&QueueName=heimdall-fixture' http://127.0.0.1:19324/ >/dev/null
+          curl -fsS -X POST -d 'Action=CreateQueue&QueueName=heimdall-batch' http://127.0.0.1:19324/ >/dev/null
           cargo test -p heimdall-connectors sqs::tests::real_sqs_publishes_consumes_and_acknowledges_separately -- --ignored
+          cargo test -p heimdall-connectors batch::tests::real_sqs -- --ignored
           cargo build --workspace
           bash scripts/smoke.sh
 
@@ -758,7 +761,9 @@ jobs:
       - name: RabbitMQ conformance and API smoke
         run: |
           curl -fsS --retry 20 --retry-connrefused --retry-delay 1 -u heimdall:heimdallpass -H 'Content-Type: application/json' -X PUT -d '{"durable":true,"auto_delete":false,"arguments":{}}' http://127.0.0.1:19572/api/queues/%2F/heimdall_fixture
-          cargo test -p heimdall-connectors rabbitmq::tests::real_rabbitmq_separates_publish_consume_and_confirmation -- --ignored
+          curl -fsS --retry 20 --retry-connrefused --retry-delay 1 -u heimdall:heimdallpass -H 'Content-Type: application/json' -X PUT -d '{"durable":true,"auto_delete":false,"arguments":{}}' http://127.0.0.1:19572/api/queues/%2F/heimdall_batch
+          cargo test -p heimdall-connectors rabbitmq::tests::real_ -- --ignored --test-threads=1
+          cargo test -p heimdall-connectors batch::tests::real_rabbitmq -- --ignored
           cargo build --workspace
           bash scripts/smoke.sh
 
@@ -808,6 +813,8 @@ jobs:
           done
           docker exec "$kafka_container" /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic heimdall_fixture --partitions 1 --replication-factor 1
           docker exec "$kafka_container" /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic heimdall_gateway_fixture --partitions 1 --replication-factor 1
+          docker exec "$kafka_container" /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic heimdall_batch --partitions 1 --replication-factor 1
           cargo test -p heimdall-connectors kafka::tests::real_kafka_publishes_consumes_and_commits_one_offset -- --ignored
+          cargo test -p heimdall-connectors batch::tests::real_kafka -- --ignored
           cargo build --workspace
           bash scripts/smoke.sh

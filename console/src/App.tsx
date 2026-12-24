@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
-import { api, post, requestQuery, signInState, type Connection, type OperatorProfile, type RequestView } from './api'
+import { api, post, requestQuery, signInState, type Connection, type OperatorProfile, type PatternView, type RequestView } from './api'
 import { Connections } from './Connections'
 import { Onboarding } from './Onboarding'
 import { RequestDrawer } from './RequestDrawer'
@@ -30,6 +30,7 @@ function App() {
   const [connections, setConnections] = useState<Connection[]>([])
   const [rows, setRows] = useState<RequestView[]>([])
   const [pending, setPending] = useState<RequestView[]>([])
+  const [patterns, setPatterns] = useState<PatternView[]>([])
   const [updatedAt, setUpdatedAt] = useState<number | null>(null)
   const [offline, setOffline] = useState(false)
   const [selected, setSelected] = useState<string | null>(null)
@@ -55,11 +56,11 @@ function App() {
   const signIn = (value: string) => { sessionStorage.setItem(SESSION, value); setToken(value) }
   const signOut = useCallback(() => {
     if (token) void post(token, '/v1/console/logout').catch(() => {})
-    sessionStorage.removeItem(SESSION); setToken(''); setProfile(null); setSelected(null); setRows([]); setPending([])
+    sessionStorage.removeItem(SESSION); setToken(''); setProfile(null); setSelected(null); setRows([]); setPending([]); setPatterns([])
   }, [token])
   // The server already ended the session (password changed or data erased).
   const sessionEnded = useCallback((message: string) => {
-    sessionStorage.removeItem(SESSION); setToken(''); setProfile(null); setSelected(null); setRows([]); setPending([]); setConnections([])
+    sessionStorage.removeItem(SESSION); setToken(''); setProfile(null); setSelected(null); setRows([]); setPending([]); setPatterns([]); setConnections([])
     checkPassword(); notify(message)
   }, [checkPassword, notify])
 
@@ -67,13 +68,13 @@ function App() {
   const refresh = useCallback(async () => {
     if (!token) return
     try {
-      const [waiting, recent] = await Promise.all([api<RequestView[]>(token, requestQuery({ state: 'awaiting_approval' })), api<RequestView[]>(token, requestQuery({}))])
+      const [waiting, recent, families] = await Promise.all([api<RequestView[]>(token, requestQuery({ state: 'awaiting_approval' })), api<RequestView[]>(token, requestQuery({})), api<PatternView[]>(token, '/v1/console/patterns')])
       waiting.forEach(row => {
         if (seen.current.has(row.id)) return
         seen.current.add(row.id)
         if (updatedAt !== null && document.hidden && typeof Notification !== 'undefined' && Notification.permission === 'granted') new Notification(t('Approval pending · {agent}', { agent: row.agent_name }), { body: t('{operation} on {connection}', { operation: row.operation_name, connection: row.connection_name }), tag: row.id })
       })
-      setPending(waiting); setRows(recent); setUpdatedAt(Date.now()); setOffline(false)
+      setPending(waiting); setRows(recent); setPatterns(families); setUpdatedAt(Date.now()); setOffline(false)
     } catch { setOffline(true) }
   }, [token, updatedAt])
   const refreshRef = useRef(refresh)
@@ -118,8 +119,9 @@ function App() {
   if (passwordSet === null || (token && !profile)) return <div className="login" aria-busy="true" />
   if (!token) return passwordSet ? <Login signIn={signIn} wiped={() => setPasswordSet(false)} /> : <CreatePassword signIn={value => { setPasswordSet(true); signIn(value) }} />
 
+  const asking = patterns.filter(item => item.state === 'pending')
   const nav: { id: View; title: string; icon: 'inbox' | 'plug' | 'settings'; count?: number }[] = [
-    { id: 'requests', title: t('Requests'), icon: 'inbox', count: pending.length },
+    { id: 'requests', title: t('Requests'), icon: 'inbox', count: pending.length + asking.length },
     { id: 'connections', title: t('Connections'), icon: 'plug' },
     { id: 'settings', title: t('Settings'), icon: 'settings' },
   ]
@@ -134,12 +136,12 @@ function App() {
       <button className="nav" data-tip={t('Sign out')} onClick={signOut}><Icon name="logout" /><span className="nav-label">{t('Sign out')}</span></button>
     </aside>
     <main className="main">
-      {view === 'requests' && <Requests token={token} rows={rows} pending={pending} connections={connections} updatedAt={updatedAt} offline={offline} canDecide={canDecide} open={setSelected} refresh={poke} notify={notify} setup={() => setGuide(true)} />}
-      {view === 'connections' && <Connections token={token} admin={admin} connections={connections} setConnections={setConnections} notify={notify} creating={creatingConnection} setCreating={setCreatingConnection} />}
+      {view === 'requests' && <Requests token={token} rows={rows} pending={pending} patterns={asking} connections={connections} updatedAt={updatedAt} offline={offline} canDecide={canDecide} open={setSelected} refresh={poke} notify={notify} setup={() => setGuide(true)} />}
+      {view === 'connections' && <Connections token={token} admin={admin} canDecide={canDecide} patterns={patterns.filter(item => item.state === 'active')} refresh={poke} connections={connections} setConnections={setConnections} notify={notify} creating={creatingConnection} setCreating={setCreatingConnection} />}
       {view === 'settings' && <Settings token={token} admin={admin} openGuide={() => setGuide(true)} notify={notify} sessionEnded={sessionEnded} />}
     </main>
     {selected && <RequestDrawer key={selected} token={token} id={selected} connections={connections} canDecide={canDecide} close={closeRequest} changed={poke} notify={notify} />}
-    {guide && <Onboarding token={token} connections={connections} added={record => setConnections(current => [...current, record])} finish={finishGuide} />}
+    {guide && <Onboarding token={token} notify={notify} connections={connections} added={record => setConnections(current => [...current, record])} finish={finishGuide} />}
     <ConfirmHost />
     <div className="toast-region" role="status" aria-live="polite">{toast && <div className="toast">{toast}<button onClick={() => setToast('')} aria-label={t('Close notice')}>×</button></div>}</div>
   </div>

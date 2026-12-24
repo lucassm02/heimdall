@@ -132,7 +132,7 @@ fn kind(value: &Value) -> &'static str {
 }
 
 /// Columns in the order the source returned them.
-fn schema(rows: &[Value]) -> Vec<SchemaField> {
+pub(crate) fn schema(rows: &[Value]) -> Vec<SchemaField> {
     let mut fields = Vec::<SchemaField>::new();
     for row in rows {
         if let Some(object) = row.as_object() {

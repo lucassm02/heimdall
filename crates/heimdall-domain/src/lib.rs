@@ -105,6 +105,16 @@ pub enum WorkerCommand {
         endpoint: Value,
         password: String,
     },
+    /// Reads the documentation of an API into a list of calls.
+    ImportCalls {
+        contract_version: u16,
+        correlation_id: Uuid,
+        kind: String,
+        /// The connection as saved or as typed so far.
+        endpoint: Option<Value>,
+        password: String,
+        source: Value,
+    },
     /// A free-form command the operator approved, or allowed for good.
     RunCommand {
         contract_version: u16,
@@ -117,6 +127,9 @@ pub enum WorkerCommand {
         deadline_epoch: i64,
         #[serde(default)]
         sqlite_root: Option<(String, String)>,
+        /// gRPC: the message descriptors, in base64.
+        #[serde(default)]
+        schema: Option<String>,
     },
     ExecuteRead {
         contract_version: u16,
@@ -393,6 +406,17 @@ pub enum WorkerEvent {
         ok: bool,
         /// What the destination or the network said, when `ok` is false.
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        /// What the destination told about itself, such as its SSH host key.
+        #[serde(default)]
+        detail: Option<String>,
+    },
+    CallsImported {
+        contract_version: u16,
+        correlation_id: Uuid,
+        #[serde(default)]
+        found: Option<Value>,
+        #[serde(default)]
         error: Option<String>,
     },
     ReadStarted {

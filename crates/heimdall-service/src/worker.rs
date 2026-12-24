@@ -21,6 +21,8 @@ use heimdall_connectors::http::HttpEndpoint;
 use std::sync::Arc;
 
 pub struct WorkerProcess {
+    /// Where the program is, to start another one.
+    pub(crate) binary: std::path::PathBuf,
     child: Child,
     #[cfg(windows)]
     _job: crate::winsec::WorkerJob,
@@ -57,7 +59,9 @@ pub async fn run_read(binary: &Path, store: Arc<Store>, job: ReservedJob) -> io:
             kind,
             endpoint,
             sqlite_root,
+            schema,
         } => WorkerCommand::RunCommand {
+            schema: schema.clone(),
             contract_version: CONTRACT_VERSION,
             correlation_id: job.correlation_id,
             attempt_id: job.attempt_id,
@@ -470,6 +474,7 @@ impl WorkerProcess {
             _ => return Err(io::Error::other("worker handshake failed")),
         }
         Ok(Self {
+            binary: binary.to_owned(),
             child,
             #[cfg(windows)]
             _job: job,
@@ -489,7 +494,7 @@ impl WorkerProcess {
         kind: &str,
         endpoint: Value,
         secret: Zeroizing<String>,
-    ) -> io::Result<Result<(), String>> {
+    ) -> io::Result<Result<Option<String>, String>> {
         let correlation_id = Uuid::new_v4();
         let mut command = WorkerCommand::TestTarget {
             contract_version: CONTRACT_VERSION,
@@ -520,13 +525,73 @@ impl WorkerProcess {
                 contract_version,
                 correlation_id: received,
                 ok,
+                detail,
                 error,
             }) if contract_version == CONTRACT_VERSION && received == correlation_id => Ok(if ok {
-                Ok(())
+                Ok(detail)
             } else {
                 Err(error.unwrap_or_else(|| "O destino não respondeu.".into()))
             }),
             _ => Err(io::Error::other("worker test response invalid")),
+        }
+    }
+
+    /// Reads an API's documentation. In a process of its own: the document can be large, and may
+    /// take a minute.
+    pub async fn import_calls(
+        binary: &Path,
+        kind: &str,
+        endpoint: Option<Value>,
+        secret: Zeroizing<String>,
+        source: Value,
+    ) -> io::Result<Result<heimdall_connectors::api::import::Imported, String>> {
+        /// Thousands of calls with their parameters, plus the gRPC descriptors.
+        const MAX_ANSWER: usize = 48 * 1024 * 1024;
+        let mut worker = Self::start_with_address_space(binary, 1024).await?;
+        let correlation_id = Uuid::new_v4();
+        let mut command = WorkerCommand::ImportCalls {
+            contract_version: CONTRACT_VERSION,
+            correlation_id,
+            kind: kind.to_owned(),
+            endpoint,
+            password: secret.to_string(),
+            source,
+        };
+        let wire = Zeroizing::new(serde_json::to_vec(&command).map_err(io::Error::other)?);
+        if let WorkerCommand::ImportCalls { password, .. } = &mut command {
+            password.zeroize();
+        }
+        worker._stdin.write_all(&wire).await?;
+        worker._stdin.write_all(b"\n").await?;
+        worker._stdin.flush().await?;
+        let line = timeout(
+            Duration::from_secs(70),
+            read_line_up_to(
+                worker
+                    ._stdout
+                    .as_mut()
+                    .ok_or_else(|| io::Error::other("worker stdout unavailable"))?,
+                MAX_ANSWER,
+            ),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "import timed out"))??;
+        match serde_json::from_str::<WorkerEvent>(&line) {
+            Ok(WorkerEvent::CallsImported {
+                contract_version,
+                correlation_id: received,
+                found,
+                error,
+            }) if contract_version == CONTRACT_VERSION && received == correlation_id => match found
+            {
+                Some(found) => Ok(Ok(serde_json::from_value(found).map_err(io::Error::other)?)),
+                None => {
+                    Ok(Err(error.unwrap_or_else(|| {
+                        "Não deu para ler a documentação.".into()
+                    })))
+                }
+            },
+            _ => Err(io::Error::other("worker import response invalid")),
         }
     }
 
@@ -648,7 +713,13 @@ impl WorkerProcess {
 }
 
 async fn read_limited_line(reader: &mut (impl AsyncBufRead + Unpin)) -> io::Result<String> {
-    const MAX_WIRE_LINE: usize = 128 * 1024;
+    read_line_up_to(reader, 128 * 1024).await
+}
+
+async fn read_line_up_to(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    max: usize,
+) -> io::Result<String> {
     let mut line = Vec::new();
     loop {
         let available = reader.fill_buf().await?;
@@ -659,7 +730,7 @@ async fn read_limited_line(reader: &mut (impl AsyncBufRead + Unpin)) -> io::Resu
             .iter()
             .position(|byte| *byte == b'\n')
             .map_or(available.len(), |index| index + 1);
-        if line.len() + take > MAX_WIRE_LINE {
+        if line.len() + take > max {
             return Err(io::Error::other("worker frame too large"));
         }
         let done = available[take - 1] == b'\n';

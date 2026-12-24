@@ -30,9 +30,6 @@ use futures_util::stream;
 use heimdall_connectors::cassandra::CassandraEndpoint;
 use heimdall_connectors::dynamodb::DynamoEndpoint;
 use heimdall_connectors::elasticsearch::ElasticsearchEndpoint;
-use heimdall_connectors::graphql::GraphQlEndpoint;
-use heimdall_connectors::grpc::GrpcEndpoint;
-use heimdall_connectors::http::HttpEndpoint;
 use heimdall_connectors::kafka::KafkaEndpoint;
 use heimdall_connectors::key_value::KeyValueEndpoint;
 use heimdall_connectors::mongo::MongoEndpoint;
@@ -41,10 +38,10 @@ use heimdall_connectors::oracle::OracleEndpoint;
 use heimdall_connectors::rabbitmq::RabbitEndpoint;
 use heimdall_connectors::s3::S3Endpoint;
 use heimdall_connectors::sftp::SftpEndpoint;
-use heimdall_connectors::soap::SoapEndpoint;
 use heimdall_connectors::sql_server::SqlServerEndpoint;
 use heimdall_connectors::sqlite::SqliteEndpoint;
 use heimdall_connectors::sqs::SqsEndpoint;
+use heimdall_connectors::ssh::SshEndpoint;
 use heimdall_domain::{ErrorCode, ErrorResponse, IdentityKind, Role, CONTRACT_VERSION};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -79,6 +76,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/connections/{id}/edit", post(edit_connection))
         .route("/v1/connections/{id}/revoke", post(revoke_connection))
         .route("/v1/connections/test", post(test_draft))
+        .route("/v1/connections/host-key", post(ssh_host_key))
         .route("/v1/connections/{id}/test", post(test_connection))
         .route("/v1/connections/{id}/history", get(connection_history))
         .route("/v1/results/{id}", get(get_result_metadata))
@@ -113,6 +111,8 @@ pub fn control_routes() -> Router<AppState> {
         .route("/v1/control/network/allowlist", post(set_allowlist))
         .merge(crate::wsl::routes())
         .merge(crate::mcp::routes())
+        .merge(crate::exports::routes())
+        .merge(crate::calls::routes())
         .route("/v1/control/restart", post(restart))
         .route("/v1/updates", get(update_status))
         .route("/v1/updates/check", post(check_updates))
@@ -631,6 +631,8 @@ struct NewConnection {
     tags: Option<Vec<String>>,
     #[serde(default)]
     restricted: Option<bool>,
+    #[serde(default)]
+    notes: Option<String>,
     /// Duplicating: with an empty `password`, the new connection gets this one's credential.
     #[serde(default)]
     copy_secret_from: Option<String>,
@@ -647,11 +649,14 @@ async fn create_connection(
 ) -> Result<(StatusCode, Json<ConnectionRecord>), ApiError> {
     let actor = administrator(&state, &headers).await?;
     let mut body = parse_body(body)?;
-    let (tags, restricted) = (body.tags.take(), body.restricted);
-    if tags
-        .as_deref()
-        .is_some_and(|tags| !crate::variables::valid_tags(tags))
-    {
+    let settings = crate::variables::ConnectionSettings {
+        tags: body.tags.take(),
+        restricted: body.restricted,
+        notes: body.notes.take(),
+        structure_allowed: None,
+        calls_only: None,
+    };
+    if !settings.valid() {
         return Err(StoreError::Invalid.into());
     }
     if let (true, Some(source)) = (body.password.is_empty(), body.copy_secret_from.take()) {
@@ -678,17 +683,6 @@ async fn create_connection(
             } else {
                 store.create_connection(&actor, body.name, endpoint, body.password)
             }
-        }
-        "http" => {
-            let endpoint: HttpEndpoint =
-                serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
-            store.create_http_connection(
-                &actor,
-                body.name,
-                endpoint,
-                body.password,
-                body.test_target,
-            )
         }
         "sql_server" => {
             let endpoint: SqlServerEndpoint =
@@ -750,39 +744,6 @@ async fn create_connection(
                 body.test_target,
             )
         }
-        "graphql" => {
-            let endpoint: GraphQlEndpoint =
-                serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
-            store.create_graphql_connection(
-                &actor,
-                body.name,
-                endpoint,
-                body.password,
-                body.test_target,
-            )
-        }
-        "soap" => {
-            let endpoint: SoapEndpoint =
-                serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
-            store.create_soap_connection(
-                &actor,
-                body.name,
-                endpoint,
-                body.password,
-                body.test_target,
-            )
-        }
-        "grpc" => {
-            let endpoint: GrpcEndpoint =
-                serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
-            store.create_grpc_connection(
-                &actor,
-                body.name,
-                endpoint,
-                body.password,
-                body.test_target,
-            )
-        }
         "s3" | "minio" => {
             let endpoint: S3Endpoint =
                 serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
@@ -799,6 +760,17 @@ async fn create_connection(
             let endpoint: SftpEndpoint =
                 serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
             store.create_sftp_connection(
+                &actor,
+                body.name,
+                endpoint,
+                body.password,
+                body.test_target,
+            )
+        }
+        "ssh" => {
+            let endpoint: SshEndpoint =
+                serde_json::from_value(body.endpoint).map_err(|_| StoreError::Invalid)?;
+            store.create_ssh_connection(
                 &actor,
                 body.name,
                 endpoint,
@@ -883,12 +855,23 @@ async fn create_connection(
                 body.test_target,
             )
         }
+        kind if crate::calls::has_calls(kind) => {
+            let kind = body.kind.clone();
+            store.create_api_connection(
+                &actor,
+                body.name,
+                &kind,
+                body.endpoint,
+                body.password,
+                body.test_target,
+            )
+        }
         _ => Err(StoreError::Invalid),
     })
     .await?;
-    let record = if tags.is_some() || restricted.is_some() {
+    let record = if !settings.is_empty() {
         run(store, move |store| {
-            store.connection_settings(&settings_actor, &record.id, tags, restricted)?;
+            store.connection_settings(&settings_actor, &record.id, settings)?;
             store.connection(&settings_actor, &record.id)
         })
         .await?
@@ -898,23 +881,16 @@ async fn create_connection(
     Ok((StatusCode::CREATED, Json(record)))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SettingsRequest {
-    tags: Option<Vec<String>>,
-    restricted: Option<bool>,
-}
-
 async fn connection_settings(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    body: Result<Json<SettingsRequest>, JsonRejection>,
+    body: Result<Json<crate::variables::ConnectionSettings>, JsonRejection>,
 ) -> Result<Json<ConnectionRecord>, ApiError> {
     let actor = administrator(&state, &headers).await?;
     let body = parse_body(body)?;
     let record = run(state.store, move |store| {
-        store.connection_settings(&actor, &id, body.tags, body.restricted)?;
+        store.connection_settings(&actor, &id, body)?;
         store.connection(&actor, &id)
     })
     .await?;
@@ -1109,6 +1085,52 @@ async fn test_draft(
         _ => Zeroizing::new(body.password),
     };
     probe(&state, &body.kind, body.endpoint, secret).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SshServer {
+    host: String,
+    port: u16,
+}
+
+#[derive(Serialize)]
+struct HostKey {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// Reads the key an SSH server presents, so the operator compares it instead of typing it.
+async fn ssh_host_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<SshServer>, JsonRejection>,
+) -> Result<Json<HostKey>, ApiError> {
+    administrator(&state, &headers).await?;
+    let server = parse_body(body)?;
+    let endpoint = serde_json::json!({ "host": server.host, "port": server.port });
+    let result = state
+        .worker
+        .lock()
+        .await
+        .test_target("ssh_host_key", endpoint, Zeroizing::new(String::new()))
+        .await
+        .map_err(|_| ApiError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: ErrorCode::Unavailable,
+        })?;
+    Ok(Json(match result {
+        Ok(host_key) => HostKey {
+            host_key,
+            error: None,
+        },
+        Err(error) => HostKey {
+            host_key: None,
+            error: Some(error),
+        },
+    }))
 }
 
 async fn probe(
@@ -1515,10 +1537,18 @@ async fn approve_request(
 ) -> Result<Json<RequestRecord>, ApiError> {
     let actor = principal(&state, &headers).await?;
     let record = run(state.store, move |store| {
-        store.decide_request_remembering(&actor, &id, true, choice.always)
+        store.decide_request_with(&actor, &id, true, choice.always, "")
     })
     .await?;
     Ok(Json(record))
+}
+
+/// What the operator tells the agent when denying; it travels in the body, never in the URL.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Denial {
+    #[serde(default)]
+    comment: String,
 }
 
 async fn deny_request(
@@ -1526,10 +1556,12 @@ async fn deny_request(
     headers: HeaderMap,
     Path(id): Path<String>,
     Query(choice): Query<Remember>,
+    denial: Option<Json<Denial>>,
 ) -> Result<Json<RequestRecord>, ApiError> {
     let actor = principal(&state, &headers).await?;
+    let Json(denial) = denial.unwrap_or_default();
     let record = run(state.store, move |store| {
-        store.decide_request_remembering(&actor, &id, false, choice.always)
+        store.decide_request_with(&actor, &id, false, choice.always, &denial.comment)
     })
     .await?;
     Ok(Json(record))

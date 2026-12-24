@@ -19,6 +19,7 @@ use heimdall_connectors::{
     sql_server::{self, SqlServerEndpoint, SqlServerJob, SqlServerTemplate},
     sqlite::{self, SqliteEndpoint, SqliteJob, SqliteTemplate},
     sqs::{self, SqsEndpoint, SqsJob, SqsTemplate},
+    ssh::{self, SshEndpoint},
     Connector, PostgresConnector,
 };
 use heimdall_domain::{ErrorCode, ReadOutcome, WorkerCommand, WorkerEvent, CONTRACT_VERSION};
@@ -73,7 +74,11 @@ async fn main() -> io::Result<()> {
             Ok(WorkerCommand::TestTarget { contract_version, correlation_id, kind, endpoint, password }) => {
                 let secret = Zeroizing::new(password);
                 let result = if contract_version == CONTRACT_VERSION {
-                    test_target(&kind, endpoint, &secret).await
+                    if kind == "ssh_host_key" {
+                        host_key(endpoint).await.map(Some)
+                    } else {
+                        test_target(&kind, endpoint, &secret).await.map(|()| None)
+                    }
                 } else {
                     Err("O worker é de outra versão do gateway.".into())
                 };
@@ -81,10 +86,25 @@ async fn main() -> io::Result<()> {
                     contract_version: CONTRACT_VERSION,
                     correlation_id,
                     ok: result.is_ok(),
+                    detail: result.as_ref().ok().cloned().flatten(),
                     error: result.err().map(|error| redact(error, &secret)),
                 })
             }
-            Ok(WorkerCommand::RunCommand { contract_version, correlation_id, attempt_id, kind, endpoint, password, command, deadline_epoch, sqlite_root }) => {
+            Ok(WorkerCommand::ImportCalls { contract_version, correlation_id, kind, endpoint, password, source }) => {
+                let secret = Zeroizing::new(password);
+                let result = match serde_json::from_value(source) {
+                    Ok(source) if contract_version == CONTRACT_VERSION => {
+                        heimdall_connectors::api::import::import(&kind, endpoint, &secret, source).await
+                    }
+                    _ => Err("Pedido de leitura inválido.".into()),
+                };
+                let (found, error) = match result {
+                    Ok(found) => (serde_json::to_value(found).ok(), None),
+                    Err(error) => (None, Some(redact(error, &secret))),
+                };
+                Some(WorkerEvent::CallsImported { contract_version: CONTRACT_VERSION, correlation_id, found, error })
+            }
+            Ok(WorkerCommand::RunCommand { contract_version, correlation_id, attempt_id, kind, endpoint, password, command, deadline_epoch, sqlite_root, schema }) => {
                 if contract_version != CONTRACT_VERSION || active.is_some() {
                     Some(WorkerEvent::Rejected { contract_version: CONTRACT_VERSION, correlation_id, code: ErrorCode::InvalidRequest })
                 } else {
@@ -95,9 +115,25 @@ async fn main() -> io::Result<()> {
                         let _ = tx.send(WorkerEvent::ReadStarted { contract_version: CONTRACT_VERSION, correlation_id, attempt_id }).await;
                         let secret = Zeroizing::new(password);
                         let job = heimdall_connectors::command::CommandJob {
-                            kind, endpoint, secret: secret.clone(), command, deadline_epoch,
+                            kind, endpoint, secret: secret.clone(), command, deadline_epoch, schema,
                             sqlite_root: sqlite_root.map(|(root, db)| (root.into(), db.into())),
                         };
+                        if heimdall_connectors::batch::is_batch(&job.command) {
+                            // Rows leave as they are answered, so a lost worker loses only the last ones.
+                            let (row_tx, mut row_rx) = mpsc::channel(8);
+                            let sending = tokio::spawn(heimdall_connectors::batch::run(job, cancel_rx, row_tx));
+                            let (mut sequence, mut row_count) = (0u32, 0u64);
+                            while let Some(rows) = row_rx.recv().await {
+                                for batch in command_batches(rows) {
+                                    sequence += 1;
+                                    row_count += batch.len() as u64;
+                                    if tx.send(WorkerEvent::ReadBatch { contract_version: CONTRACT_VERSION, correlation_id, attempt_id, sequence, rows: batch }).await.is_err() { return; }
+                                }
+                            }
+                            let outcome = if sending.await.is_ok() && row_count > 0 { ReadOutcome::Completed } else { ReadOutcome::OutcomeUnknown };
+                            let _ = tx.send(WorkerEvent::ReadFinished { contract_version: CONTRACT_VERSION, correlation_id, attempt_id, outcome, row_count }).await;
+                            return;
+                        }
                         // A failed command still completes: the agent reads the error as its result.
                         let (rows, outcome) = match heimdall_connectors::command::run(job, cancel_rx).await {
                             Ok(rows) => (rows, ReadOutcome::Completed),
@@ -776,7 +812,12 @@ fn command_batches(rows: Vec<serde_json::Value>) -> Vec<Vec<serde_json::Value>> 
         } else {
             row
         };
-        if total + bytes + 1 > MAX_RESULT_BYTES {
+        // Room for each batch's brackets and the notice below.
+        if total + bytes + 1 > MAX_RESULT_BYTES - 4096 {
+            batches.push(std::mem::take(&mut batch));
+            batch.push(
+                serde_json::json!({ "error": "Resultado cortado em 16 MB; limite a consulta." }),
+            );
             break;
         }
         if size + bytes + 1 > MAX_BATCH_BYTES && !batch.is_empty() {
@@ -809,6 +850,22 @@ struct PgTarget {
     username: String,
     #[serde(default)]
     ssl_mode: Option<String>,
+}
+
+/// The key an SSH server presents, read before there is a connection to test.
+async fn host_key(endpoint: serde_json::Value) -> Result<String, String> {
+    #[derive(serde::Deserialize)]
+    struct Server {
+        host: String,
+        port: u16,
+    }
+    let server: Server =
+        serde_json::from_value(endpoint).map_err(|_| "Endereço inválido.".to_owned())?;
+    tokio::task::spawn_blocking(move || {
+        heimdall_connectors::ssh::host_key(&server.host, server.port)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Reaches the destination once with the given endpoint and secret. Connectors that report
@@ -865,7 +922,16 @@ async fn test_target(
             answered(s3::test_connection(parse(endpoint, S3Endpoint::valid)?, owned()).await)
         }
         "sftp" => {
-            answered(sftp::test_connection(parse(endpoint, SftpEndpoint::valid)?, owned()).await)
+            let (endpoint, secret) = (parse(endpoint, SftpEndpoint::valid)?, owned());
+            tokio::task::spawn_blocking(move || sftp::test_connection(&endpoint, &secret))
+                .await
+                .map_err(|error| error.to_string())?
+        }
+        "ssh" => {
+            let (endpoint, secret) = (parse(endpoint, SshEndpoint::valid)?, owned());
+            tokio::task::spawn_blocking(move || ssh::test_connection(&endpoint, &secret))
+                .await
+                .map_err(|error| error.to_string())?
         }
         "sqs" => {
             answered(sqs::test_connection(parse(endpoint, SqsEndpoint::valid)?, owned()).await)
@@ -876,10 +942,7 @@ async fn test_target(
         "kafka" => {
             answered(kafka::test_connection(parse(endpoint, KafkaEndpoint::valid)?, owned()).await)
         }
-        "graphql" => answered(
-            graphql::test_connection(parse(endpoint, GraphQlEndpoint::valid)?, owned()).await,
-        ),
-        // MongoDB, Redis, Memcached, Elasticsearch, OpenSearch, HTTP, SOAP and gRPC.
+        // MongoDB, Redis, Memcached, Elasticsearch, OpenSearch, HTTP, GraphQL, SOAP and gRPC.
         _ => heimdall_connectors::command::probe(kind, endpoint, owned())
             .await
             .unwrap_or_else(|| Err("Este tipo de conexão ainda não tem teste.".into())),

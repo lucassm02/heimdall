@@ -54,6 +54,16 @@ struct RequestView {
     purpose: String,
 }
 
+/// An agent asking to stop being asked about a family of commands.
+#[derive(Deserialize)]
+struct PatternView {
+    id: String,
+    state: String,
+    agent_name: String,
+    connection_name: String,
+    reason: String,
+}
+
 #[derive(Deserialize)]
 struct UpdateView {
     phase: String,
@@ -396,6 +406,20 @@ fn watch(app: &AppHandle, paths: &Paths, token: &str) {
                 }
             }
         }
+        for pattern in fetch_patterns(&token).unwrap_or_default() {
+            if pattern.state == "pending" && seen.insert(format!("pattern:{}", pattern.id)) {
+                notify(
+                    app,
+                    &format!("{} pede para rodar sem perguntar", pattern.agent_name),
+                    &format!(
+                        "Comandos parecidos em {}\nMotivo: {}",
+                        pattern.connection_name,
+                        clip(&pattern.reason, 180)
+                    ),
+                    None,
+                );
+            }
+        }
         match (fetch(&token, "awaiting_approval"), fetch(&token, "failed")) {
             (Ok(pending), Ok(failed)) => {
                 for request in &pending {
@@ -497,6 +521,14 @@ fn fetch(token: &str, state: &str) -> Result<Vec<RequestView>, String> {
     .call()
     .and_then(|mut response| response.body_mut().read_json())
     .map_err(|e| e.to_string())
+}
+
+fn fetch_patterns(token: &str) -> Result<Vec<PatternView>, String> {
+    ureq::get(format!("{ORIGIN}/v1/console/patterns"))
+        .header("Authorization", format!("Bearer {token}"))
+        .call()
+        .and_then(|mut response| response.body_mut().read_json())
+        .map_err(|e| e.to_string())
 }
 
 fn clip(text: &str, limit: usize) -> String {

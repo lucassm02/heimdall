@@ -1,5 +1,7 @@
 # gRPC connector sheet
 
+This sheet is about structured operations. For domain names, TLS, the other ways to sign in and the list of calls, see [API connections and their calls](api-calls.md).
+
 Version tested: Heimdall workspace `0.1.0` on 2026-12-03 with Tonic `0.14.9`, Prost `0.14.6`, grpcio `1.76.0` and protobuf `6.33.1`. The supported contract is the versioned unary `heimdall.orders.v1.OrderService/ListOrders` schema in [orders.proto](../../fixtures/grpc/orders.proto). A new protobuf schema requires a separately reviewed connector version.
 
 | Capability | Supported subset |

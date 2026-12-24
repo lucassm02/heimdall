@@ -44,6 +44,13 @@ aws-sigv4 = "1.6.6"
 aws-credential-types = "1.3.1"
 base64 = "0.22"
 bytes = "1"
+# Digest and random numbers for WS-Security; already built for rustls.
+ring = "0.17"
+percent-encoding = "2"
+# API documentation: OpenAPI in YAML, and protobuf messages in JSON without protoc.
+serde_yaml_ng = "0.10"
+prost-reflect = { version = "0.16", features = ["serde"] }
+protox = { version = "0.10", default-features = false }
 
 # librdkafka has no autotools build on Windows.
 [target.'cfg(windows)'.dependencies]

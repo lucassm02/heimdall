@@ -432,4 +432,36 @@ mod tests {
         assert_eq!(result, Ok(0));
         assert!(row.is_none());
     }
+
+    /// A broker confirms a message no queue took, so the answer has to say it was returned.
+    #[tokio::test]
+    #[ignore = "requires a RabbitMQ with the queue heimdall_fixture"]
+    async fn real_free_publish_says_when_no_queue_took_the_message() {
+        use crate::command::{run, CommandError, CommandJob};
+        let port: u16 = std::env::var("HEIMDALL_TEST_RABBIT_PORT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let send = |command: Value| async move {
+            let (_keep, idle) = watch::channel(false);
+            let job = CommandJob {
+                kind: "rabbitmq".into(),
+                endpoint: json!({"host": "127.0.0.1", "port": port, "username": "heimdall"}),
+                secret: Zeroizing::new("heimdallpass".into()),
+                command,
+                deadline_epoch: 4_000_000_000,
+                schema: None,
+                sqlite_root: None,
+            };
+            run(job, idle).await
+        };
+        let wrong = json!({"action": "publish", "routing_key": "heimdall_typo", "body": "x"});
+        assert!(
+            matches!(send(wrong).await, Err(CommandError::Failed(why)) if why.contains("nenhuma fila"))
+        );
+        let right = json!({"action": "publish", "routing_key": "heimdall_fixture", "body": "x"});
+        assert_eq!(send(right).await.ok().unwrap()[0]["published"], true);
+        let get = json!({"action": "get", "queue": "heimdall_fixture"});
+        assert_eq!(send(get).await.ok().unwrap()[0]["body"], "x");
+    }
 }

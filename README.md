@@ -39,7 +39,7 @@ The agent writes the SQL query, HTTP call or Redis command it needs. Heimdall ho
   </tr>
   <tr>
     <td valign="top"><h3>✅ Decide once</h3><em>Always allow</em> and <em>Always block</em> remember one exact command, so trusted work stops asking.</td>
-    <td valign="top"><h3>🔌 23 kinds of connection</h3>SQL, NoSQL, search, REST, GraphQL, SOAP, gRPC, S3, SFTP, Kafka, RabbitMQ and SQS, reading and writing.</td>
+    <td valign="top"><h3>🔌 24 kinds of connection</h3>SQL, NoSQL, search, REST, GraphQL, SOAP, gRPC, SSH, S3, SFTP, Kafka, RabbitMQ and SQS, reading and writing.</td>
     <td valign="top"><h3>📜 Everything on record</h3>Who asked, who approved, what ran and what came back, on your own machine.</td>
   </tr>
 </table>
@@ -177,7 +177,7 @@ Rules match **one exact command**. `SELECT … LIMIT 5` being allowed says nothi
 - **Desktop notifications.** The app stays in the system tray and tells you when a request is waiting. Clicking the notification opens that request.
 
 **Connections**
-- **23 kinds of connection**, all with free-form commands that read and write:
+- **24 kinds of connection**, all with free-form commands that read and write:
 
   | Family | Kinds | The agent sends |
   | --- | --- | --- |
@@ -190,7 +190,9 @@ Rules match **one exact command**. `SELECT … LIMIT 5` being allowed says nothi
   | APIs | HTTP/REST | `{"method": "GET", "path": "/orders?status=open"}` |
   | | GraphQL | `{"query": "{ orders { id } }"}` |
   | | SOAP | `{"action": "…", "envelope": "<soap:Envelope>…"}` |
-  | | gRPC | `{"method": "/shop.Orders/Get", "message_base64": "…"}` |
+  | | gRPC | `{"method": "/shop.Orders/Get", "message": {"id": 7}}` |
+  | | Any of the four, by name | `{"call": "getOrder", "params": {"id": 7}}` |
+  | Servers | SSH | `{"command": "systemctl status nginx"}` |
   | Storage and files | S3, MinIO | `{"method": "GET", "path": "/bucket/report.csv"}` |
   | | SFTP | `{"action": "read", "path": "/exports/today.csv"}` |
   | Messaging | Kafka | `{"action": "consume", "topic": "orders", "max_messages": 10}` |
@@ -198,6 +200,8 @@ Rules match **one exact command**. `SELECT … LIMIT 5` being allowed says nothi
   | | SQS | `{"action": "SendMessage", "payload": {…}}` |
 
 - **Credentials the agent never sees.** Connection passwords and named **variables** (API keys, tokens) stay encrypted in the vault. The agent writes `{"$var": "NAME"}`, and only the worker receives the value.
+- **API calls from the documentation.** Paste the address of an API and Heimdall reads its calls (OpenAPI, Postman, cURL, WSDL, gRPC reflection, GraphQL). Each one asks, runs alone, runs within limits or is blocked. See [API connections](docs/connectors/api-calls.md).
+- **Batch sends.** One message or API call for each row of a query, up to 1,000, with a single approval that shows every one of them. RabbitMQ, Kafka, SQS and APIs. See [batch sends](docs/connectors/batch.md).
 - **Tags.** Mark connections as `production` or `staging` so the agent picks the right one.
 
 **Safety**
@@ -298,9 +302,12 @@ Try *"How many orders are still open in the staging database?"* and approve the 
 
 | Tool | What it does |
 | --- | --- |
-| `heimdall_list_connections` | Lists the connections the agent may use, their tags, variable names and the command fields for each kind |
+| `heimdall_list_connections` | Lists the connections the agent may use, your notes on them, their tags, variable names and the command fields for each kind |
 | `heimdall_run_command` | Runs a command the agent wrote. It waits for approval unless the command is always allowed |
-| `heimdall_wait_request` | Holds the call while the request waits for approval and runs, so the agent never asks "did you approve?" |
+| `heimdall_wait_request` | Holds the call while one or more requests wait for approval and run, and returns the first rows, so the agent never asks "did you approve?" |
+| `heimdall_describe_structure` | Lists tables, columns and types with fixed commands Heimdall writes. You can let these run without asking, per connection |
+| `heimdall_request_pattern`, `heimdall_wait_pattern` | Asks you to let a family of similar commands run without approval: one command where only marked values change, or simple SELECTs on named tables |
+| `heimdall_export_result`, `heimdall_release_export` | Only with **Settings → Result files** on: writes a result to a private JSONL or CSV file the agent queries, deleted when the agent is done or after the hours you choose |
 | `heimdall_get_request` | Follows a request: waiting, running, done, denied or cancelled |
 | `heimdall_get_result_page` | Reads the result page by page, optionally within a token budget |
 | `heimdall_get_events` | Reads the request's history after a reconnect |

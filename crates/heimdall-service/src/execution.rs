@@ -41,6 +41,12 @@ use zeroize::Zeroizing;
 fn internal<E>(_error: E) -> StoreError {
     StoreError::Internal
 }
+fn epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
 fn epoch() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -145,6 +151,8 @@ pub enum JobTarget {
         kind: String,
         endpoint: Value,
         sqlite_root: Option<(PathBuf, PathBuf)>,
+        /// gRPC: the message descriptors, in base64.
+        schema: Option<String>,
     },
 }
 
@@ -357,6 +365,16 @@ impl Store {
                 template,
             },
             OperationTemplate::Command(kind) => JobTarget::Command {
+                schema: if kind == "grpc" {
+                    tx.query_row(
+                        "SELECT c.message_schema FROM connections c JOIN requests r ON r.connection_id=c.id WHERE r.id=?1",
+                        [&request_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(internal)?
+                } else {
+                    None
+                },
                 sqlite_root: std::env::var("HEIMDALL_SQLITE_ALLOWED_ROOT")
                     .ok()
                     .filter(|_| kind == "sqlite")
@@ -479,7 +497,7 @@ impl Store {
         if !snapshot_valid(&tx, &self.vault, id)? {
             return Ok(false);
         }
-        let changed = tx.execute("UPDATE attempts SET dispatched_at=CURRENT_TIMESTAMP WHERE id=?1 AND finished_at IS NULL AND dispatched_at IS NULL AND EXISTS(SELECT 1 FROM jobs WHERE attempt_id=?1 AND state='leased' AND request_id=?2 AND cancel_requested_at IS NULL) AND EXISTS(SELECT 1 FROM dispatch_control WHERE id=1 AND suspended=0)",params![attempt.to_string(),id]).map_err(internal)?;
+        let changed = tx.execute("UPDATE attempts SET dispatched_at=CURRENT_TIMESTAMP,dispatched_ms=?3 WHERE id=?1 AND finished_at IS NULL AND dispatched_at IS NULL AND EXISTS(SELECT 1 FROM jobs WHERE attempt_id=?1 AND state='leased' AND request_id=?2 AND cancel_requested_at IS NULL) AND EXISTS(SELECT 1 FROM dispatch_control WHERE id=1 AND suspended=0)",params![attempt.to_string(),id,epoch_ms()]).map_err(internal)?;
         if changed == 1 {
             audit(&tx, id, "job_dispatched", "dispatched")?;
         }
@@ -785,6 +803,8 @@ impl Store {
             ReadOutcome::ConfirmedWithoutResult => ("failed", "effect_confirmed_result_rejected"),
             ReadOutcome::Failed => ("failed", "failed"),
         };
+        // The answers of a batch are kept however it ends: they say what already happened.
+        let sent = crate::batch::outcome(&tx, &self.vault, id, true)?;
         let byte_count = if outcome == ReadOutcome::Completed {
             safe_bytes
         } else {
@@ -960,7 +980,9 @@ impl Store {
                     1,
                 ),
             };
-            tx.execute("INSERT INTO result_metadata(id,connection_id,request_id,summary_json) VALUES (?1,?2,?1,?3)",params![id,connection_id,serde_json::json!({"row_count":safe_rows,"byte_count":safe_bytes,"batch_count":last_batch,"complete":true,"transform_version":transform_version,"transform":transform,"coverage":coverage,"partial":partial,"units":"rows"}).to_string()]).map_err(internal)?;
+            tx.execute("INSERT INTO result_metadata(id,connection_id,request_id,summary_json) VALUES (?1,?2,?1,?3)",params![id,connection_id,serde_json::json!({"row_count":safe_rows,"byte_count":safe_bytes,"batch_count":last_batch,"complete":true,"transform_version":transform_version,"transform":transform,"coverage":coverage,"partial":partial,"units":"rows","batch":sent}).to_string()]).map_err(internal)?;
+        } else if let Some(sent) = &sent {
+            tx.execute("INSERT INTO result_metadata(id,connection_id,request_id,summary_json) VALUES (?1,?2,?1,?3)",params![id,connection_id,serde_json::json!({"row_count":safe_rows,"byte_count":safe_bytes,"batch_count":last_batch,"complete":false,"batch":sent}).to_string()]).map_err(internal)?;
         } else if last_batch > 0 {
             audit(
                 &tx,
@@ -981,8 +1003,8 @@ impl Store {
         )
         .map_err(internal)?;
         tx.execute(
-            "UPDATE attempts SET finished_at=CURRENT_TIMESTAMP,outcome=?1 WHERE id=?2",
-            params![kind, attempt.to_string()],
+            "UPDATE attempts SET finished_at=CURRENT_TIMESTAMP,outcome=?1,failure=?3,duration_ms=max(0,?4-dispatched_ms) WHERE id=?2",
+            params![kind, attempt.to_string(), failure_of(outcome), epoch_ms()],
         )
         .map_err(internal)?;
         tx.execute(
@@ -1009,8 +1031,9 @@ impl Store {
         Ok(true)
     }
 
-    pub fn mark_unknown(&self, id: &str, attempt: Uuid) -> Result<bool, StoreError> {
-        self.mark_unknown_if(id, attempt, false)
+    /// Closes a run whose worker is gone. `failure` says why, in words for the agent.
+    pub fn mark_unknown(&self, id: &str, attempt: Uuid, failure: &str) -> Result<bool, StoreError> {
+        self.mark_unknown_if(id, attempt, false, failure)
     }
 
     fn mark_unknown_if(
@@ -1018,6 +1041,7 @@ impl Store {
         id: &str,
         attempt: Uuid,
         expired_only: bool,
+        failure: &str,
     ) -> Result<bool, StoreError> {
         let mut db = self.db.connect().map_err(internal)?;
         let tx = db
@@ -1046,7 +1070,9 @@ impl Store {
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .map_err(internal)?;
-            if last_batch > 0 {
+            if let Some(sent) = crate::batch::outcome(&tx, &self.vault, id, dispatched)? {
+                tx.execute("INSERT INTO result_metadata(id,connection_id,request_id,summary_json) VALUES (?1,?2,?1,?3)",params![id,connection_id,serde_json::json!({"row_count":safe_rows,"byte_count":safe_bytes,"batch_count":last_batch,"complete":false,"batch":sent}).to_string()]).map_err(internal)?;
+            } else if last_batch > 0 {
                 audit(
                     &tx,
                     id,
@@ -1065,7 +1091,7 @@ impl Store {
                 [id],
             )
             .map_err(internal)?;
-            tx.execute("UPDATE attempts SET finished_at=CURRENT_TIMESTAMP,outcome='outcome_unknown' WHERE id=?1",[attempt.to_string()]).map_err(internal)?;
+            tx.execute("UPDATE attempts SET finished_at=CURRENT_TIMESTAMP,outcome='outcome_unknown',failure=?2,duration_ms=max(0,?3-dispatched_ms) WHERE id=?1",params![attempt.to_string(),failure,epoch_ms()]).map_err(internal)?;
             crate::control::record_breaker_outcome(
                 &tx,
                 &connection_id,
@@ -1087,7 +1113,12 @@ impl Store {
             .map_err(internal)?;
         let mut count = 0;
         for (id, attempt) in expired {
-            if self.mark_unknown_if(&id, Uuid::parse_str(&attempt).map_err(internal)?, true)? {
+            if self.mark_unknown_if(
+                &id,
+                Uuid::parse_str(&attempt).map_err(internal)?,
+                true,
+                WORKER_LOST,
+            )? {
                 count += 1;
             }
         }
@@ -1120,7 +1151,11 @@ impl Store {
         drop(db);
         let mut unknown = 0;
         for (request_id, attempt_id) in leases {
-            if self.mark_unknown(&request_id, Uuid::parse_str(&attempt_id).map_err(internal)?)? {
+            if self.mark_unknown(
+                &request_id,
+                Uuid::parse_str(&attempt_id).map_err(internal)?,
+                WORKER_LOST,
+            )? {
                 unknown += 1;
             }
         }
@@ -1173,7 +1208,8 @@ impl Store {
                 OperationTemplate::Grpc(_) => true,
                 _ => false,
             };
-            if uncertain_effect {
+            // A batch would go out again from its first message.
+            if uncertain_effect || crate::operations::is_batch_request(&tx, id)? {
                 return Err(StoreError::Conflict);
             }
             tx.execute("DELETE FROM result_metadata WHERE request_id=?1 AND json_extract(summary_json,'$.complete')=0",[id]).map_err(internal)?;
@@ -1359,6 +1395,33 @@ impl Store {
     }
 }
 
+const WORKER_LOST: &str = "Heimdall lost the process running this command (the service restarted, or it stopped answering). The command may or may not have run on the target.";
+
+/// Why a finished run has no result, for the agent.
+fn failure_of(outcome: ReadOutcome) -> Option<&'static str> {
+    Some(match outcome {
+        ReadOutcome::Completed | ReadOutcome::CancelledConfirmed => return None,
+        ReadOutcome::CancelledLocal => "The run was cancelled in Heimdall, but the target did not confirm it stopped; the command may have finished there.",
+        ReadOutcome::OutcomeUnknown => "The connection to the target was lost while the command ran; it may or may not have run.",
+        ReadOutcome::ConfirmedWithoutResult => "The target confirmed the command ran, but its answer broke the operation's result rules and was discarded.",
+        ReadOutcome::Failed => "The target refused the operation, could not be reached, or answered something the operation does not allow.",
+    })
+}
+
+/// The dispatcher's error as a reason for the agent. Only messages written in `worker.rs` pass;
+/// anything else (a parser quoting its input) stays in the log.
+fn lost_run(error: &std::io::Error) -> String {
+    let error = error.to_string();
+    let cause = match error.as_str() {
+        "worker exceeded the durable deadline" => "it did not finish before its deadline, so Heimdall stopped it",
+        "worker closed before outcome" | "worker output closed" => "the isolated process running it ended early, usually for passing its memory or CPU limit; ask for less data",
+        "attempt is suspended or no longer active" => "runs were suspended, or the connection, policy or request changed before it started",
+        "attempt batch rejected" | "attempt completion rejected" | "lease lost" => "the run lost its reservation, usually after the computer slept or the service stalled",
+        _ => "of an internal error, recorded in the service log",
+    };
+    format!("Heimdall has no result for this command because {cause}. If it had already started, it may have run on the target.")
+}
+
 pub fn start_dispatchers(store: Arc<Store>, worker_bin: PathBuf) {
     for index in 0..2 {
         let store = store.clone();
@@ -1381,8 +1444,9 @@ pub fn start_dispatchers(store: Arc<Store>, worker_bin: PathBuf) {
                         if let Err(error) = result {
                             tracing::warn!(request_id = %request_id, error = %error, "worker read did not finish");
                             let failed = store.clone();
+                            let failure = lost_run(&error);
                             let _ = tokio::task::spawn_blocking(move || {
-                                failed.mark_unknown(&request_id, attempt)
+                                failed.mark_unknown(&request_id, attempt, &failure)
                             })
                             .await;
                         }
@@ -1514,12 +1578,14 @@ mod tests {
         let (old_leases, ready, uncertain) = restored_store.reconcile_restored_queue().unwrap();
         assert_eq!((old_leases, ready, uncertain), (1, 0, 1));
         assert!(!restored_store
-            .mark_unknown(&request.id, first.attempt_id)
+            .mark_unknown(&request.id, first.attempt_id, WORKER_LOST)
             .unwrap());
         assert!(!restored_store
             .finish_attempt(&request.id, first.attempt_id, ReadOutcome::Completed, 1)
             .unwrap());
-        assert!(store.mark_unknown(&request.id, first.attempt_id).unwrap());
+        assert!(store
+            .mark_unknown(&request.id, first.attempt_id, WORKER_LOST)
+            .unwrap());
         assert!(store.reserve_job("worker-3").unwrap().is_none());
         store.reconcile_request(&admin, &request.id, true).unwrap();
         let second = store.reserve_job("worker-3").unwrap().unwrap();

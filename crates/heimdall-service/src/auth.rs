@@ -321,6 +321,7 @@ impl Store {
         // ponytail: best effort; a reader holding the database open can make these wait or fail,
         // and secure_delete has already zeroed the deleted rows.
         let _ = db.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
+        self.erase_exports();
         Ok(())
     }
 }

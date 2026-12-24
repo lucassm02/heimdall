@@ -77,7 +77,11 @@
       "Request": {
         "type": "object", "required": ["id", "correlation_id", "connection_id", "state", "decision", "reason", "policy_version"],
         "properties": {
-          "id": {"type": "string", "format": "uuid"}, "correlation_id": {"type": "string", "format": "uuid"}, "connection_id": {"type": "string", "format": "uuid"}, "state": {"type": "string", "description": "Includes awaiting_approval, queued, executing, completed, denied, failed, cancelled_confirmed and outcome_unknown."}, "decision": {"type": "string"}, "reason": {"type": "string"}, "policy_version": {"type": "integer"}
+          "id": {"type": "string", "format": "uuid"}, "correlation_id": {"type": "string", "format": "uuid"}, "connection_id": {"type": "string", "format": "uuid"}, "state": {"type": "string", "description": "Includes awaiting_approval, queued, executing, completed, denied, failed, cancelled_confirmed and outcome_unknown."}, "decision": {"type": "string"}, "reason": {"type": "string"}, "policy_version": {"type": "integer"},
+          "comment": {"type": "string", "description": "What the operator told the agent when deciding."},
+          "failure": {"type": "string", "description": "Why a run ended without a result."},
+          "executed_at": {"type": "string"},
+          "duration_ms": {"type": "integer"}
         }
       },
       "ProgressEvent": {

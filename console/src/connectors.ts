@@ -10,6 +10,8 @@ export type ConnectorSpec = { kind: string; name: string; group: string; summary
 
 const host = (value = '127.0.0.1'): FieldSpec => ({ key: 'host', label: t('Address'), value, hint: t('Server name or IP.') })
 const port = (value: number): FieldSpec => ({ key: 'port', label: t('Port'), type: 'number', value })
+/** The form offers to read it from the server; the operator still compares it. */
+const hostKey = (): FieldSpec => ({ key: 'host_key_sha256', label: t('Host key fingerprint'), value: '', hint: t('Heimdall only signs in if the server shows this key. Compare it with the one your SSH client already knows (ssh-keygen -F address -l) or ask who runs the server.') })
 const text = (key: string, label: string, value = '', extra: Partial<FieldSpec> = {}): FieldSpec => ({ key, label, value, ...extra })
 const https = (): FieldSpec => ({ key: 'https', label: t('Use HTTPS'), type: 'checkbox', value: false, advanced: true, hint: t('Managed and cloud services usually require it.') })
 // Heimdall's TLS modes for the connectors without a driver-specific setting.
@@ -32,8 +34,8 @@ const sqlServerOptions: FieldSpec[] = [
     labels: [t('Required'), t('Strict (TDS 8, SQL Server 2022+)'), t('If the server supports it'), t('Sign-in only'), t('Off')] },
   { key: 'trust_server_certificate', label: t('Trust the server certificate'), type: 'checkbox', value: false, advanced: true,
     hint: t('Accepts a self-signed certificate without checking it. Use only on a trusted network.') },
-  { key: 'read_only', label: t('Read-only (ApplicationIntent=ReadOnly)'), type: 'checkbox', value: false, advanced: true,
-    hint: t('Routes to read replicas in an Availability Group.') },
+  { key: 'read_only', label: t('Prefer a read replica (ApplicationIntent=ReadOnly)'), type: 'checkbox', value: false, advanced: true,
+    hint: t('Sends the connection to a read replica in an Availability Group. It does not block writes: without a replica, commands can still change data.') },
 ]
 
 // libpq's sslmode; prefer is libpq's own default and works with or without TLS on the server.
@@ -44,6 +46,7 @@ const postgresOptions: FieldSpec[] = [
     hint: t('Managed databases (RDS, Azure, Supabase) usually require SSL.') },
 ]
 
+// API kinds have no fields here: ApiFields (Calls.tsx) asks for the address and the sign-in.
 export const connectors: ConnectorSpec[] = [
   sql('postgres', 'PostgreSQL', 5432, t('Any SQL: queries, changes and DDL.'), postgresOptions),
   sql('mysql', 'MySQL', 3306, t('Any SQL: queries, changes and DDL.'), mysqlOptions),
@@ -64,13 +67,16 @@ export const connectors: ConnectorSpec[] = [
   { kind: 'memcached', name: 'Memcached', group: t('NoSQL and search'), summary: t('get, set, delete and other commands.'), fields: [host(), port(11211), tls()] },
   { kind: 'elasticsearch', name: 'Elasticsearch', group: t('NoSQL and search'), summary: t("Any call to the cluster's REST API."), fields: [host(), port(9200), text('username', t('User'), '', { optional: true }), https()], secret: { label: t('Password'), optional: true } },
   { kind: 'opensearch', name: 'OpenSearch', group: t('NoSQL and search'), summary: t("Any call to the cluster's REST API."), fields: [host(), port(9200), text('username', t('User'), '', { optional: true }), https()], secret: { label: t('Password'), optional: true } },
-  { kind: 'http', name: 'REST API', group: t('APIs'), summary: t('Any method and path under the base URL.'), fields: [{ key: 'scheme', label: t('Protocol'), type: 'select', value: 'http', options: ['http', 'https'] }, text('host', t('IP'), '127.0.0.1', { hint: t('Use an explicit IP, not a domain name.') }), port(8081), text('base_path', t('Base path'), '/api')], secret: { label: t('Bearer token'), optional: true } },
-  { kind: 'graphql', name: 'GraphQL', group: t('APIs'), summary: t('Any query or mutation.'), fields: [host(), port(4000), text('path', t('Path'), '/graphql'), { key: 'bearer', label: t('Send bearer token'), type: 'checkbox', value: false }, https()], secret: { label: t('Bearer token'), optional: true } },
-  { kind: 'soap', name: 'SOAP', group: t('APIs'), summary: t('Any SOAP envelope.'), fields: [host(), port(8082), text('path', t('Path'), '/soap'), text('username', t('User'), '', { optional: true }), https()], secret: { label: t('Password'), optional: true } },
-  { kind: 'grpc', name: 'gRPC', group: t('APIs'), summary: t('Unary methods with a protobuf message.'), fields: [host(), port(50051), { key: 'bearer', label: t('Send bearer token'), type: 'checkbox', value: false }, tls()], secret: { label: t('Bearer token'), optional: true } },
+  { kind: 'http', name: 'REST API', group: t('APIs'), summary: t('Any HTTP API, with its list of calls.'), fields: [] },
+  { kind: 'graphql', name: 'GraphQL', group: t('APIs'), summary: t('Queries and mutations, read from the API itself.'), fields: [] },
+  { kind: 'soap', name: 'SOAP', group: t('APIs'), summary: t('Services with a WSDL. Heimdall writes the XML.'), fields: [] },
+  { kind: 'grpc', name: 'gRPC', group: t('APIs'), summary: t('Service methods, sent and read as JSON.'), fields: [] },
   { kind: 's3', name: 'Amazon S3', group: t('Files and queues'), summary: t('List, read, write and delete objects.'), fields: [host(), port(9000), text('region', t('Region'), 'us-east-1'), text('access_key_id', t('Access key ID')), https()], secret: { label: t('Secret access key') } },
   { kind: 'minio', name: 'MinIO', group: t('Files and queues'), summary: t('List, read, write and delete objects.'), fields: [host(), port(9000), text('region', t('Region'), 'us-east-1'), text('access_key_id', t('Access key ID')), https()], secret: { label: t('Secret access key') } },
-  { kind: 'sftp', name: 'SFTP', group: t('Files and queues'), summary: t('List, read, write, move and delete files.'), fields: [host(), port(22), text('username', t('User')), text('root', t('Root folder'), '', { hint: t('An absolute folder other than /, such as /home/user. Commands stay inside it.') }), text('host_key_sha256', t('Host key fingerprint (SHA-256)')),
+  { kind: 'ssh', name: 'SSH', group: t('Servers'), summary: t('Any shell command on a Linux or Unix server.'), fields: [host(''), port(22), text('username', t('User')),
+    { key: 'auth', label: t('Sign in with'), type: 'select', value: 'key', options: ['key', 'password'], labels: [t('Private key'), t('Password')] }, hostKey()],
+    secret: { label: t('Password'), when: { key: 'auth', value: 'key', label: t('Private key (PEM or OpenSSH, without a passphrase)'), multiline: true } } },
+  { kind: 'sftp', name: 'SFTP', group: t('Files and queues'), summary: t('List, read, write, move and delete files.'), fields: [host(), port(22), text('username', t('User')), text('root', t('Root folder'), '', { hint: t('An absolute folder other than /, such as /home/user. Commands stay inside it.') }), hostKey(),
     { key: 'auth', label: t('Sign in with'), type: 'select', value: 'password', options: ['password', 'key'], labels: [t('Password'), t('Private key')] }],
     secret: { label: t('Password'), when: { key: 'auth', value: 'key', label: t('Private key (PEM or OpenSSH, without a passphrase)'), multiline: true } } },
   { kind: 'sqs', name: 'SQS', group: t('Files and queues'), summary: t('Any SQS API action.'), fields: [host(), port(9324), text('region', t('Region'), 'us-east-1'), text('access_key_id', t('Access key ID')), https()], secret: { label: t('Secret access key') } },

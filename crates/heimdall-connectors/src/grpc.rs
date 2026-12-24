@@ -1,4 +1,5 @@
 //! Versioned unary gRPC read contract for a bounded order-list schema.
+use crate::api::auth::{ApiAuth, FixedHeaders};
 use heimdall_domain::inspector::{ResultPolicy, MAX_BATCH_BYTES, MAX_CELL_BYTES, MAX_RESULT_BYTES};
 use heimdall_domain::ReadOutcome;
 use serde::{Deserialize, Serialize};
@@ -42,15 +43,44 @@ pub struct ListReply {
 pub struct GrpcEndpoint {
     pub host: String,
     pub port: u16,
+    /// Before 1.1: whether the secret goes as a bearer token.
+    #[serde(default)]
     pub bearer: bool,
     /// TLS mode (`require` or `verify`); absent means plain-text HTTP/2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<String>,
+    /// How calls are signed; absent on connections from before 1.1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<ApiAuth>,
+    /// Sent with every call. Not secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: FixedHeaders,
 }
 
 impl GrpcEndpoint {
     pub fn valid(&self) -> bool {
-        crate::valid_host(&self.host) && self.port != 0 && crate::valid_tls(&self.tls)
+        crate::valid_host(&self.host)
+            && self.port != 0
+            && crate::valid_tls(&self.tls)
+            && self.signing().valid_for_web()
+            // gRPC has neither a query string nor a body AWS could sign.
+            && !matches!(
+                self.signing(),
+                ApiAuth::Aws { .. }
+                    | ApiAuth::ApiKey {
+                        place: crate::api::auth::KeyPlace::Query,
+                        ..
+                    }
+            )
+            && crate::api::auth::valid_headers(&self.headers)
+    }
+
+    pub fn signing(&self) -> ApiAuth {
+        self.auth.clone().unwrap_or(if self.bearer {
+            ApiAuth::Bearer
+        } else {
+            ApiAuth::None
+        })
     }
 
     pub(crate) fn uri(&self) -> Option<String> {
@@ -147,7 +177,6 @@ pub async fn execute(
         || !job.template.valid()
         || !job.template.accepts(&job.parameters)
         || !job.result_policy.valid()
-        || (job.endpoint.bearer && (job.bearer.is_empty() || job.bearer.len() > 4096))
     {
         return Err(ReadOutcome::Failed);
     }
@@ -185,11 +214,18 @@ pub async fn execute(
         limit: job.template.limit,
     });
     request.set_timeout(Duration::from_millis(job.template.timeout_ms));
-    if job.endpoint.bearer {
-        let value = format!("Bearer {}", job.bearer.as_str())
-            .parse()
-            .map_err(|_| ReadOutcome::Failed)?;
-        request.metadata_mut().insert("authorization", value);
+    let signature = crate::api::auth::sign_template(
+        &job.endpoint.signing(),
+        &job.endpoint.headers,
+        &job.bearer,
+    )
+    .await
+    .ok_or(ReadOutcome::Failed)?;
+    for (name, value) in &signature {
+        let name: tonic::metadata::AsciiMetadataKey =
+            name.parse().map_err(|_| ReadOutcome::Failed)?;
+        let value = value.parse().map_err(|_| ReadOutcome::Failed)?;
+        request.metadata_mut().insert(name, value);
     }
     let path = PathAndQuery::from_static("/heimdall.orders.v1.OrderService/ListOrders");
     let response = tokio::select! {
@@ -294,6 +330,8 @@ mod tests {
             host: "127.0.0.1".into(),
             port,
             bearer: true,
+            auth: None,
+            headers: None,
         };
         let deadline = || {
             std::time::SystemTime::now()

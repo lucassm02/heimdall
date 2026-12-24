@@ -336,7 +336,9 @@ mod tests {
         assert!(!resumed.suspended);
         assert_eq!(resumed.generation, 2);
         assert!(store.reserve_job("after-resume").unwrap().is_none());
-        assert!(store.mark_unknown(&first.id, active.attempt_id).unwrap());
+        assert!(store
+            .mark_unknown(&first.id, active.attempt_id, "worker lost")
+            .unwrap());
         let db = store.db.connect().unwrap();
         let first_state: String = db
             .query_row(

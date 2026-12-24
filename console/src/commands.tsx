@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import { api, post, type Connection } from './api'
 import { date, type Command } from './format'
 import { confirmAction } from './confirm'
@@ -26,12 +26,13 @@ export const commandInputs: Record<string, Input[]> = {
   minio: [],
   graphql: [{ name: 'query', label: t('GraphQL query'), type: 'long', required: true }, { name: 'variables', label: t('Variables (JSON)'), type: 'json' }],
   soap: [{ name: 'action', label: 'SOAPAction', type: 'line' }, { name: 'envelope', label: t('XML envelope'), type: 'long', required: true }],
-  grpc: [{ name: 'method', label: t('Method'), type: 'line', required: true, hint: '/package.Service/Method' }, { name: 'message_base64', label: t('Message (protobuf in base64)'), type: 'long', required: true }],
+  grpc: [{ name: 'method', label: t('Method'), type: 'line', required: true, hint: '/package.Service/Method' }, { name: 'message', label: t('Message (JSON)'), type: 'json', required: true }],
   mongo: [{ name: 'command', label: t('Command (document)'), type: 'json', required: true, hint: '{"find": "orders", "filter": {"status": "open"}}' }, database],
   redis: [{ name: 'args', label: t('Command'), type: 'words', required: true, hint: 'GET orders:42' }],
   memcached: [{ name: 'command', label: t('Command'), type: 'line', required: true, hint: 'get orders:42' }, { name: 'data', label: t('Data (for set/add)'), type: 'long' }],
   dynamodb: [{ name: 'action', label: t('Action'), type: 'line', required: true, hint: 'Query, GetItem, PutItem…' }, { name: 'payload', label: 'Payload (JSON)', type: 'json', required: true }],
   sqs: [{ name: 'action', label: t('Action'), type: 'line', required: true, hint: 'SendMessage, ReceiveMessage…' }, { name: 'payload', label: 'Payload (JSON)', type: 'json', required: true }],
+  ssh: [{ name: 'command', label: t('Command'), type: 'long', required: true, hint: 'systemctl status nginx' }, { name: 'stdin', label: t('Input (stdin)'), type: 'long' }],
   sftp: [{ name: 'action', label: t('Action'), type: 'line', required: true, options: ['list', 'read', 'write', 'delete', 'mkdir', 'rmdir', 'rename', 'stat'] }, { name: 'path', label: t('Path'), type: 'line', required: true }, { name: 'content', label: t('Content (write)'), type: 'long' }, { name: 'to', label: t('New path (rename)'), type: 'line' }],
   rabbitmq: [{ name: 'action', label: t('Action'), type: 'line', required: true, options: ['publish', 'get'] }, { name: 'exchange', label: 'Exchange', type: 'line' }, { name: 'routing_key', label: 'Routing key', type: 'line' }, { name: 'queue', label: t('Queue'), type: 'line' }, { name: 'body', label: t('Message'), type: 'long' }],
   kafka: [{ name: 'action', label: t('Action'), type: 'line', required: true, options: ['produce', 'consume'] }, { name: 'topic', label: t('Topic'), type: 'line', required: true }, { name: 'key', label: t('Key'), type: 'line' }, { name: 'value', label: t('Message'), type: 'long' }, { name: 'group_id', label: t('Consumer group'), type: 'line' }, { name: 'max_messages', label: t('Maximum messages'), type: 'number' }],
@@ -45,12 +46,15 @@ export function commandText(command: Record<string, unknown> | null | undefined)
   if (!command) return null
   // The database a multi-database connection runs in is part of what the operator approves.
   if (typeof command.statement === 'string') return { language: 'sql', text: command.database ? `-- ${t('database')}: ${String(command.database)}\n${command.statement}` : command.statement, exact: true }
+  if (typeof command.command === 'string' && !('data' in command)) return { language: 'text', text: command.stdin ? `${command.command}\n\nstdin:\n${pretty(command.stdin)}` : command.command, exact: true }
   const lines: string[] = []
-  if (command.method && command.path) lines.push(`${command.method} ${command.path}${command.query ? `?${command.query}` : ''}`)
-  else if (command.action) lines.push([command.action, command.path ?? command.topic ?? command.queue ?? command.exchange].filter(Boolean).join(' '))
+  // Only what the first line already says is left out below: the rest is what the operator approves.
+  const said = ['args']
+  if (command.method) { lines.push([command.method, command.path].filter(Boolean).join(' ') + (command.path && command.query ? `?${command.query}` : '')); said.push('method', 'path', ...(command.path ? ['query'] : [])) }
+  else if (command.action) { lines.push([command.action, command.path ?? command.topic ?? command.queue ?? command.exchange].filter(Boolean).join(' ')); said.push('action', 'path') }
   if (Array.isArray(command.args)) lines.push(command.args.join(' '))
   for (const [key, value] of Object.entries(command)) {
-    if (['method', 'path', 'query', 'action', 'args', 'statement'].includes(key) || value === null || value === undefined || value === '') continue
+    if (said.includes(key) || value === null || value === undefined || value === '') continue
     if (lines.length && ['topic', 'queue', 'exchange'].includes(key) && lines[0].includes(String(value))) continue
     lines.push('', `${key}:`, pretty(value))
   }
@@ -64,10 +68,13 @@ export function commandSummary(command: Record<string, unknown> | null | undefin
   return first.length > 120 ? `${first.slice(0, 117)}…` : first
 }
 
+/** Kinds `heimdall_describe_structure` covers. Mirrors crates/heimdall-service/src/structure.rs. */
+const hasStructure = ['postgres', 'sql_server', 'mysql', 'mariadb', 'oracle', 'sqlite', 'cassandra', 'mongo', 'elasticsearch', 'opensearch']
+
 type Rule = { id: string; connection_id: string; command: Record<string, unknown>; decision: 'allow' | 'deny'; note: string; created_at: string }
 
 /** The exact commands this connection runs without asking (or never runs), and a form to add one. */
-export function CommandRules({ token, admin, connection, notify }: { token: string; admin: boolean; connection: Connection; notify: (message: string) => void }) {
+export function CommandRules({ token, admin, connection, notify, structure, children }: { token: string; admin: boolean; connection: Connection; notify: (message: string) => void; structure: (allowed: boolean) => void; children?: ReactNode }) {
   const inputs = commandInputs[connection.kind] ?? []
   const blank = () => Object.fromEntries(inputs.map(input => [input.name, input.options?.[0] ?? '']))
   const [rules, setRules] = useState<Rule[] | null>(null)
@@ -113,6 +120,8 @@ export function CommandRules({ token, admin, connection, notify }: { token: stri
 
   return <div className="command-rules">
     <p className="muted">{t('The agent can run any command on this connection. A new command waits for your approval; the ones listed below already have an answer. Choosing Always allow when you approve a request also adds the command here. Even when allowed, it shows in the history and can be cancelled.')}</p>
+    {hasStructure.includes(connection.kind) && <label className="check"><input type="checkbox" disabled={!admin} checked={connection.structure_allowed} onChange={event => structure(event.target.checked)} />{t('Let agents look up tables, columns and types without asking. Heimdall writes these lookups itself; they read names only, never data.')}</label>}
+    {children}
     {rules && rules.length > 3 && <input className="search" type="search" placeholder={t('Search commands')} aria-label={t('Search commands')} value={filter} onChange={event => setFilter(event.target.value)} />}
     {rules === null ? <p className="muted">{t('Loading…')}</p> : shown.length ? <ul className="rule-list">{shown.map(rule => <li key={rule.id} className="rule">
       <div className="rule-head"><span className={`pill ${rule.decision === 'allow' ? 'pill-allow' : 'pill-deny'}`}>{rule.decision === 'allow' ? t('Always allowed') : t('Always blocked')}</span><span className="muted">{rule.note || t('since {date}', { date: date(rule.created_at) })}</span>{admin && <button className="button ghost small" onClick={() => void remove(rule)}>{t('Remove')}</button>}</div>
