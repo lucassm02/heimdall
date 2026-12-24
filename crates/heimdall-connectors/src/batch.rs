@@ -1213,6 +1213,7 @@ mod tests {
             schema: None,
             sqlite_root: None,
         };
+        assert!(valid_batch(kind, &job.command));
         let (_keep, idle) = watch::channel(false);
         let (tx, mut rx) = mpsc::channel(8);
         tokio::spawn(run(job, idle, tx));
@@ -1300,7 +1301,7 @@ mod tests {
         let endpoint = json!({"host": "127.0.0.1", "port": port("HEIMDALL_TEST_RABBIT_PORT"), "username": "heimdall"});
         let publish = |queue: &str| {
             (1..=250)
-                .map(|id| json!({"action": "publish", "routing_key": queue, "body": {"id": id}}))
+                .map(|id| json!({"action": "publish", "routing_key": queue, "body": json!({"id": id}).to_string()}))
                 .collect::<Vec<_>>()
         };
         let secret = "heimdallpass";
