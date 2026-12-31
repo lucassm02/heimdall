@@ -2159,7 +2159,7 @@ dependencies = [
 
 [[package]]
 name = "heimdall-connector-echo"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "axum",
  "heimdall-connector-sdk",
@@ -2171,7 +2171,7 @@ dependencies = [
 
 [[package]]
 name = "heimdall-connector-sdk"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2182,7 +2182,7 @@ dependencies = [
 
 [[package]]
 name = "heimdall-connectors"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "aws-credential-types",
  "aws-sdk-dynamodb",
@@ -2229,7 +2229,7 @@ dependencies = [
 
 [[package]]
 name = "heimdall-domain"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2238,7 +2238,7 @@ dependencies = [
 
 [[package]]
 name = "heimdall-service"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "argon2",
  "axum",
@@ -2268,7 +2268,7 @@ dependencies = [
 
 [[package]]
 name = "heimdall-worker"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "heimdall-connectors",
  "heimdall-domain",
