@@ -33,16 +33,27 @@ function useUpdates(token: string) {
   return { status, setStatus, load }
 }
 
-/** Release notes are short Markdown: headings, bullets, bold and links read as plain text. */
+/** Release notes are short Markdown: headings, bullets and tables; bold and links read as plain text. */
 export function Notes({ text }: { text: string }) {
   const inline = (line: string) => line.replace(/\*\*(.+?)\*\*/g, '$1').replace(/\*([^*]+)\*/g, '$1').replace(/`([^`]+)`/g, '$1').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
   const blocks: ReactNode[] = []
   let items: string[] = []
-  const flush = () => { if (items.length) blocks.push(<ul key={blocks.length}>{items.map((item, i) => <li key={i}>{inline(item)}</li>)}</ul>); items = [] }
+  let rows: string[][] = []
+  const flush = () => {
+    if (items.length) blocks.push(<ul key={blocks.length}>{items.map((item, i) => <li key={i}>{inline(item)}</li>)}</ul>)
+    if (rows.length) blocks.push(<table key={blocks.length}><tbody>{rows.map((row, i) => <tr key={i}>{row.map((cell, j) => i ? <td key={j}>{inline(cell)}</td> : <th key={j}>{inline(cell)}</th>)}</tr>)}</tbody></table>)
+    items = []; rows = []
+  }
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.trim()
     const bullet = /^[-*] (.*)/.exec(line)
-    if (bullet) { items.push(bullet[1]); continue }
+    if (bullet) { if (rows.length) flush(); items.push(bullet[1]); continue }
+    if (line.startsWith('|') && line.endsWith('|')) {
+      if (items.length) flush()
+      // The |---|---| line under the header only marks it.
+      if (!/^[|\s:-]+$/.test(line)) rows.push(line.slice(1, -1).split('|').map(cell => cell.trim()))
+      continue
+    }
     flush()
     if (!line) continue
     const heading = /^#+ (.*)/.exec(line)
@@ -60,7 +71,7 @@ export function UpdateNotice({ token, admin }: { token: string; admin: boolean }
   if (!status) return null
   if (status.updated_from) {
     const close = () => { void post(token, '/v1/updates/seen').catch(() => {}); setStatus({ ...status, updated_from: null, installed_notes: null }) }
-    return <Modal title={t('Heimdall updated to {version}', { version: status.current })} onClose={close}>
+    return <Modal title={t('Heimdall updated to {version}', { version: status.current })} onClose={close} wide>
       <div className="modal-body"><p className="muted">{t('Replaced version {version}. What changed:', { version: status.updated_from })}</p>{status.installed_notes ? <Notes text={status.installed_notes} /> : <p>{t('The notes for this version are on GitHub.')}</p>}</div>
       <footer className="modal-foot"><span /><button className="button primary" onClick={close}>{t('Got it')}</button></footer>
     </Modal>

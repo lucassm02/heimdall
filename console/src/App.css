@@ -265,6 +265,9 @@ button.row:hover { background: var(--hover); }
 .modal-body { padding: 12px 18px 18px; display: grid; gap: 12px; }
 .modal-foot { display: flex; justify-content: flex-end; gap: 8px; padding-top: 4px; }
 .modal-foot > .ghost:first-child { margin-right: auto; }
+/* A footer outside the body brings its own padding; one inside a form already has the body's. */
+.modal > .modal-foot { padding: 12px 18px 16px; border-top: 1px solid var(--line); }
+.modal-wide { width: min(680px, calc(100vw - 32px)); }
 .picker-search { width: 100%; }
 .picker-group { display: grid; gap: 2px; }
 .picker-group h3 { font-size: 12px; color: var(--faint); font-weight: 500; margin: 6px 0 2px; }
@@ -422,6 +425,8 @@ a.button { text-decoration: none; }
 .release-notes h3 { font-size: 13.5px; margin: 12px 0 4px; }
 .release-notes ul { margin: 4px 0; padding-left: 18px; }
 .release-notes p { margin: 6px 0; }
+.release-notes table { border-collapse: collapse; margin: 6px 0; }
+.release-notes th, .release-notes td { border: 1px solid var(--line); padding: 4px 10px; text-align: left; vertical-align: top; }
 .update-progress { display: grid; gap: 6px; font-size: 13px; color: var(--muted); }
 .update-progress progress { width: 100%; accent-color: var(--go); }
 

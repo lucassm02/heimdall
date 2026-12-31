@@ -23,6 +23,7 @@ use tauri::{
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 
 const BIND: &str = "127.0.0.1:47821";
 const ORIGIN: &str = "http://127.0.0.1:47821";
@@ -31,6 +32,10 @@ const POLL: Duration = Duration::from_secs(5);
 // Operator tokens expire after 90 days; renew well before that.
 const TOKEN_RENEW_AFTER: Duration = Duration::from_secs(30 * 24 * 3600);
 const TRAY_ITEMS: usize = 10;
+/// What the next start brings back. Not visibility: a window closed to the tray must open again.
+const WINDOW_STATE: StateFlags = StateFlags::SIZE
+    .union(StateFlags::POSITION)
+    .union(StateFlags::MAXIMIZED);
 
 struct Gateway(Mutex<Option<Child>>);
 
@@ -88,6 +93,11 @@ fn main() {
             show_console(app, None)
         }))
         .plugin(tauri_plugin_notification::init())
+        .plugin(
+            tauri_plugin_window_state::Builder::new()
+                .with_state_flags(WINDOW_STATE)
+                .build(),
+        )
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
@@ -380,6 +390,8 @@ fn watch(app: &AppHandle, paths: &Paths, token: &str) {
     let mut seen = HashSet::new();
     let mut shown: Option<String> = None;
     let mut announced: Option<String> = None;
+    // Failures already there when the app opens were told before, or are old news.
+    let mut starting = true;
     loop {
         revive(app, paths);
         if let Ok(update) = get_json::<UpdateView>(&token, "/v1/updates") {
@@ -438,7 +450,7 @@ fn watch(app: &AppHandle, paths: &Paths, token: &str) {
                     }
                 }
                 for request in &failed {
-                    if seen.insert(format!("{}:{}", request.id, request.state)) {
+                    if seen.insert(format!("{}:{}", request.id, request.state)) && !starting {
                         notify(
                             app,
                             "Execução falhou",
@@ -447,6 +459,7 @@ fn watch(app: &AppHandle, paths: &Paths, token: &str) {
                         );
                     }
                 }
+                starting = false;
                 let key = pending
                     .iter()
                     .map(|r| r.id.as_str())
@@ -733,6 +746,8 @@ fn show_console(app: &AppHandle, request: Option<&str>) {
             window.on_window_event(move |event| {
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
+                    // Saved on hide too: a Windows shutdown may never reach the app's exit.
+                    let _ = hide.app_handle().save_window_state(WINDOW_STATE);
                     let _ = hide.hide();
                 }
             });
